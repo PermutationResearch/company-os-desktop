@@ -1,7 +1,7 @@
 //! Composer pickers (feature-inventory §1.7): RepoPicker (recents + search +
 //! in-app folder browser + clone/create), BranchPicker (search + isolated-
 //! worktree toggle), HarnessModelPicker (harness rail + model list, harness
-//! locked once the chat exists), TraitsPicker (reasoning ladder + advertised
+//! locked only while a run is active), TraitsPicker (reasoning ladder + advertised
 //! model options; trigger shows the non-default summary "High · 1M · Fast").
 //!
 //! All selections accumulate into a [`DraftConfig`] the composer threads into
@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use chrono::Utc;
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable as _, KeyDownEvent, SharedString,
     Subscription, Task, Window, div, prelude::*, px,
@@ -516,10 +517,13 @@ impl Pickers {
         // Sticky last-used picks: loaded synchronously so the very first frame
         // shows the remembered harness/model/reasoning, never a placeholder.
         let data_dir = state.read(cx).data_dir.clone();
-        let defaults = data_dir
+        let mut defaults = data_dir
             .as_deref()
             .map(ComposerDefaults::load)
             .unwrap_or_default();
+        if let Some(configured) = configured_default_harness() {
+            defaults.harness = Some(configured);
+        }
         // Restore the last device/project picks (the canvas's "defaults to
         // last selected" rule). Vanished rows heal in `apply_spaces`. A
         // remembered "Don't work in a project" opt-out is deliberately NOT
@@ -583,9 +587,23 @@ impl Pickers {
         &self.config
     }
 
-    /// Harness is locked once the chat exists (feature-inventory §1.7).
+    /// Keep the committed harness stable while its chat is actively running,
+    /// but leave completed/idle chats editable. A chat's existence alone is
+    /// not a reason to disable the picker: users need to move an existing
+    /// conversation between the installed governed harnesses.
     fn harness_locked(&self, cx: &App) -> bool {
-        self.state.read(cx).selected_chat.is_some()
+        let state = self.state.read(cx);
+        let Some(chat_id) = state.selected_chat.as_deref() else {
+            return false;
+        };
+        state.send_pending(chat_id, Utc::now())
+            || state.session_for(chat_id).is_some_and(|session| {
+                matches!(
+                    zeron_proto::view::effective_indicator(Some(session), Utc::now()),
+                    zeron_proto::view::Indicator::Working
+                        | zeron_proto::view::Indicator::AwaitingInput
+                )
+            })
     }
 
     fn engine(&self, cx: &App) -> Option<EngineHandle> {
@@ -1169,16 +1187,29 @@ impl Pickers {
         if self.harness_locked(cx) {
             return;
         }
-        if self.config.harness != Some(harness) {
-            // The remembered model for this harness takes over via the
-            // defaults fallback; a foreign pick must not linger.
-            self.config.model = None;
-            self.config.reasoning = None;
-            self.config.model_options.clear();
+        if self.state.read(cx).selected_chat.is_some() {
+            // Existing chats own their run configuration in the workspace
+            // ledger. Persist the harness through the same governed mutate
+            // path as model/trait changes instead of silently changing only
+            // the local draft.
+            self.update_chat_config(cx, move |config| {
+                config.harness = harness;
+                config.model = None;
+                config.reasoning = None;
+                config.model_options.clear();
+            });
+        } else {
+            if self.config.harness != Some(harness) {
+                // The remembered model for this harness takes over via the
+                // defaults fallback; a foreign pick must not linger.
+                self.config.model = None;
+                self.config.reasoning = None;
+                self.config.model_options.clear();
+            }
+            self.config.harness = Some(harness);
+            self.defaults.harness = Some(harness);
+            self.save_defaults();
         }
-        self.config.harness = Some(harness);
-        self.defaults.harness = Some(harness);
-        self.save_defaults();
         self.model_scroll.set_offset(gpui::Point::default());
         self.ensure_models(harness, cx);
         // Re-anchor the keyboard highlight onto the new harness's selected row.
@@ -1357,8 +1388,8 @@ impl Pickers {
     /// A live search spans every ready harness (t3: the sidebar hides and
     /// the query ignores it); otherwise the rail selection decides —
     /// favorites across harnesses, or the effective harness's list with its
-    /// starred rows floated to the top (t3 `groupFavorites`). A locked chat
-    /// restricts every view to its own harness.
+    /// starred rows floated to the top (t3 `groupFavorites`). An actively
+    /// running chat restricts every view to its own harness.
     fn visible_model_rows(&self, cx: &App) -> Vec<ModelRowData> {
         let effective = self.effective_harness(cx);
         let mut descriptors = self.rail_descriptors(cx);
@@ -3282,6 +3313,7 @@ pub(crate) fn normalize_model_rows(harness: HarnessId, models: Vec<Model>) -> Ve
 
 pub(crate) fn harness_brand_icon(harness: HarnessId) -> (&'static str, Option<gpui::Hsla>) {
     match harness {
+        HarnessId::CompanyOs => (crate::icons::WIDGET, None),
         HarnessId::ClaudeCode | HarnessId::Mock => (
             crate::icons::CLAUDE_MARK,
             Some(crate::icons::claude_brand()),
@@ -3293,17 +3325,45 @@ pub(crate) fn harness_brand_icon(harness: HarnessId) -> (&'static str, Option<gp
         // Nous Research's mark (the Hermes product icon), monochrome.
         HarnessId::Hermes => (crate::icons::HERMES_MARK, None),
         HarnessId::Pi => (crate::icons::PI_MARK, None),
+        HarnessId::Omp => (crate::icons::PI_MARK, None),
+        HarnessId::OpenRouter => (crate::icons::OPENAI_MARK, None),
+        HarnessId::Local => (crate::icons::WIDGET, None),
     }
 }
 
 /// `ZERON_HARNESS=mock` (the e2e/dev rig) opts the mock harness into the UI;
 /// production launches never set it, so the mock never surfaces there.
 fn mock_harness_enabled() -> bool {
-    std::env::var("ZERON_HARNESS")
+    std::env::var("COMPANY_OS_DESKTOP_HARNESS")
+        .or_else(|_| std::env::var("ZERON_HARNESS"))
         .ok()
         .as_deref()
         .map(str::trim)
         == Some("mock")
+}
+
+/// Resolve the launch-selected harness for a brand-new composer. The engine
+/// already uses this value for command dispatch; mirroring it here keeps the
+/// first visible chip on the same executable harness instead of silently
+/// choosing the first catalog row (usually Company OS).
+fn configured_default_harness() -> Option<HarnessId> {
+    let selected = std::env::var("COMPANY_OS_DESKTOP_HARNESS")
+        .or_else(|_| std::env::var("ZERON_HARNESS"))
+        .ok()?;
+    match selected.trim() {
+        "company-os" => Some(HarnessId::CompanyOs),
+        "mock" => Some(HarnessId::Mock),
+        "codex" => Some(HarnessId::Codex),
+        "claude" | "claude-code" => Some(HarnessId::ClaudeCode),
+        "cursor" => Some(HarnessId::Cursor),
+        "grok" => Some(HarnessId::Grok),
+        "hermes" => Some(HarnessId::Hermes),
+        "pi" => Some(HarnessId::Pi),
+        "omp" => Some(HarnessId::Omp),
+        "open-router" | "openrouter" => Some(HarnessId::OpenRouter),
+        "local" | "ollama" | "lm-studio" => Some(HarnessId::Local),
+        _ => None,
+    }
 }
 
 /// Production pickers AND chip resolution hide the mock harness — the
@@ -3523,17 +3583,29 @@ impl Render for Pickers {
             None => None,
         };
 
-        // Left cluster: empty — the device/project pickers live in the
-        // composer FOOTER row alongside checkout + ref.
+        // Left cluster: the context-window gauge, when the harness reports
+        // one. It lives opposite the model chip because it qualifies the same
+        // thing the model does — what this run is carrying — and it must stay
+        // readable between turns, which the working strip (transcript-bound,
+        // live-only) is not.
         // Right cluster: agent+model and traits — the composer appends
         // attach + send after this element (zeron composer-actions.tsx
         // arrangement).
+        let context_gauge = {
+            let state = self.state.read(cx);
+            let session = state
+                .selected_chat
+                .as_ref()
+                .and_then(|chat_id| state.session_for(chat_id));
+            zeron_proto::view::context_gauge(session)
+        };
         let left = div()
             .flex()
             .flex_row()
             .items_center()
             .min_w_0()
-            .gap(px(4.0));
+            .gap(px(4.0))
+            .children(crate::gauge::context_chip(context_gauge, &theme, cx));
         // Model chip (brand icon + model name) beside a separate Traits chip
         // (t3code TraitsPicker arrangement): the trigger label is the joined
         // effective summary ("High · 1M · Fast", "Agent · Balance") so the
@@ -3983,36 +4055,62 @@ mod tests {
             installed: true,
             enabled,
         };
-        let catalog = |claude: Option<bool>, codex: Option<bool>, grok: Option<bool>| {
+        let catalog = |company_os: Option<bool>,
+                       claude: Option<bool>,
+                       codex: Option<bool>,
+                       grok: Option<bool>| {
             vec![
                 descriptor(HarnessId::Mock, "Mock", Some(false)),
+                descriptor(HarnessId::CompanyOs, "Company OS", company_os),
                 descriptor(HarnessId::ClaudeCode, "Claude Code", claude),
                 descriptor(HarnessId::Codex, "Codex", codex),
                 descriptor(HarnessId::Grok, "Grok", grok),
             ]
         };
         // A catalog from an engine predating the flag (all None) falls back
-        // to default-set membership: Claude Code + Codex only.
-        let offered = offered_harnesses_impl(&catalog(None, None, None), false);
+        // to default-set membership: Company OS only.
+        let offered = offered_harnesses_impl(&catalog(None, None, None, None), false);
         assert_eq!(
             offered.iter().map(|d| d.id).collect::<Vec<_>>(),
-            vec![HarnessId::ClaudeCode, HarnessId::Codex]
+            vec![HarnessId::CompanyOs]
         );
         // The device's flags win: Grok on, Codex off; catalog order holds.
-        let offered = offered_harnesses_impl(&catalog(Some(true), Some(false), Some(true)), false);
+        let offered = offered_harnesses_impl(
+            &catalog(Some(false), Some(true), Some(false), Some(true)),
+            false,
+        );
         assert_eq!(
             offered.iter().map(|d| d.id).collect::<Vec<_>>(),
             vec![HarnessId::ClaudeCode, HarnessId::Grok]
         );
         // The dev-rig mock opt-in survives the enabled filter.
-        let offered = offered_harnesses_impl(&catalog(Some(true), Some(false), None), true);
+        let offered =
+            offered_harnesses_impl(&catalog(Some(false), Some(true), Some(false), None), true);
         assert_eq!(
             offered.iter().map(|d| d.id).collect::<Vec<_>>(),
             vec![HarnessId::Mock, HarnessId::ClaudeCode]
         );
         // Nothing enabled falls back to the visible list, not an empty rail.
-        let offered =
-            offered_harnesses_impl(&catalog(Some(false), Some(false), Some(false)), false);
-        assert_eq!(offered.len(), 3);
+        let offered = offered_harnesses_impl(
+            &catalog(Some(false), Some(false), Some(false), Some(false)),
+            false,
+        );
+        assert_eq!(offered.len(), 4);
+
+        // The production registry stamps installed runtimes on by default,
+        // so the picker rail exposes every installed choice immediately.
+        let offered = offered_harnesses_impl(
+            &catalog(Some(true), Some(true), Some(true), Some(true)),
+            false,
+        );
+        assert_eq!(
+            offered.iter().map(|d| d.id).collect::<Vec<_>>(),
+            vec![
+                HarnessId::CompanyOs,
+                HarnessId::ClaudeCode,
+                HarnessId::Codex,
+                HarnessId::Grok
+            ]
+        );
     }
 }

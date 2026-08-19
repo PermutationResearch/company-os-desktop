@@ -135,10 +135,12 @@ mod unix {
         }
     }
 
-    /// Run `<shell> <flags> 'echo BEGIN; env; echo END'` per flag set until one
-    /// yields a parseable PATH.
+    /// Run `<shell> <flags> 'echo BEGIN; /usr/bin/env; echo END'` per flag set
+    /// until one yields a parseable PATH. The absolute executable is required:
+    /// shell startup is allowed to replace PATH with a value that cannot find
+    /// `env`, which is exactly the value this probe needs to capture.
     pub(super) fn snapshot_path(shell: &Path, timeout: Duration) -> Option<OsString> {
-        let script = format!("echo {BEGIN_MARKER}; env; echo {END_MARKER}");
+        let script = format!("echo {BEGIN_MARKER}; /usr/bin/env; echo {END_MARKER}");
         for flags in attempt_flag_sets(shell) {
             let output = run_and_capture(shell, &flags, &script, timeout);
             if let Some(path) = parse_snapshot_path(&output) {
@@ -323,7 +325,7 @@ exit 1
             let shell = fake_shell(
                 dir.path(),
                 &format!(
-                    "#!/bin/sh\ncase \" $* \" in *\" -i \"*) sleep 60;; esac\nPATH=\"/zeron-test/fallback/bin:/bin\"; export PATH\n{RUN_PAYLOAD}"
+                    "#!/bin/sh\ncase \" $* \" in *\" -i \"*) sleep 60;; esac\nPATH=\"/zeron-test/fallback/bin\"; export PATH\n{RUN_PAYLOAD}"
                 ),
             );
             let start = Instant::now();

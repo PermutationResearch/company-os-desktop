@@ -1198,11 +1198,13 @@ impl Render for AccountsPage {
             .filter(|&n| n > 0);
 
         let provider_icon = |harness: HarnessId| match harness {
+            HarnessId::CompanyOs => (crate::icons::WIDGET, None),
             HarnessId::Codex => (crate::icons::OPENAI_MARK, None),
             HarnessId::Cursor => (crate::icons::CURSOR_MARK, None),
             HarnessId::Grok => (crate::icons::GROK_MARK, None),
             HarnessId::Hermes => (crate::icons::HERMES_MARK, None),
             HarnessId::Pi => (crate::icons::PI_MARK, None),
+            HarnessId::Omp => (crate::icons::PI_MARK, None),
             _ => (
                 crate::icons::CLAUDE_MARK,
                 Some(crate::icons::claude_brand()),

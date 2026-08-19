@@ -15,6 +15,24 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 command -v cargo >/dev/null 2>&1 || PATH="$HOME/.cargo/bin:$PATH"
+for required_command in cargo curl npm; do
+  if ! command -v "$required_command" >/dev/null 2>&1; then
+    echo "FAIL: required command is unavailable: $required_command" >&2
+    exit 1
+  fi
+done
+if ! npm --prefix "$ROOT/edge" ls --depth=0 >/dev/null 2>&1; then
+  echo "FAIL: edge dependencies are missing or invalid; run: npm --prefix '$ROOT/edge' ci" >&2
+  exit 1
+fi
+# Respect the active Cargo configuration. This fork is commonly nested inside
+# a parent workspace that redirects target artifacts outside $ROOT/target.
+TARGET_DIR="$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 \
+  | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
+if [[ -z "$TARGET_DIR" ]]; then
+  echo "FAIL: cargo metadata did not report a target directory" >&2
+  exit 1
+fi
 EDGE_PORT="${ZERON_E2E_EDGE_PORT:-27640}"
 EDGE_URL="http://localhost:${EDGE_PORT}"
 TOKEN="alice@org1"
@@ -58,10 +76,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-wait_for() { # wait_for <description> <timeout_s> <command...>
-  local what="$1" timeout="$2"; shift 2
+wait_for() { # wait_for <description> <timeout_s> <watched_pid> <command...>
+  local what="$1" timeout="$2" watched_pid="$3"; shift 3
   local waited=0
   until "$@" >/dev/null 2>&1; do
+    if ! kill -0 "$watched_pid" 2>/dev/null; then
+      echo "FAIL: process $watched_pid exited while waiting for $what" >&2
+      exit 1
+    fi
     sleep 1
     waited=$((waited + 1))
     if [[ "$waited" -ge "$timeout" ]]; then
@@ -79,22 +101,22 @@ else
   # Monitor mode gives the background job its own process group on both macOS
   # and Linux, without depending on the Linux-only `setsid` utility.
   set -m
-  bash -c "cd '$ROOT/edge' && exec npx wrangler dev --port '$EDGE_PORT' --var AUTH_MODE:dev" \
+  bash -c "cd '$ROOT/edge' && exec npx --no-install wrangler dev --port '$EDGE_PORT' --var AUTH_MODE:dev" \
     >"$LOG_DIR/edge.log" 2>&1 &
   EDGE_PID=$!
   set +m
-  wait_for "edge /health" 90 curl -sf -m 3 "$EDGE_URL/health"
+  wait_for "edge /health" 90 "$EDGE_PID" curl -sf -m 3 "$EDGE_URL/health"
 fi
 
 # ── 2. Build the binaries (workspace target is warm in CI/dev) ─────────────────
-echo "build: zeron + e2e_driver"
+echo "build: company-os-desktop + e2e_driver"
 # Two invocations: a single one with `--example` builds ONLY the example
 # (the target filter applies across every -p), silently skipping the zeron
 # bin — the smoke then dies on "No such file or directory".
-(cd "$ROOT" && cargo build -q -p zeron)
+(cd "$ROOT" && cargo build -q -p company-os-desktop)
 (cd "$ROOT" && cargo build -q -p zeron-rpc --example e2e_driver)
-ZERON="$ROOT/target/debug/zeron"
-DRIVER="$ROOT/target/debug/examples/e2e_driver"
+COMPANY_OS_DESKTOP="$TARGET_DIR/debug/company-os-desktop"
+DRIVER="$TARGET_DIR/debug/examples/e2e_driver"
 
 # ── 3. Two headless engines, one user, two devices ─────────────────────────────
 rm -rf "$A_DIR" "$B_DIR"
@@ -104,14 +126,14 @@ start_engine() { # start_engine <data_dir> <ipc_port> <name> <log>
   ZERON_DATA_DIR="$1" ZERON_IPC_PORT="$2" ZERON_DEVICE_NAME="$3" \
     ZERON_EDGE_URL="$EDGE_URL" ZERON_EDGE_TOKEN="$TOKEN" ZERON_ORG_ID="$ORG" \
     ZERON_HARNESS=mock RUST_LOG=info \
-    "$ZERON" headless >"$4" 2>&1 &
+    "$COMPANY_OS_DESKTOP" headless >"$4" 2>&1 &
 }
 
 start_engine "$A_DIR" "$A_PORT" "e2e-device-a" "$LOG_DIR/engine-a.log"; A_PID=$!
 start_engine "$B_DIR" "$B_PORT" "e2e-device-b" "$LOG_DIR/engine-b.log"; B_PID=$!
 
-wait_for "engine A ipc :$A_PORT" 60 bash -c "exec 3<>/dev/tcp/127.0.0.1/$A_PORT"
-wait_for "engine B ipc :$B_PORT" 60 bash -c "exec 3<>/dev/tcp/127.0.0.1/$B_PORT"
+wait_for "engine A ipc :$A_PORT" 60 "$A_PID" bash -c "exec 3<>/dev/tcp/127.0.0.1/$A_PORT"
+wait_for "engine B ipc :$B_PORT" 60 "$B_PID" bash -c "exec 3<>/dev/tcp/127.0.0.1/$B_PORT"
 echo "engines: A pid=$A_PID ipc=:$A_PORT  B pid=$B_PID ipc=:$B_PORT"
 
 # ── 4. Drive the cross-device flow through both IPCs ───────────────────────────

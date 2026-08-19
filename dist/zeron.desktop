@@ -1,12 +1,12 @@
 [Desktop Entry]
 Type=Application
-Name=Zeron
-GenericName=Coding Agent Controller
-Comment=Multi-device controller for coding agents
-Exec=zeron
-TryExec=zeron
-Icon=zeron
+Name=Company OS
+GenericName=Governed Company Workspace
+Comment=Native viewport for governed Company OS work, evidence and approvals
+Exec=company-os-desktop
+TryExec=company-os-desktop
+Icon=company-os-desktop
 Terminal=false
 Categories=Development;Utility;
-Keywords=agent;claude;codex;ai;coding;
-StartupWMClass=zeron
+Keywords=company;agent;governance;approvals;evidence;tasks;
+StartupWMClass=company-os-desktop

@@ -16,9 +16,10 @@ use std::time::Duration;
 
 use chrono::Utc;
 use gpui::{
-    AnyElement, App, Context, Empty, Entity, Focusable as _, IntoElement, KeyBinding, Keystroke,
-    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, SharedString, Subscription,
-    Task, Window, WindowControlArea, actions, div, prelude::*, px,
+    AnyElement, App, Bounds, Context, Empty, Entity, Focusable as _, IntoElement, KeyBinding,
+    Keystroke, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, SharedString,
+    Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions,
+    actions, div, prelude::*, px, size,
 };
 
 use gpui_tokio::Tokio;
@@ -27,6 +28,9 @@ use zeron_proto::{AuthState, WorkspaceScope};
 use zeron_rpc::methods;
 
 use crate::changes::{Changes, ChangesEvent};
+use crate::company::{
+    CompanyEvidenceEvent, CompanyEvidencePage, CompanyHomeEvent, CompanyHomePage,
+};
 use crate::composer::{Composer, ComposerEvent, ComposerInput, ComposerInputEvent};
 use crate::icons::{self, icon};
 use crate::loaders;
@@ -37,6 +41,7 @@ use crate::settings::accounts::AccountsPage;
 use crate::settings::appearance::AppearancePage;
 use crate::settings::archived::ArchivedPage;
 use crate::settings::devices::DevicesPage;
+use crate::settings::extensions::ExtensionsPage;
 use crate::settings::harnesses::HarnessesPage;
 use crate::settings::notifications::{NotificationsEvent, NotificationsPage};
 use crate::settings::shortcuts::{ShortcutsEvent, ShortcutsPage};
@@ -48,7 +53,9 @@ use crate::state::{
     AppState, ConnectionStatus, EngineBootConfig, EngineMode, GatePhase, Indicator, OrgRow,
     format_time_ago, org_name_valid, parse_orgs, sort_memberships,
 };
-use crate::terminal::panel::{TerminalPanel, ToggleTerminal, clamp_terminal_height};
+use crate::terminal::panel::{
+    OpenTerminalPopout, TerminalPanel, ToggleTerminal, clamp_terminal_height,
+};
 use crate::theme::Theme;
 use crate::transcript::{self, Transcript};
 
@@ -59,7 +66,13 @@ use spaces::{AddSpaceFlow, RenameSpaceDialog};
 
 actions!(
     shell,
-    [ToggleSidebar, ToggleChanges, AddSpacePalette, NewSession]
+    [
+        ToggleSidebar,
+        ToggleChanges,
+        AddSpacePalette,
+        NewSession,
+        CycleSessionPreview
+    ]
 );
 
 // ---------------------------------------------------------------------------
@@ -102,6 +115,16 @@ pub fn cluster_buttons_start(is_macos: bool, fullscreen: bool) -> f32 {
 pub fn cluster_clearance(is_macos: bool, fullscreen: bool, container_pad: f32) -> f32 {
     (cluster_buttons_start(is_macos, fullscreen) + CLUSTER_BUTTONS_WIDTH + 8.0 - container_pad)
         .max(0.0)
+}
+
+/// Pure Ctrl-Tab cycling rule, kept separate from GPUI event handling so the
+/// preview never depends on window focus in tests or alternate viewports.
+pub fn next_preview_index(current: Option<usize>, count: usize) -> Option<usize> {
+    if count == 0 {
+        None
+    } else {
+        Some(current.map_or(0, |index| (index + 1) % count))
+    }
 }
 
 /// (Re-)apply the whole app keymap: clears every binding, restores the composer
@@ -147,6 +170,9 @@ pub fn apply_keymap(cx: &mut App, keymap: &KeymapConfig) {
         // Fixed: ⌘K summons the add-space palette (the ⌘K chip in its search
         // bar); pressing it again dismisses.
         KeyBinding::new(&platform_combo("mod-k"), AddSpacePalette, None),
+        // Ctrl-Tab cycles the local chat list without changing the selected
+        // session until the user releases the preview (or clicks one).
+        KeyBinding::new("ctrl-tab", CycleSessionPreview, None),
     ]);
 }
 
@@ -156,6 +182,8 @@ pub enum SettingsSection {
     Devices,
     /// Which harnesses the composer offers (enable/disable toggles).
     Harnesses,
+    /// Company OS' authoritative, read-only extension catalog.
+    Extensions,
     /// Per-provider CLI accounts (login, usage) — labeled "Accounts".
     Agents,
     Appearance,
@@ -165,9 +193,10 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 7] = [
+    pub const ALL: [SettingsSection; 8] = [
         SettingsSection::Devices,
         SettingsSection::Harnesses,
+        SettingsSection::Extensions,
         SettingsSection::Agents,
         SettingsSection::Appearance,
         SettingsSection::Notifications,
@@ -181,6 +210,7 @@ impl SettingsSection {
         match self {
             SettingsSection::Devices => "Devices",
             SettingsSection::Harnesses => "Agents",
+            SettingsSection::Extensions => "Extensions",
             SettingsSection::Agents => "Accounts",
             SettingsSection::Appearance => "Appearance",
             SettingsSection::Notifications => "Notifications",
@@ -193,6 +223,7 @@ impl SettingsSection {
 /// What the main outlet shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
+    Home,
     Chat,
     Settings(SettingsSection),
 }
@@ -207,6 +238,7 @@ pub enum RightSurface {
     Picker,
     Diff(u64),
     Terminal(u64),
+    Evidence(u64),
 }
 
 /// Per-chat panel open flags (zeron parity: `sessionPanels` — the terminal and
@@ -263,6 +295,7 @@ impl SessionPanels {
 /// history — every route the user visited, browser-style).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavEntry {
+    Home,
     /// A chat route; the id of the selected chat ("" = the new-chat canvas).
     Chat(String),
     Settings(SettingsSection),
@@ -666,6 +699,106 @@ fn local_work_phrase(chats: usize, spaces: usize) -> Option<String> {
     }
 }
 
+/// One row of the user menu's "Usage remaining" section: a connected CLI
+/// subscription slot with the headroom it has left.
+#[derive(Debug, Clone, PartialEq)]
+struct SubscriptionUsage {
+    /// Account id — the row's stable element key.
+    key: String,
+    /// "Primary · Pro 20x" — slot name joined with its plan badge.
+    label: String,
+    /// The account's own identity line (email, else display name).
+    identity: Option<String>,
+    /// Consumption of the BINDING window, `None` when the slot reported no
+    /// usage window at all (the engine's probe found nothing to report).
+    used_fraction: Option<f32>,
+}
+
+impl SubscriptionUsage {
+    /// Headroom left, as the whole percent the row prints.
+    fn remaining_percent(&self) -> Option<u32> {
+        self.used_fraction
+            .map(|used| ((1.0 - used) * 100.0).round() as u32)
+    }
+}
+
+/// Consumption of the account's binding usage window. Several windows can be
+/// live at once (5-hour, weekly); the MOST consumed one is what actually caps
+/// the next turn, so headroom reads `1 - max(used)`.
+fn account_used_fraction(account: &zeron_proto::AgentAccount) -> Option<f32> {
+    account
+        .usage_windows
+        .iter()
+        .map(|window| window.used_fraction.clamp(0.0, 1.0))
+        .fold(None, |worst: Option<f32>, used| {
+            Some(worst.map_or(used, |worst| worst.max(used)))
+        })
+}
+
+/// The menu's subscription rows, in the engine's list order. The ACTIVE slot
+/// is the "Primary" one; the rest are numbered by position, which is stable
+/// across reloads because the engine's order is.
+fn subscription_rows(accounts: &[zeron_proto::AgentAccount]) -> Vec<SubscriptionUsage> {
+    accounts
+        .iter()
+        .enumerate()
+        .map(|(ix, account)| {
+            let name = if account.active {
+                "Primary".to_string()
+            } else {
+                format!("Subscription {}", ix + 1)
+            };
+            let label = match &account.plan_label {
+                Some(plan) if !plan.is_empty() => format!("{name} · {plan}"),
+                _ => name,
+            };
+            SubscriptionUsage {
+                key: account.id.clone(),
+                label,
+                identity: account
+                    .email
+                    .clone()
+                    .or_else(|| account.display_name.clone()),
+                used_fraction: account_used_fraction(account),
+            }
+        })
+        .collect()
+}
+
+/// The header figure: headroom pooled across every connected subscription, so
+/// four slots at 90% read as 360%. Slots whose usage is unknown contribute
+/// nothing rather than a guessed 100%.
+fn total_remaining_percent(rows: &[SubscriptionUsage]) -> u32 {
+    rows.iter()
+        .filter_map(SubscriptionUsage::remaining_percent)
+        .sum()
+}
+
+/// Whether the user menu's accounts load should force a fresh usage probe.
+///
+/// Forcing clears the engine's 60s usage cache and re-hits the network for
+/// every slot, so it is reserved for the one case a plain list cannot answer:
+/// no usage window in hand yet (a cold cache lists accounts with no windows,
+/// which would print every row as "—"). Once windows have landed, later opens
+/// ride the engine's cache and stay quiet.
+fn force_usage_for_menu(current: &Loadable<zeron_proto::AgentAccountsSnapshot>) -> bool {
+    match current {
+        Loadable::Ready(snapshot) => !snapshot
+            .accounts
+            .iter()
+            .any(|account| !account.usage_windows.is_empty()),
+        _ => true,
+    }
+}
+
+/// The header's subtitle.
+fn connected_subscriptions_line(count: usize) -> String {
+    format!(
+        "{count} connected subscription{}",
+        if count == 1 { "" } else { "s" }
+    )
+}
+
 fn account_menu_action(scope: Option<WorkspaceScope>, flow: SyncFlow) -> Option<AccountMenuAction> {
     match scope {
         Some(WorkspaceScope::Local) => match flow {
@@ -790,6 +923,20 @@ pub struct Shell {
     right_tab_scroll: gpui::ScrollHandle,
     /// Chat outlet vs settings pages.
     route: Route,
+    /// Native Company OS home projection; constructed lazily so local-only
+    /// chat use pays no HTTP/RPC cost until the home is opened.
+    company_home: Option<Entity<CompanyHomePage>>,
+    /// Event hookup for activity rows that open evidence in the right pane.
+    company_home_sub: Option<Subscription>,
+    /// Evidence readers by right-pane tab id.
+    evidence: std::collections::HashMap<u64, Entity<CompanyEvidencePage>>,
+    /// Link events from evidence readers open the selected target as another
+    /// right-pane tab; retain the subscriptions while their tabs live.
+    evidence_subs: std::collections::HashMap<u64, Subscription>,
+    evidence_seq: u64,
+    /// Ctrl-Tab preview state. The preview is ephemeral and never changes the
+    /// canonical selected chat until explicitly committed.
+    session_preview: Option<usize>,
     /// Route history behind the titlebar back/forward buttons (§ nav history).
     nav: NavHistory,
     devices_page: Option<Entity<DevicesPage>>,
@@ -799,6 +946,7 @@ pub struct Shell {
     shortcuts_page: Option<Entity<ShortcutsPage>>,
     accounts_page: Option<Entity<AccountsPage>>,
     harnesses_page: Option<Entity<HarnessesPage>>,
+    extensions_page: Option<Entity<ExtensionsPage>>,
     shortcuts_sub: Option<Subscription>,
     notifications_sub: Option<Subscription>,
     /// Session-row context menu: (chat id, window position).
@@ -828,6 +976,11 @@ pub struct Shell {
     /// it (a row's FIRST appearance never chimes, so boot stays silent).
     sound_prev: std::collections::HashMap<String, zeron_proto::SessionStatus>,
     user_menu: popover::Popup<()>,
+    /// CLI account slots behind the user menu's "Usage remaining" section.
+    /// Loaded when the menu opens; the previous snapshot keeps rendering
+    /// while a refresh is in flight so reopening never flashes a skeleton.
+    account_usage: Loadable<zeron_proto::AgentAccountsSnapshot>,
+    account_usage_task: Option<Task<()>>,
     /// Inline sidebar error strip (mutation failures); click dismisses.
     sidebar_notice: Option<SharedString>,
     /// Local lifecycle of an in-app update (macOS bundle swap) — the engine's
@@ -917,6 +1070,7 @@ pub struct Shell {
     _ticker: Task<()>,
     _state_observation: Subscription,
     _composer_events: Subscription,
+    _transcript_events: Subscription,
 }
 
 impl Shell {
@@ -939,6 +1093,13 @@ impl Shell {
                     transcript.update(cx, |t, cx| {
                         t.on_own_send(chat_id.clone(), message_id.clone(), cx)
                     });
+                }
+            }
+        });
+        let transcript_events = cx.subscribe(&transcript, {
+            |this: &mut Shell, _, event: &CompanyEvidenceEvent, cx| match event {
+                CompanyEvidenceEvent::OpenEvidence(activity) => {
+                    this.open_evidence_surface(activity.clone(), cx)
                 }
             }
         });
@@ -971,11 +1132,13 @@ impl Shell {
         // straight into a settings section — these pages have no deep link and
         // synthetic input can't reach them on headless compositors.
         let route = match std::env::var("ZERON_OPEN_ROUTE").ok().as_deref() {
+            Some("home") | Some("company") => Route::Home,
             Some("settings") | Some("settings/devices") => {
                 Route::Settings(SettingsSection::Devices)
             }
             Some("settings/agents") => Route::Settings(SettingsSection::Agents),
             Some("settings/harnesses") => Route::Settings(SettingsSection::Harnesses),
+            Some("settings/extensions") => Route::Settings(SettingsSection::Extensions),
             Some("settings/appearance") => Route::Settings(SettingsSection::Appearance),
             Some("settings/notifications") => Route::Settings(SettingsSection::Notifications),
             Some("settings/shortcuts") => Route::Settings(SettingsSection::Shortcuts),
@@ -997,11 +1160,12 @@ impl Shell {
             Some("signin") => Some(GatePhase::SignIn),
             Some("org") => Some(GatePhase::OrgGate),
             Some("failed") => Some(GatePhase::Failed(
-                "Could not reach the zeron engine on port 27901".into(),
+                "Could not reach the Company OS Desktop engine on port 27901".into(),
             )),
             _ => None,
         };
         let nav = NavHistory::new(match route {
+            Route::Home => NavEntry::Home,
             Route::Chat => NavEntry::Chat(String::new()),
             Route::Settings(section) => NavEntry::Settings(section),
         });
@@ -1026,6 +1190,12 @@ impl Shell {
             right_tab_drag: None,
             right_tab_scroll: gpui::ScrollHandle::new(),
             route,
+            company_home: None,
+            company_home_sub: None,
+            evidence: std::collections::HashMap::new(),
+            evidence_subs: std::collections::HashMap::new(),
+            evidence_seq: 0,
+            session_preview: None,
             nav,
             devices_page: None,
             archived_page: None,
@@ -1034,6 +1204,7 @@ impl Shell {
             shortcuts_page: None,
             accounts_page: None,
             harnesses_page: None,
+            extensions_page: None,
             shortcuts_sub: None,
             notifications_sub: None,
             chat_menu: popover::Popup::default(),
@@ -1049,6 +1220,8 @@ impl Shell {
             space_boot_applied: false,
             sound_prev: std::collections::HashMap::new(),
             user_menu: popover::Popup::default(),
+            account_usage: Loadable::Idle,
+            account_usage_task: None,
             sidebar_notice: None,
             update_flow: UpdateFlow::Idle,
             update_task: None,
@@ -1093,6 +1266,7 @@ impl Shell {
             _ticker: ticker,
             _state_observation: observation,
             _composer_events: composer_events,
+            _transcript_events: transcript_events,
         }
     }
 
@@ -1363,7 +1537,8 @@ impl Shell {
     /// new-session canvas, where the titlebar carries no toggle to close it
     /// again (an earlier user request).
     fn right_pane_open(&self, cx: &App) -> bool {
-        !self.active_chat.is_empty() && self.panels.get(&self.panel_key(cx)).changes_open
+        (matches!(self.route, Route::Home) || !self.active_chat.is_empty())
+            && self.panels.get(&self.panel_key(cx)).changes_open
     }
 
     /// The current chat's terminal flag (per-session, in-memory).
@@ -1451,6 +1626,10 @@ impl Shell {
                     .iter()
                     .find(|(k, _, _)| k == tab)
                     .map(|(_, title, _)| (*surface, title.clone())),
+                RightSurface::Evidence(id) => self
+                    .evidence
+                    .get(id)
+                    .map(|page| (*surface, page.read(cx).tab_title())),
                 RightSurface::Picker => None,
             })
             .collect()
@@ -1525,6 +1704,7 @@ impl Shell {
                     changes.update(cx, |changes, cx| changes.ensure_content(cx));
                 }
             }
+            RightSurface::Evidence(_) => {}
             RightSurface::Picker => {}
         }
         cx.notify();
@@ -1567,6 +1747,30 @@ impl Shell {
         self.set_right_active(RightSurface::Diff(id), cx);
     }
 
+    fn open_evidence_surface(
+        &mut self,
+        activity: company_os_viewport::ActivityProjection,
+        cx: &mut Context<Self>,
+    ) {
+        let page = cx.new(|cx| CompanyEvidencePage::new(self.state.clone(), activity, cx));
+        self.evidence_seq += 1;
+        let id = self.evidence_seq;
+        let sub = cx.subscribe(&page, |this: &mut Self, _, event, cx| match event {
+            CompanyEvidenceEvent::OpenEvidence(activity) => {
+                this.open_evidence_surface(activity.clone(), cx);
+            }
+        });
+        self.evidence.insert(id, page);
+        self.evidence_subs.insert(id, sub);
+        let key = self.panel_key(cx);
+        self.right_tabs
+            .entry(key.clone())
+            .or_default()
+            .push(RightSurface::Evidence(id));
+        self.panels.update(&key, |panel| panel.changes_open = true);
+        self.set_right_active(RightSurface::Evidence(id), cx);
+    }
+
     /// The picker's Terminal card / the `+` menu's Terminal row: every click
     /// opens a fresh embedded terminal tab.
     fn add_terminal_surface(&mut self, cx: &mut Context<Self>) {
@@ -1607,6 +1811,10 @@ impl Shell {
                 let panel = self.right_terminal_panel(cx);
                 panel.update(cx, |panel, cx| panel.close_tab_by_key(tab, window, cx));
             }
+            RightSurface::Evidence(id) => {
+                self.evidence.remove(&id);
+                self.evidence_subs.remove(&id);
+            }
             RightSurface::Picker => {}
         }
         self.panels.update(&key, |p| {
@@ -1624,6 +1832,32 @@ impl Shell {
         let terminal = cx.new(|cx| TerminalPanel::new(self.state.clone(), cx));
         self.terminal = Some(terminal.clone());
         terminal
+    }
+
+    fn open_terminal_popout(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.clone();
+        let bounds = Bounds::centered(None, size(px(920.0), px(560.0)), cx);
+        let result = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(640.0), px(360.0))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Company OS Terminal".into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                app_id: Some("company-os-desktop-terminal".into()),
+                ..Default::default()
+            },
+            move |_window, cx| {
+                let panel = cx.new(|cx| TerminalPanel::new(state.clone(), cx));
+                panel.update(cx, |panel, cx| panel.set_open(true, cx));
+                panel
+            },
+        );
+        if let Err(error) = result {
+            tracing::warn!(%error, "failed to open terminal pop-out");
+        }
     }
 
     fn terminal_target(&self, cx: &App) -> f32 {
@@ -1755,6 +1989,46 @@ impl Shell {
 
     // ---- routes / settings ----
 
+    /// Load the CLI account slots the user menu's usage section renders.
+    ///
+    /// The first load forces a usage probe for the same reason the Accounts
+    /// page does ([`force_usage_for_menu`]); later opens ride the engine's
+    /// cache. A snapshot already in hand keeps rendering while the refresh
+    /// runs, so reopening the menu never flashes a skeleton.
+    fn load_account_usage(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.account_usage = Loadable::Error("Engine not connected".into());
+            return;
+        };
+        let force_usage = force_usage_for_menu(&self.account_usage);
+        if !matches!(self.account_usage, Loadable::Ready(_)) {
+            self.account_usage = Loadable::Loading;
+        }
+        self.account_usage_task = Some(cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(
+                    methods::LIST_AGENT_ACCOUNTS,
+                    serde_json::json!({ "forceUsage": force_usage }),
+                )
+                .await;
+            this.update(cx, |shell, cx| {
+                shell.account_usage = match result {
+                    Ok(value) => {
+                        match serde_json::from_value::<zeron_proto::AgentAccountsSnapshot>(value) {
+                            Ok(snapshot) => Loadable::Ready(snapshot),
+                            Err(err) => Loadable::Error(err.to_string()),
+                        }
+                    }
+                    Err(err) => Loadable::Error(err.to_string()),
+                };
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
     /// Close the user menu through the exit animation (no-op when closed).
     fn close_user_menu(&mut self, cx: &mut Context<Self>) {
         if self.user_menu.begin_close() {
@@ -1774,13 +2048,68 @@ impl Shell {
     fn open_settings(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         // Recreate per visit: the page's ListHarnesses load re-probes which
         // CLIs are installed, so installing one shows up on the next open.
-        if section == SettingsSection::Harnesses {
-            self.harnesses_page = None;
+        match section {
+            SettingsSection::Harnesses => self.harnesses_page = None,
+            SettingsSection::Extensions => self.extensions_page = None,
+            _ => {}
         }
         self.route = Route::Settings(section);
         self.nav.push(NavEntry::Settings(section));
         self.close_user_menu(cx);
         self.close_chat_menu(cx);
+        cx.notify();
+    }
+
+    fn open_company_home(&mut self, cx: &mut Context<Self>) {
+        self.route = Route::Home;
+        self.nav.push(NavEntry::Home);
+        self.session_preview = None;
+        self.close_user_menu(cx);
+        self.close_chat_menu(cx);
+        cx.notify();
+    }
+
+    fn cycle_session_preview(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.route, Route::Chat) {
+            return;
+        }
+        let chats: Vec<String> = self
+            .state
+            .read(cx)
+            .chats
+            .iter()
+            .filter(|chat| !chat.archived)
+            .map(|chat| chat.id.clone())
+            .collect();
+        if chats.is_empty() {
+            return;
+        }
+        let current = self.session_preview.or_else(|| {
+            self.state
+                .read(cx)
+                .selected_chat
+                .as_ref()
+                .and_then(|id| chats.iter().position(|candidate| candidate == id))
+        });
+        self.session_preview = next_preview_index(current, chats.len());
+        cx.notify();
+    }
+
+    fn commit_session_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.session_preview.take() else {
+            return;
+        };
+        let chat_id = self
+            .state
+            .read(cx)
+            .chats
+            .iter()
+            .filter(|chat| !chat.archived)
+            .nth(index)
+            .map(|chat| chat.id.clone());
+        if let Some(chat_id) = chat_id {
+            self.open_chat(chat_id, cx);
+        }
         cx.notify();
     }
 
@@ -1809,8 +2138,13 @@ impl Shell {
     /// this triggers dedups against `current()` in [`Self::on_state_changed`].
     fn apply_nav(&mut self, entry: NavEntry, cx: &mut Context<Self>) {
         match entry {
+            NavEntry::Home => {
+                self.route = Route::Home;
+                self.session_preview = None;
+            }
             NavEntry::Chat(chat_id) => {
                 self.route = Route::Chat;
+                self.session_preview = None;
                 let target = (!chat_id.is_empty()).then_some(chat_id);
                 if self.state.read(cx).selected_chat != target {
                     self.state.update(cx, |s, cx| s.select_chat(target, cx));
@@ -1818,6 +2152,7 @@ impl Shell {
             }
             NavEntry::Settings(section) => {
                 self.route = Route::Settings(section);
+                self.session_preview = None;
             }
         }
         self.close_user_menu(cx);
@@ -1844,6 +2179,16 @@ impl Shell {
                     self.harnesses_page = Some(cx.new(|cx| HarnessesPage::new(state, cx)));
                 }
                 match &self.harnesses_page {
+                    Some(page) => page.clone().into_any_element(),
+                    None => Empty.into_any_element(),
+                }
+            }
+            SettingsSection::Extensions => {
+                if self.extensions_page.is_none() {
+                    let state = self.state.clone();
+                    self.extensions_page = Some(cx.new(|cx| ExtensionsPage::new(state, cx)));
+                }
+                match &self.extensions_page {
                     Some(page) => page.clone().into_any_element(),
                     None => Empty.into_any_element(),
                 }
@@ -2415,7 +2760,7 @@ impl Shell {
                     Ok(_) => cx.quit(),
                     Err(err) => {
                         shell.runtime_change_error = Some(format!(
-                            "Could not stop the remote engine: {err}. Run `zeron daemon stop`, then quit and reopen Zeron."
+                            "Could not stop the remote engine: {err}. Run `company-os-desktop daemon stop`, then quit and reopen Company OS."
                         ).into());
                         cx.notify();
                     }
@@ -2657,6 +3002,49 @@ impl Shell {
     /// and control cluster overlay its left end.
     fn render_title_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         match self.route {
+            Route::Home => {
+                let right_controls = self.right_pane_open(cx).then(|| {
+                    let controls = self.render_right_tab_strip(cx);
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .overflow_hidden()
+                        .child(div().flex_1().min_w_0().h_full().child(controls))
+                        .child(header_icon_button(
+                            "toggle-company-evidence",
+                            icons::SIDEBAR_MINIMALISTIC,
+                            &Theme::of(cx).clone(),
+                            cx.listener(|this, _, _, cx| this.toggle_right_pane(cx)),
+                        ))
+                        .into_any_element()
+                });
+                let inner = div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .pt(px(Theme::TITLEBAR_TOP_PAD))
+                    .pl(px(self.title_bar_content_start()))
+                    .pr(px(titlebar_right_padding(
+                        cfg!(target_os = "windows"),
+                        Theme::SPACE_LG,
+                    )))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(Theme::of(cx).text)
+                            .child("Company OS"),
+                    )
+                    .child(div().flex_1())
+                    .when_some(right_controls, |el, controls| el.child(controls));
+                let bar = div().h(px(Theme::TITLEBAR_HEIGHT)).flex_none().child(inner);
+                self.titlebar_drag_region("company-header-titlebar", bar, cx)
+                    .into_any_element()
+            }
             Route::Chat => self.render_session_title_bar(cx),
             Route::Settings(_) => {
                 let inner = div()
@@ -2855,6 +3243,7 @@ impl Shell {
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).clone();
         let inner: AnyElement = match self.route {
+            Route::Home => self.render_chat_sidebar(&theme, cx),
             Route::Settings(section) => self.render_settings_nav(section, &theme, cx),
             Route::Chat => self.render_chat_sidebar(&theme, cx),
         };
@@ -2886,6 +3275,7 @@ impl Shell {
         let section_icon = |item: SettingsSection| match item {
             SettingsSection::Devices => icons::MONITOR,
             SettingsSection::Harnesses => icons::WIDGET,
+            SettingsSection::Extensions => icons::GLOBAL,
             SettingsSection::Agents => icons::KEY_MINIMALISTIC,
             SettingsSection::Appearance => icons::TUNING,
             SettingsSection::Notifications => icons::BELL,
@@ -3376,6 +3766,36 @@ impl Shell {
         // The space filter lives ABOVE the scroll region (fixed) so its
         // dropdown can float without being clipped by the list's overflow.
         let filter_row = self.render_spaces_filter(theme, cx);
+        let home_row = div()
+            .id("company-os-home-nav")
+            .mx(px(Theme::SPACE_SM))
+            .mt(px(Theme::SPACE_SM))
+            .px(px(Theme::SPACE_SM))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .cursor_pointer()
+            .bg(if matches!(self.route, Route::Home) {
+                crate::theme::glass_selected_bg()
+            } else {
+                gpui::transparent_black()
+            })
+            .hover(|style| style.bg(theme.glass_hover()))
+            .on_click(cx.listener(|this, _, _, cx| this.open_company_home(cx)))
+            .child(
+                icon(icons::GLOBAL)
+                    .size(px(16.0))
+                    .text_color(theme.text_muted),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child("Company OS home"),
+            );
 
         div()
             .w(px(self.settings.sidebar_width))
@@ -3384,6 +3804,7 @@ impl Shell {
             .flex_col()
             // (No titlebar strip: the unified window titlebar spans the whole
             // window above this column.)
+            .child(home_row)
             .child(filter_row)
             // The (filtered) Sessions list scrolls inside an EdgeFade scope —
             // a true per-glyph gradient at active overflow edges. Glass-safe
@@ -3488,7 +3909,7 @@ impl Shell {
             }
         } else {
             (
-                format!("Update available — v{latest} · run `zeron update`").into(),
+                format!("Update available — v{latest} · run `company-os-desktop update`").into(),
                 true,
             )
         };
@@ -3611,6 +4032,195 @@ impl Shell {
 
     /// Scope-aware sidebar identity and account menu. Local runtimes advertise
     /// their storage boundary and offer sync; synced runtimes offer sign-out.
+    /// The user menu's "Usage remaining" section: a gauge header carrying the
+    /// pooled headroom and the connected-slot count, then one row per
+    /// subscription (name · plan, identity line, its own remaining percent).
+    ///
+    /// `None` when there is nothing to say — no engine reply yet on a first
+    /// open, or a runtime with no CLI logins at all — so the menu never grows
+    /// an empty block.
+    fn render_usage_section(&self, theme: &Theme) -> Option<AnyElement> {
+        use crate::settings::accounts::{usage_color, usage_level};
+
+        let quiet_line = |text: SharedString| {
+            div()
+                .px(px(8.0))
+                .py(px(6.0))
+                .text_size(px(11.0))
+                .text_color(theme.text_muted.opacity(0.7))
+                .truncate()
+                .child(text)
+                .into_any_element()
+        };
+
+        let snapshot = match &self.account_usage {
+            Loadable::Idle => return None,
+            Loadable::Loading => {
+                return Some(
+                    div()
+                        .child(popover::menu_separator())
+                        .child(quiet_line("Checking subscriptions…".into()))
+                        .into_any_element(),
+                );
+            }
+            Loadable::Error(message) => {
+                let message = message.clone();
+                return Some(
+                    div()
+                        .child(popover::menu_separator())
+                        .child(quiet_line(format!("Usage unavailable — {message}").into()))
+                        .into_any_element(),
+                );
+            }
+            Loadable::Ready(snapshot) => snapshot,
+        };
+
+        let rows = subscription_rows(&snapshot.accounts);
+        if rows.is_empty() {
+            return None;
+        }
+        let total = total_remaining_percent(&rows);
+        let subtitle = connected_subscriptions_line(rows.len());
+
+        let header = div()
+            .px(px(8.0))
+            .py(px(6.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                icon(icons::GAUGE)
+                    .size(px(16.0))
+                    .flex_none()
+                    .text_color(theme.text_muted),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .line_height(px(16.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .truncate()
+                            .child(SharedString::from("Usage remaining")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .line_height(px(15.0))
+                            .text_color(theme.text_muted)
+                            .truncate()
+                            .child(SharedString::from(subtitle)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.5))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(format!("{total}%"))),
+            );
+
+        let account_rows: Vec<AnyElement> = rows
+            .iter()
+            .map(|row| {
+                let initial: SharedString = row
+                    .identity
+                    .as_deref()
+                    .unwrap_or(row.label.as_str())
+                    .chars()
+                    .next()
+                    .map(|c| c.to_uppercase().to_string())
+                    .unwrap_or_else(|| "?".into())
+                    .into();
+                // The percent is headroom, but its tone tracks CONSUMPTION —
+                // the same indigo → amber ≥80% → red ≥95% ramp the Accounts
+                // meters use, so a nearly spent slot reads hot in both places.
+                let percent_color = match row.used_fraction {
+                    Some(used) => usage_color(usage_level(used), theme),
+                    None => theme.text_muted.opacity(0.5),
+                };
+                let percent: SharedString = row
+                    .remaining_percent()
+                    .map(|p| format!("{p}%"))
+                    .unwrap_or_else(|| "—".to_string())
+                    .into();
+                div()
+                    .id(SharedString::from(format!("usage-row-{}", row.key)))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .size(px(22.0))
+                            .flex_none()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(crate::theme::ink(0.03))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text_muted)
+                            .child(initial),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .line_height(px(16.0))
+                                    .text_color(theme.text)
+                                    .truncate()
+                                    .child(SharedString::from(row.label.clone())),
+                            )
+                            .when_some(row.identity.clone(), |el, identity| {
+                                el.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .line_height(px(14.0))
+                                        .text_color(theme.text_muted.opacity(0.7))
+                                        .truncate()
+                                        .child(SharedString::from(identity)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.0))
+                            .text_color(percent_color)
+                            .child(percent),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        Some(
+            div()
+                .child(popover::menu_separator())
+                .child(header)
+                .child(popover::menu_separator())
+                .child(div().flex().flex_col().children(account_rows))
+                .into_any_element(),
+        )
+    }
+
     fn render_user_menu(
         &mut self,
         user_line: SharedString,
@@ -3664,6 +4274,9 @@ impl Shell {
                     this.close_user_menu(cx);
                 } else {
                     this.user_menu.open(());
+                    // Every open refreshes: usage moves between openings, and
+                    // the previous snapshot stays on screen meanwhile.
+                    this.load_account_usage(cx);
                 }
                 cx.notify();
             }))
@@ -3733,6 +4346,9 @@ impl Shell {
                         .truncate()
                         .child(menu_identity),
                 )
+                // Connected CLI subscriptions and what each has left — the
+                // headroom question the identity line above can't answer.
+                .children(self.render_usage_section(theme))
                 .when_some(action, |menu, action| {
                     let row = match action {
                         AccountMenuAction::EnableSync => {
@@ -3829,7 +4445,7 @@ impl Shell {
         } else if remote_engine {
             "Stop daemon and quit"
         } else {
-            "Quit Zeron"
+            "Quit Company OS"
         };
 
         if self.sync_flow == SyncFlow::Enabling && needs_org {
@@ -3854,7 +4470,7 @@ impl Shell {
                 .child(
                     div().mt(px(6.0)).child(popover::dialog_body(
                         &theme,
-                        "Finish signing in in your browser. Zeron will keep using this local workspace until you quit and reopen.",
+                        "Finish signing in in your browser. Company OS will keep using this local viewport cache until you quit and reopen.",
                     )),
                 )
                 .child(
@@ -3898,14 +4514,14 @@ impl Shell {
                     )
                     .into(),
                     (Some(email), None) => format!(
-                        "You're signed in as {email}. Zeron can switch to your synced workspace now."
+                        "You're signed in as {email}. Company OS can switch to your synced viewport now."
                     )
                     .into(),
                     (None, Some(phrase)) => format!(
                         "Bring {phrase} from this device into your synced workspace, or start it fresh."
                     )
                     .into(),
-                    (None, None) => "Zeron can switch to your synced workspace now.".into(),
+                    (None, None) => "Company OS can switch to your synced viewport now.".into(),
                 };
                 let mut actions = div()
                     .mt(px(16.0))
@@ -4094,9 +4710,9 @@ impl Shell {
                     div().mt(px(6.0)).child(popover::dialog_body(
                         &theme,
                         if remote_engine {
-                            "Zeron is using a background daemon. Stop it and quit Zeron, then reopen to start the synced workspace. Existing local sessions stay on this device and will not be uploaded."
+                            "Company OS is using a background daemon. Stop it and quit Company OS, then reopen to start the synced viewport. Existing local cache stays on this device and is not business truth."
                         } else {
-                            "Quit and reopen Zeron to start the synced workspace. Existing local sessions stay on this device and will not be uploaded."
+                            "Quit and reopen Company OS to start the synced viewport. Existing local cache stays on this device and is not business truth."
                         },
                     )),
                 )
@@ -4141,7 +4757,7 @@ impl Shell {
                 .child(
                     div().mt(px(6.0)).child(popover::dialog_body(
                         &theme,
-                        "Zeron will remove your credentials, close the synced workspace, and continue in local mode.",
+                        "Company OS will remove your viewport credentials, close the synced viewport, and continue in local mode.",
                     )),
                 )
                 .child(
@@ -4356,6 +4972,66 @@ impl Shell {
             overlays.push(sync);
         }
 
+        if let Some(preview_index) = self.session_preview {
+            let chats: Vec<_> = self
+                .state
+                .read(cx)
+                .chats
+                .iter()
+                .filter(|chat| !chat.archived)
+                .cloned()
+                .collect();
+            let card = popover::popover_card(&theme)
+                .w(px(360.0))
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.session_preview = None;
+                    cx.notify();
+                }))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(popover::dialog_title(&theme, "Session preview"))
+                .child(
+                    div()
+                        .mb(px(6.0))
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child("Ctrl-Tab to cycle · click to open"),
+                )
+                .children(chats.iter().enumerate().map(|(ix, chat)| {
+                    let selected = ix == preview_index;
+                    let id = chat.id.clone();
+                    let label = chat.title.clone().unwrap_or_else(|| "New session".into());
+                    div()
+                        .id(SharedString::from(format!("session-preview-{ix}")))
+                        .px(px(9.0))
+                        .py(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(if selected {
+                            crate::theme::glass_selected_bg()
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.glass_hover()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.session_preview = this
+                                .state
+                                .read(cx)
+                                .chats
+                                .iter()
+                                .filter(|chat| !chat.archived)
+                                .position(|chat| chat.id == id);
+                            this.commit_session_preview(cx);
+                        }))
+                        .text_size(px(12.0))
+                        .text_color(theme.text)
+                        .child(SharedString::from(label))
+                }))
+                .into_any_element();
+            overlays.push(popover::modal("session-preview", viewport, card));
+        }
+
         overlays
     }
 
@@ -4411,6 +5087,28 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .child(div().flex_1().min_h_0().child(outlet))
+                .into_any_element();
+        }
+
+        if matches!(self.route, Route::Home) {
+            if self.company_home.is_none() {
+                let state = self.state.clone();
+                let page = cx.new(|cx| CompanyHomePage::new(state, cx));
+                self.company_home_sub = Some(cx.subscribe(
+                    &page,
+                    |this: &mut Shell, _, event: &CompanyHomeEvent, cx| match event {
+                        CompanyHomeEvent::OpenEvidence(activity) => {
+                            this.open_evidence_surface(activity.clone(), cx)
+                        }
+                    },
+                ));
+                self.company_home = Some(page);
+            }
+            return div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(self.company_home.clone().expect("home page created"))
                 .into_any_element();
         }
 
@@ -4909,6 +5607,12 @@ impl Shell {
                     panel.update(cx, |panel, cx| panel.select_tab_by_key(tab, cx));
                     panel.into_any_element()
                 }
+                RightSurface::Evidence(id) if self.evidence.contains_key(&id) => self
+                    .evidence
+                    .get(&id)
+                    .cloned()
+                    .expect("checked")
+                    .into_any_element(),
                 _ => self.render_surface_picker(cx),
             }
         } else {
@@ -5107,7 +5811,7 @@ impl Shell {
                     .line_height(px(19.0))
                     .text_color(theme.text_muted)
                     .child(SharedString::from(
-                        "Zeron removed your credentials but could not finish closing the previous synced workspace. Retry before continuing in local mode.",
+                        "Company OS removed your credentials but could not finish closing the previous synced viewport. Retry before continuing in local mode.",
                     )),
             )
             .when_some(self.runtime_change_error.clone(), |card, error| {
@@ -5232,6 +5936,7 @@ impl Shell {
             let is_active = surface == active;
             let icon_path = match surface {
                 RightSurface::Diff(_) => icons::GIT_BRANCH,
+                RightSurface::Evidence(_) => icons::DOCUMENT,
                 _ => icons::TERMINAL,
             };
             // t3 tab hover: the surface icon swaps IN PLACE for the close ✕
@@ -5588,7 +6293,7 @@ impl Shell {
                         .text_size(px(18.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text)
-                        .child(SharedString::from("Log in to Zeron")),
+                        .child(SharedString::from("Log in to Company OS")),
                 )
                 .child(
                     div()
@@ -5743,11 +6448,11 @@ impl Shell {
         // then existing memberships and the account escape hatch.
         let blurb: SharedString = match email {
             Some(email) => format!(
-                "Zeron is organized around workspaces — create one for yourself or your team. Signed in as {email}."
+                "Company OS is organized around governed companies and workspaces. Signed in as {email}."
             )
             .into(),
             None => {
-                "Zeron is organized around workspaces — create one for yourself or your team."
+                "Company OS is organized around governed companies and workspaces."
                     .into()
             }
         };
@@ -6176,6 +6881,7 @@ impl Render for Shell {
         if self.focus_sub.is_none() {
             self.focus_sub = Some(cx.on_focus_lost(window, |this: &mut Shell, window, cx| {
                 match this.route {
+                    Route::Home => window.blur(),
                     Route::Chat => window.focus(&this.composer.focus_handle(cx), cx),
                     // No composer here — clear the stale handle so `focused()`
                     // reads None (the render hook below re-lands focus when the
@@ -6216,6 +6922,12 @@ impl Render for Shell {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenTerminalPopout, _, cx| this.open_terminal_popout(cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &CycleSessionPreview, _, cx| this.cycle_session_preview(cx)),
+            )
             // New session works from anywhere — `open_new_session` routes back
             // to chat itself, so Settings is not a dead spot.
             .on_action(cx.listener(|this, _: &NewSession, _, cx| this.open_new_session(cx)))
@@ -6304,8 +7016,9 @@ impl Render for Shell {
                 // never renders it (zeron __root.tsx `!isSettings && activeChat`
                 // around the diff column) — the per-session open flags stay
                 // intact for the return trip.
-                let on_chat = matches!(self.route, Route::Chat);
-                let right: AnyElement = if on_chat {
+                let show_right = matches!(self.route, Route::Chat)
+                    || (matches!(self.route, Route::Home) && self.right_pane_open(cx));
+                let right: AnyElement = if show_right {
                     self.render_right_pane(cx)
                 } else {
                     Empty.into_any_element()
@@ -6445,6 +7158,127 @@ impl Render for Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn usage_account(
+        id: &str,
+        active: bool,
+        plan: Option<&str>,
+        email: Option<&str>,
+        used: &[f32],
+    ) -> zeron_proto::AgentAccount {
+        zeron_proto::AgentAccount {
+            id: id.into(),
+            harness: zeron_proto::HarnessId::ClaudeCode,
+            email: email.map(str::to_string),
+            plan_label: plan.map(str::to_string),
+            active,
+            usage_windows: used
+                .iter()
+                .map(|used| zeron_proto::AgentUsageWindow {
+                    label: "5h".into(),
+                    used_fraction: *used,
+                    resets_at: None,
+                })
+                .collect(),
+            display_name: None,
+            organization: None,
+            auth_kind: None,
+            switchable: true,
+            saved_at: None,
+        }
+    }
+
+    #[test]
+    fn binding_usage_window_is_the_most_consumed_one() {
+        let account = usage_account("a", true, None, None, &[0.10, 0.72, 0.35]);
+        assert_eq!(account_used_fraction(&account), Some(0.72));
+    }
+
+    #[test]
+    fn a_slot_with_no_usage_window_has_unknown_headroom() {
+        let account = usage_account("a", true, None, None, &[]);
+        assert_eq!(account_used_fraction(&account), None);
+        assert_eq!(subscription_rows(&[account])[0].remaining_percent(), None);
+    }
+
+    #[test]
+    fn active_slot_is_primary_and_the_rest_are_numbered() {
+        let rows = subscription_rows(&[
+            usage_account("a", true, Some("Pro 20x"), Some("one@example.com"), &[0.12]),
+            usage_account(
+                "b",
+                false,
+                Some("Pro 20x"),
+                Some("two@example.com"),
+                &[0.10],
+            ),
+            usage_account("c", false, None, None, &[0.10]),
+        ]);
+        assert_eq!(rows[0].label, "Primary · Pro 20x");
+        assert_eq!(rows[1].label, "Subscription 2 · Pro 20x");
+        // No plan badge — the name stands alone rather than trailing a "·".
+        assert_eq!(rows[2].label, "Subscription 3");
+        assert_eq!(rows[0].identity.as_deref(), Some("one@example.com"));
+        assert_eq!(rows[2].identity, None);
+    }
+
+    #[test]
+    fn header_pools_headroom_across_subscriptions() {
+        let rows = subscription_rows(&[
+            usage_account("a", true, Some("Pro 20x"), None, &[0.12]),
+            usage_account("b", false, Some("Pro 20x"), None, &[0.10]),
+            usage_account("c", false, Some("Pro 20x"), None, &[0.10]),
+            usage_account("d", false, Some("Pro 20x"), None, &[0.08]),
+        ]);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.remaining_percent().unwrap())
+                .collect::<Vec<_>>(),
+            vec![88, 90, 90, 92]
+        );
+        assert_eq!(total_remaining_percent(&rows), 360);
+    }
+
+    #[test]
+    fn unknown_slots_contribute_nothing_to_the_pooled_figure() {
+        let rows = subscription_rows(&[
+            usage_account("a", true, None, None, &[0.25]),
+            usage_account("b", false, None, None, &[]),
+        ]);
+        assert_eq!(total_remaining_percent(&rows), 75);
+    }
+
+    #[test]
+    fn only_a_cold_menu_load_forces_the_usage_probe() {
+        let cold = Loadable::Ready(zeron_proto::AgentAccountsSnapshot {
+            accounts: vec![usage_account("a", true, None, None, &[])],
+            warnings: Vec::new(),
+        });
+        let warm = Loadable::Ready(zeron_proto::AgentAccountsSnapshot {
+            accounts: vec![usage_account("a", true, None, None, &[0.4])],
+            warnings: Vec::new(),
+        });
+        assert!(force_usage_for_menu(&Loadable::Idle));
+        assert!(force_usage_for_menu(&Loadable::Error("boom".into())));
+        // Listed, but the engine's cache was cold — every row would read "—".
+        assert!(force_usage_for_menu(&cold));
+        // Windows in hand: later opens ride the engine's own 60s cache.
+        assert!(!force_usage_for_menu(&warm));
+    }
+
+    #[test]
+    fn subscription_count_line_singularizes() {
+        assert_eq!(connected_subscriptions_line(1), "1 connected subscription");
+        assert_eq!(connected_subscriptions_line(4), "4 connected subscriptions");
+    }
+
+    #[test]
+    fn ctrl_tab_preview_cycles_and_wraps() {
+        assert_eq!(next_preview_index(None, 0), None);
+        assert_eq!(next_preview_index(None, 3), Some(0));
+        assert_eq!(next_preview_index(Some(0), 3), Some(1));
+        assert_eq!(next_preview_index(Some(2), 3), Some(0));
+    }
 
     #[tokio::test]
     async fn remote_shutdown_waits_for_ipc_release() {

@@ -96,6 +96,15 @@ impl RunJournal {
         let _ = std::fs::remove_file(self.attempts_path(chat_id));
     }
 
+    /// Close a chat's live journal handle while preserving its durable file.
+    ///
+    /// Chat deletion owns the decision to remove user-visible history. The
+    /// engine can still release the descriptor and its buffered filesystem
+    /// state immediately without making that retention decision here.
+    pub fn close(&self, chat_id: &str) {
+        self.lock().remove(chat_id);
+    }
+
     /// Append one event; returns its journal seq.
     pub fn append(&self, chat_id: &str, event: &AgentEvent) -> Result<u64, JournalError> {
         let mut files = self.lock();
@@ -283,6 +292,7 @@ mod tests {
             result: None,
             error: None,
             session_id: None,
+            error_class: None,
         }
     }
 

@@ -338,8 +338,11 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
         }
         // AvailableCommands feeds the engine's per-harness command cache, not
         // the transcript.
+        // ContextWindow rides the session row, not the transcript: it is a
+        // gauge of the live prompt, meaningless once the turn is history.
         AgentEvent::AssistantMessageCompleted { .. }
         | AgentEvent::Usage { .. }
+        | AgentEvent::ContextWindow { .. }
         | AgentEvent::AvailableCommands { .. } => {}
     }
 }
@@ -402,8 +405,10 @@ pub fn sidecar_payload(event: &AgentEvent) -> Option<SidecarPayload> {
 
 /// Render-only privacy policy — strip heavy/sensitive tool inputs before a call enters the doc.
 ///
-/// Keeps: command / path / pattern / url / query / todo items / server+tool names.
-/// Drops: WriteFile content, EditFile old/new strings, WebFetch prompt, Mcp/Unknown input.
+/// Keeps: command / path / pattern / url / query / todo items / server+tool
+/// names / subagent description + type.
+/// Drops: WriteFile content, EditFile old/new strings, WebFetch prompt,
+/// Mcp/Unknown input, the subagent's delegated prompt.
 /// Full inputs remain only in the host's local run journal. Idempotent.
 pub fn sanitize_tool_call(call: &ToolCall) -> ToolCall {
     match call {
@@ -424,6 +429,18 @@ pub fn sanitize_tool_call(call: &ToolCall) -> ToolCall {
             server: server.clone(),
             tool: tool.clone(),
             input: None,
+        },
+        // A subagent's description and persona are labels — the transcript's
+        // record of what was delegated, kept like every other tool's name.
+        // The brief itself is a payload and goes the way of WriteFile content.
+        ToolCall::Task {
+            description,
+            subagent_type,
+            ..
+        } => ToolCall::Task {
+            description: description.clone(),
+            subagent_type: subagent_type.clone(),
+            prompt: None,
         },
         ToolCall::Unknown { name, .. } => ToolCall::Unknown {
             name: name.clone(),
@@ -652,6 +669,25 @@ mod tests {
             .collect();
         assert_eq!(text, big);
         assert!(matches!(joined.last().unwrap(), MessagePart::Tool { .. }));
+    }
+
+    #[test]
+    fn a_sanitized_subagent_keeps_its_labels_and_loses_its_brief() {
+        let call = ToolCall::Task {
+            description: "audit the migration set".into(),
+            subagent_type: Some("Explore".into()),
+            prompt: Some("read every migration and report drift".into()),
+        };
+        let clean = sanitize_tool_call(&call);
+        assert_eq!(
+            clean,
+            ToolCall::Task {
+                description: "audit the migration set".into(),
+                subagent_type: Some("Explore".into()),
+                prompt: None,
+            }
+        );
+        assert_eq!(sanitize_tool_call(&clean), clean);
     }
 
     #[test]

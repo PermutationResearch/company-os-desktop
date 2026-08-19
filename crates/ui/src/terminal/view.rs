@@ -458,11 +458,26 @@ impl InputCoalescer {
 pub struct TerminalElement {
     panel: Entity<TerminalPanel>,
     focused: bool,
+    tab_key: Option<u64>,
 }
 
 impl TerminalElement {
     pub fn new(panel: Entity<TerminalPanel>, focused: bool) -> Self {
-        Self { panel, focused }
+        Self {
+            panel,
+            focused,
+            tab_key: None,
+        }
+    }
+
+    /// Read-only grid for a split pane. Input and resize ownership stays with
+    /// the primary active pane, while every split still paints its own PTY.
+    pub fn new_for_tab(panel: Entity<TerminalPanel>, focused: bool, tab_key: u64) -> Self {
+        Self {
+            panel,
+            focused,
+            tab_key: Some(tab_key),
+        }
     }
 }
 
@@ -559,17 +574,22 @@ impl gpui::Element for TerminalElement {
             bounds.top() + px(TERM_PADDING),
         );
         let snapshot = self.panel.update(cx, |panel, cx| {
-            panel.on_grid_metrics(
-                super::panel::GridGeometry {
-                    origin,
-                    cell_w: f32::from(cell_w),
-                    line_h: f32::from(line_h),
-                    cols,
-                    rows,
-                },
-                cx,
-            );
-            panel.active_grid_snapshot(cx)
+            if self.tab_key.is_none() {
+                panel.on_grid_metrics(
+                    super::panel::GridGeometry {
+                        origin,
+                        cell_w: f32::from(cell_w),
+                        line_h: f32::from(line_h),
+                        cols,
+                        rows,
+                    },
+                    cx,
+                );
+                panel.active_grid_snapshot(cx)
+            } else {
+                self.tab_key
+                    .and_then(|key| panel.grid_snapshot_for_key(key, cx))
+            }
         });
         let Some(snapshot) = snapshot else {
             return TerminalPrepaint {

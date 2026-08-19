@@ -7,11 +7,12 @@
 //! `ListHarnesses` probe and the `SetHarnessEnabled` writes at any registered
 //! device over the relay-forwarded RPCs.
 //!
-//! Only Claude Code and Codex ship enabled; the rest are opt-in. A harness
-//! whose CLI is missing on the target device renders dimmed with an install
-//! hint and its toggle inert — enabling an agent that can't run would only
-//! manufacture NotInstalled errors at send time. The engine enforces the same
-//! gate (plus "can't disable the last enabled harness") where the state
+//! Company OS remains the governed default, while every installed ACP agent
+//! and configured compatible provider is available in the composer on first
+//! launch. Settings → Agents can disable any of them. A harness whose CLI or
+//! environment is missing on the target device renders dimmed with an
+//! install/configuration hint and its toggle inert. The engine enforces the
+//! same gate (plus "can't disable the last enabled harness") where the state
 //! lives, so a raced or stale toggle self-corrects from the RPC reply.
 
 use gpui::{
@@ -33,26 +34,60 @@ use crate::theme::Theme;
 /// with a description; the catalog descriptor doesn't carry one).
 pub fn blurb(harness: HarnessId) -> &'static str {
     match harness {
-        HarnessId::ClaudeCode => "Anthropic's coding agent, driven through the Claude Code CLI.",
-        HarnessId::Codex => "OpenAI's coding agent, driven through the Codex CLI.",
+        HarnessId::CompanyOs => {
+            "Governed Company OS work, approvals, evidence and receipts over ACP."
+        }
+        HarnessId::ClaudeCode => {
+            "Anthropic's coding agent; the default Company OS lane admits it through the broker."
+        }
+        HarnessId::Codex => {
+            "OpenAI's coding agent; the default Company OS lane admits it through the broker."
+        }
         HarnessId::Cursor => "Cursor's coding agent, driven through the cursor-agent CLI.",
         HarnessId::Grok => "xAI's Grok Build agent (grok CLI).",
         HarnessId::Hermes => "Nous Research's Hermes Agent (hermes CLI).",
-        HarnessId::Pi => "The pi coding agent (pi CLI).",
+        HarnessId::Pi => {
+            "The pi coding agent; the default Company OS lane admits it through the broker."
+        }
+        HarnessId::Omp => {
+            "Oh My Pi's native ACP agent; the default Company OS lane admits it through the broker."
+        }
+        HarnessId::OpenRouter => {
+            "Free OpenRouter models over a text-only OpenAI-compatible connection; set OPENROUTER_API_KEY."
+        }
+        HarnessId::Local => {
+            "Local OpenAI-compatible models (Ollama, LM Studio or vLLM); set ZERON_LOCAL_BASE_URL."
+        }
         HarnessId::Mock => "Scripted test harness.",
     }
 }
 
-/// The CLI named in the not-installed hint.
+/// The CLI named in the not-installed hint for subprocess harnesses. Compatible
+/// providers use [`availability_hint`] instead.
 pub fn cli_name(harness: HarnessId) -> &'static str {
     match harness {
+        HarnessId::CompanyOs => "company-os-acp",
         HarnessId::ClaudeCode => "claude",
         HarnessId::Codex => "codex",
         HarnessId::Cursor => "cursor-agent",
         HarnessId::Grok => "grok",
         HarnessId::Hermes => "hermes",
         HarnessId::Pi => "pi",
+        HarnessId::Omp => "omp",
+        HarnessId::OpenRouter => "OPENROUTER_API_KEY",
+        HarnessId::Local => "ZERON_LOCAL_BASE_URL",
         HarnessId::Mock => "mock",
+    }
+}
+
+/// The not-installed hint shown below a disabled harness row. Compatible
+/// providers are configured through the launch environment, not installed as
+/// CLIs.
+pub fn availability_hint(harness: HarnessId) -> &'static str {
+    match harness {
+        HarnessId::OpenRouter => "Set OPENROUTER_API_KEY to enable",
+        HarnessId::Local => "Set ZERON_LOCAL_BASE_URL (or OLLAMA_HOST) to enable",
+        _ => "",
     }
 }
 
@@ -357,10 +392,12 @@ impl HarnessesPage {
                     meta.push(
                         div()
                             .text_color(theme.warning_muted.opacity(0.9))
-                            .child(SharedString::from(format!(
-                                "Install the {} CLI to enable",
-                                cli_name(harness)
-                            )))
+                            .child(SharedString::from(match harness {
+                                HarnessId::OpenRouter | HarnessId::Local => {
+                                    availability_hint(harness).to_string()
+                                }
+                                _ => format!("Install the {} CLI to enable", cli_name(harness)),
+                            }))
                             .into_any_element(),
                     );
                 }
@@ -482,5 +519,22 @@ impl Render for HarnessesPage {
                     .children(error)
                     .child(body),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omp_has_a_distinct_settings_identity() {
+        assert_eq!(cli_name(HarnessId::Omp), "omp");
+        assert!(blurb(HarnessId::Omp).contains("Oh My Pi"));
+    }
+
+    #[test]
+    fn compatible_harnesses_show_environment_hints() {
+        assert!(availability_hint(HarnessId::OpenRouter).contains("OPENROUTER_API_KEY"));
+        assert!(availability_hint(HarnessId::Local).contains("ZERON_LOCAL_BASE_URL"));
     }
 }

@@ -40,7 +40,17 @@ pub(crate) enum Incoming {
     Eof,
 }
 
-type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>;
+/// A JSON-RPC error object, with `code`/`data` preserved instead of flattened
+/// to a string — the provider-error classifier needs them intact.
+#[derive(Debug, Clone)]
+pub(crate) struct RpcError {
+    pub code: Option<i64>,
+    pub message: String,
+    #[allow(dead_code)] // captured for diagnostics; classification uses code+message
+    pub data: Option<Value>,
+}
+
+type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, RpcError>>>>>;
 
 #[derive(Clone)]
 pub(crate) struct RpcClient {
@@ -82,7 +92,13 @@ impl RpcClient {
         }
         match rx.await {
             Ok(Ok(result)) => Ok(result),
-            Ok(Err(message)) => Err(HarnessError::Protocol(format!("{method}: {message}"))),
+            // The method prefix stays in the message: existing matchers
+            // (`company_os_authorization_required`) and logs read it, and the
+            // classifier only needs the provider text to be present.
+            Ok(Err(err)) => Err(HarnessError::Provider {
+                code: err.code,
+                message: format!("{method}: {}", err.message),
+            }),
             // Sender dropped: the reader hit EOF and failed all pending.
             Err(_) => Err(HarnessError::Protocol(format!(
                 "{method}: app-server exited before responding"
@@ -172,11 +188,15 @@ async fn read_loop(stdout: ChildStdout, pending: Pending, tx: mpsc::Sender<Incom
                     continue;
                 };
                 let outcome = match msg.get("error") {
-                    Some(err) => Err(err
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| err.to_string())),
+                    Some(err) => Err(RpcError {
+                        code: err.get("code").and_then(Value::as_i64),
+                        message: err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| err.to_string()),
+                        data: err.get("data").cloned(),
+                    }),
                     None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
                 };
                 let _ = sender.send(outcome);

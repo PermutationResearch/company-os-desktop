@@ -3,8 +3,8 @@
 //! implementation covers every ACP agent; [`AcpHarness::grok`] configures it
 //! for xAI's Grok Build (`grok agent stdio`), the first registered agent —
 //! [`AcpHarness::hermes`] (Nous Research, `hermes acp`), [`AcpHarness::pi`]
-//! (pi.dev via `pi-acp`) and [`AcpHarness::cursor`] (`cursor-agent acp`)
-//! followed.
+//! (pi.dev via `pi-acp`), [`AcpHarness::omp`] (Oh My Pi, `omp acp`) and
+//! [`AcpHarness::cursor`] (`cursor-agent acp`) followed.
 //!
 //! - `initialize` (protocolVersion 1, fs/terminal capabilities declined) →
 //!   `session/new`, or `session/load` with a fresh-session fallback when
@@ -33,7 +33,7 @@ mod cursor;
 mod normalize;
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -46,13 +46,17 @@ use tokio::io::AsyncBufReadExt;
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
+use company_os_viewport::{events_from_acp_update, sanitize_agent_events};
 use zeron_proto::{
-    AgentEvent, DoneStatus, HarnessId, Model, ModelOption, ModelOptionChoice, ReasoningLevel,
-    RunRequest, SlashCommand, SteeringMode, UserInputAnswer, UserInputQuestion,
+    AgentEvent, DoneStatus, HarnessId, Model, ModelOption, ModelOptionChoice, ProviderErrorClass,
+    ReasoningLevel, RunRequest, SlashCommand, SteeringMode, UserInputAnswer, UserInputQuestion,
 };
 
+use crate::company_auth::{CompanyOsBinding, CompanyOsRuntimeGrant, VerifiedCompanyAuthorization};
 use crate::jsonrpc::{Incoming, RpcClient};
-use crate::{Harness, HarnessError, RunControls, Signal, send_signal, shutdown_child};
+use crate::{
+    Harness, HarnessError, HarnessExecutionLane, RunControls, Signal, send_signal, shutdown_child,
+};
 use normalize::{cursor_todo_events, map_update, parse_commands, preferred_allow_option};
 
 /// Per-agent configuration: which binary to spawn and what to tell the picker.
@@ -100,6 +104,55 @@ struct AcpAgentSpec {
 
 fn identity_transform(_reasoning: Option<ReasoningLevel>, text: &str) -> String {
     text.to_owned()
+}
+
+fn company_os_acp_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(root) = std::env::var_os("HSMII_HOME").map(PathBuf::from) {
+        paths.push(root.join("scripts").join("company-os-acp"));
+    }
+    if let Some(root) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).ancestors().nth(4) {
+        paths.push(root.join("scripts").join("company-os-acp"));
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        paths.push(
+            home.join("hyper-stigmergic-morphogenesisII")
+                .join("scripts")
+                .join("company-os-acp"),
+        );
+    }
+    paths
+}
+
+fn company_os_spec() -> AcpAgentSpec {
+    AcpAgentSpec {
+        id: HarnessId::CompanyOs,
+        display_name: "Company OS",
+        executable: "company-os-acp",
+        env_override: "COMPANY_OS_ACP_EXECUTABLE",
+        args: &[],
+        npx_package: None,
+        extra_paths: company_os_acp_paths,
+        cli_executable: "company-os-acp",
+        cli_extra_paths: company_os_acp_paths,
+        install_hint: "company-os-acp (set COMPANY_OS_ACP_EXECUTABLE or HSMII_HOME; the host must provide verified HSM_ACP_VERIFIED_* authority and provider configuration)",
+        models: || {
+            vec![Model {
+                id: "company-os-policy".into(),
+                label: "Company OS policy".into(),
+                description: Some(
+                    "Model and provider are selected by governed Company OS policy".into(),
+                ),
+                reasoning_levels: Vec::new(),
+                options: Vec::new(),
+            }]
+        },
+        steering_mode: SteeringMode::TurnBoundary,
+        reasoning_levels: &[],
+        prompt_transform: identity_transform,
+        effort_values: default_effort_values,
+        ladder_extras: &[],
+    }
 }
 
 /// PATH + login-shell + extra dirs + node-version-manager scan for a binary.
@@ -479,10 +532,64 @@ fn pi_spec() -> AcpAgentSpec {
     }
 }
 
+fn omp_install_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        paths.push(home.join(".local").join("bin").join("omp"));
+        paths.push(home.join(".bun").join("bin").join("omp"));
+        paths.push(home.join(".npm-global").join("bin").join("omp"));
+    }
+    paths.push(PathBuf::from("/opt/homebrew/bin/omp"));
+    paths.push(PathBuf::from("/usr/local/bin/omp"));
+    paths
+}
+
+const OMP_REASONING_LEVELS: &[ReasoningLevel] = &[
+    ReasoningLevel::Minimal,
+    ReasoningLevel::Low,
+    ReasoningLevel::Medium,
+    ReasoningLevel::High,
+    ReasoningLevel::XHigh,
+    ReasoningLevel::Max,
+];
+
+fn omp_spec() -> AcpAgentSpec {
+    AcpAgentSpec {
+        id: HarnessId::Omp,
+        display_name: "Oh My Pi",
+        executable: "omp",
+        env_override: "OMP_ACP_EXECUTABLE",
+        args: &["acp"],
+        npx_package: None,
+        extra_paths: omp_install_paths,
+        cli_executable: "omp",
+        cli_extra_paths: omp_install_paths,
+        install_hint: "Oh My Pi (`omp`; searched PATH, the login shell's PATH, ~/.local/bin, \
+             ~/.bun/bin, ~/.npm-global/bin, /opt/homebrew/bin, and /usr/local/bin; install \
+             with `brew install can1357/tap/omp` or `curl -fsSL https://omp.sh/install | sh`; \
+             set OMP_ACP_EXECUTABLE to override)",
+        // OMP advertises the configured provider/model catalog during
+        // `session/new`; governed discovery uses these credential-blind rows,
+        // while a direct live probe supersedes them when it is available.
+        models: crate::omp_catalog::models,
+        // OMP exposes standard ACP cancellation but no mid-turn steering
+        // extension; queued steering therefore lands at the next boundary.
+        steering_mode: SteeringMode::TurnBoundary,
+        reasoning_levels: OMP_REASONING_LEVELS,
+        prompt_transform: identity_transform,
+        effort_values: default_effort_values,
+        ladder_extras: &[],
+    }
+}
+
 /// The ACP harness. Construct with [`AcpHarness::grok`]; tests point it at a
 /// fake agent with [`AcpHarness::with_executable`].
 pub struct AcpHarness {
     spec: AcpAgentSpec,
+    /// `Some` means the selected provider is only allowed to launch through
+    /// the Company OS broker. `None` preserves the explicit local/dev ACP
+    /// constructors (and the dedicated Company OS harness).
+    governed_provider: Option<HarnessId>,
     executable: Option<PathBuf>,
     /// Grace between `session/cancel` and SIGTERM.
     interrupt_grace: Duration,
@@ -495,16 +602,120 @@ pub struct AcpHarness {
     models_cache: tokio::sync::OnceCell<Vec<Model>>,
 }
 
+/// The only environment contract a provider broker receives. The values are
+/// all non-secret, server-owned grant metadata; provider credentials, bearer
+/// tokens, and the ACP authority handoff are intentionally absent.
+fn broker_environment(grant: &CompanyOsRuntimeGrant, model: Option<&str>) -> Vec<(String, String)> {
+    let mut environment = vec![
+        (
+            "COMPANY_OS_BROKER_PROVIDER".to_owned(),
+            grant.provider.clone(),
+        ),
+        (
+            "COMPANY_OS_BROKER_COMPANY_ID".to_owned(),
+            grant.company_id.clone(),
+        ),
+        (
+            "COMPANY_OS_BROKER_PRINCIPAL".to_owned(),
+            grant.principal.clone(),
+        ),
+        ("COMPANY_OS_BROKER_SCOPES".to_owned(), grant.scopes.clone()),
+        ("COMPANY_OS_BROKER_RUN_ID".to_owned(), grant.run_id.clone()),
+    ];
+    if let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) {
+        // Model/provider selection is non-secret receipt metadata. The broker
+        // may use it to seed the provider's ACP session, but credentials stay
+        // on the broker side and never enter this environment contract.
+        environment.push(("COMPANY_OS_BROKER_MODEL".to_owned(), model.to_owned()));
+    }
+    if let Some(version) = grant.policy_version.as_deref().filter(|v| !v.is_empty()) {
+        environment.push((
+            "COMPANY_OS_BROKER_POLICY_VERSION".to_owned(),
+            version.to_owned(),
+        ));
+    }
+    environment
+}
+
+/// Non-secret launch context for the direct Company OS harness: the verified
+/// identity handoff plus the company's governance-adopted chat model, if one
+/// has been adopted through the model-governance parity gate.
+struct CompanyOsLaunch {
+    authorization: VerifiedCompanyAuthorization,
+    governed_model: Option<String>,
+}
+
+/// The environment contract the direct Company OS ACP child receives: the
+/// response-derived identity handoff, and — when the company has adopted one —
+/// the governed model as `HSM_ACP_MODEL`. Setting it here makes the adopted
+/// model beat both the desktop's ambient environment and the launcher's env
+/// file, so "selected by governed Company OS policy" is enforced, not aspirational.
+fn company_os_environment(launch: &CompanyOsLaunch) -> Vec<(String, String)> {
+    let mut environment = vec![
+        (
+            "HSM_ACP_VERIFIED_COMPANY_ID".to_owned(),
+            launch.authorization.company_id.clone(),
+        ),
+        (
+            "HSM_ACP_VERIFIED_PRINCIPAL".to_owned(),
+            launch.authorization.principal.clone(),
+        ),
+        (
+            "HSM_ACP_VERIFIED_SCOPES".to_owned(),
+            launch.authorization.scopes.clone(),
+        ),
+    ];
+    if let Some(model) = launch
+        .governed_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    {
+        environment.push(("HSM_ACP_MODEL".to_owned(), model.to_owned()));
+    }
+    environment
+}
+
+/// Host-only state for one admitted provider run. The binding contains the
+/// transport secrets needed for Company OS receipts and never enters the
+/// broker environment.
+struct GovernedRuntime {
+    binding: CompanyOsBinding,
+    grant: CompanyOsRuntimeGrant,
+}
+
 impl AcpHarness {
     fn with_spec(spec: AcpAgentSpec) -> Self {
         Self {
             spec,
+            governed_provider: None,
             executable: None,
             interrupt_grace: Duration::from_secs(2),
             kill_grace: Duration::from_secs(3),
             commands: tokio::sync::OnceCell::new(),
             models_cache: tokio::sync::OnceCell::new(),
         }
+    }
+
+    /// Company OS' governed ACP boundary. The host verifies authority before
+    /// launch; no bearer or principal token is sent in ACP frames or args.
+    pub fn company_os() -> Self {
+        Self::with_spec(company_os_spec())
+    }
+
+    /// Construct a provider slot whose execution must cross the Company OS
+    /// broker. The provider id remains visible to the picker, but the direct
+    /// provider CLI is never the launch target for this constructor.
+    pub fn governed(provider: HarnessId) -> Option<Self> {
+        let mut harness = match provider {
+            HarnessId::ClaudeCode => Self::claude(),
+            HarnessId::Codex => Self::codex(),
+            HarnessId::Pi => Self::pi(),
+            HarnessId::Omp => Self::omp(),
+            _ => return None,
+        };
+        harness.governed_provider = Some(provider);
+        Some(harness)
     }
 
     /// Claude Code over ACP — the org-maintained `claude-agent-acp` adapter
@@ -540,6 +751,11 @@ impl AcpHarness {
         Self::with_spec(pi_spec())
     }
 
+    /// Oh My Pi (`omp acp`) through its first-party native ACP server.
+    pub fn omp() -> Self {
+        Self::with_spec(omp_spec())
+    }
+
     /// Use a fixed agent binary instead of PATH/known-location resolution.
     pub fn with_executable(mut self, path: impl Into<PathBuf>) -> Self {
         self.executable = Some(path.into());
@@ -560,10 +776,60 @@ impl AcpHarness {
         self.resolve_launch().map(|(program, _)| program)
     }
 
+    /// Test seam exposing the complete launch contract. Governed providers
+    /// return the Company OS broker plus its provider/protocol arguments;
+    /// direct constructors return their native ACP command.
+    #[doc(hidden)]
+    pub fn launch_command(&self) -> Result<(PathBuf, Vec<String>), HarnessError> {
+        self.resolve_launch()
+    }
+
     /// Resolve what to spawn: the adapter binary itself, or `npx -y <pinned>`
     /// when the binary isn't installed but npx is. Returns the program plus
     /// the full argument list (npx package prefix + the spec's ACP args).
     fn resolve_launch(&self) -> Result<(PathBuf, Vec<String>), HarnessError> {
+        if let Some(provider) = self.governed_provider {
+            let provider_name = crate::runtime_policy::broker_provider_name(provider)
+                .ok_or_else(|| HarnessError::Protocol("unsupported governed provider".into()))?;
+            let executable = self
+                .executable
+                .clone()
+                .or_else(|| {
+                    std::env::var_os(crate::runtime_policy::PROVIDER_BROKER_EXECUTABLE_ENV)
+                        .filter(|value| !value.is_empty())
+                        .map(PathBuf::from)
+                })
+                .or_else(|| {
+                    find_on_paths(
+                        crate::runtime_policy::PROVIDER_BROKER_NAME,
+                        Self::company_os_provider_broker_paths(),
+                    )
+                })
+                .ok_or_else(|| {
+                    HarnessError::NotInstalled(
+                        "Company OS provider broker is not configured or installed; set "
+                            .to_owned()
+                            + crate::runtime_policy::PROVIDER_BROKER_EXECUTABLE_ENV,
+                    )
+                })?;
+            if executable.file_name().and_then(|name| name.to_str())
+                != Some(crate::runtime_policy::PROVIDER_BROKER_NAME)
+            {
+                return Err(HarnessError::NotInstalled(
+                    "governed providers must launch through the Company OS provider broker"
+                        .to_owned(),
+                ));
+            }
+            return Ok((
+                executable,
+                vec![
+                    "--provider".into(),
+                    provider_name.into(),
+                    "--protocol".into(),
+                    "acp".into(),
+                ],
+            ));
+        }
         let spec_args: Vec<String> = self.spec.args.iter().map(|a| a.to_string()).collect();
         if let Some(p) = &self.executable {
             return Ok((p.clone(), spec_args));
@@ -586,11 +852,181 @@ impl AcpHarness {
         Err(HarnessError::NotInstalled(self.spec.install_hint.into()))
     }
 
-    fn spawn_agent(&self, cwd: Option<&str>) -> Result<(Child, crate::StderrTail), HarnessError> {
+    fn company_os_provider_broker_paths() -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if let Some(root) = std::env::var_os("HSMII_HOME").map(PathBuf::from) {
+            paths.push(
+                root.join("scripts")
+                    .join(crate::runtime_policy::PROVIDER_BROKER_NAME),
+            );
+        }
+        if let Some(root) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).ancestors().nth(4) {
+            paths.push(
+                root.join("scripts")
+                    .join(crate::runtime_policy::PROVIDER_BROKER_NAME),
+            );
+        }
+        paths
+    }
+
+    /// Validate the local Company OS binding before an ACP child starts. The
+    /// child receives only the response-derived identity/scopes; bearer and
+    /// principal tokens stay in this host-side request. If validation is not
+    /// available, let the deny-all adapter start so it can render an
+    /// answerable authorization panel instead of failing as an opaque spawn.
+    ///
+    /// A verified launch also resolves the company's governance-adopted chat
+    /// model so the child runs on what policy adopted rather than whatever the
+    /// launcher's env file says. Model resolution is best-effort: a company
+    /// that has adopted no model, or a console that cannot answer, falls back
+    /// to the launcher's local provider configuration, which still fails
+    /// closed when nothing is configured at all.
+    async fn company_authorization(&self) -> Option<CompanyOsLaunch> {
+        if self.spec.id != HarnessId::CompanyOs {
+            return None;
+        }
+        let binding = match CompanyOsBinding::from_environment() {
+            Ok(binding) => binding,
+            Err(error) => {
+                tracing::debug!(target: "zeron_harness::acp", %error, "Company OS authorization material unavailable");
+                return None;
+            }
+        };
+        let authorization = match binding.verify().await {
+            Ok(authorization) => authorization,
+            Err(error) => {
+                tracing::debug!(target: "zeron_harness::acp", %error, "Company OS authorization validation unavailable");
+                return None;
+            }
+        };
+        let governed_model = match binding.active_governed_model().await {
+            Ok(model) => model,
+            Err(error) => {
+                tracing::debug!(target: "zeron_harness::acp", %error, "Company OS governed model unavailable; launcher falls back to local provider configuration");
+                None
+            }
+        };
+        Some(CompanyOsLaunch {
+            authorization,
+            governed_model,
+        })
+    }
+
+    async fn admit_governed_runtime(
+        &self,
+        model: Option<&str>,
+    ) -> Result<Option<GovernedRuntime>, HarnessError> {
+        let Some(provider) = self.governed_provider else {
+            return Ok(None);
+        };
+        let provider = crate::runtime_policy::broker_provider_name(provider)
+            .ok_or_else(|| HarnessError::Protocol("unsupported governed provider".into()))?;
+        let binding = CompanyOsBinding::from_environment().map_err(HarnessError::Protocol)?;
+        let grant = binding
+            .admit_provider_runtime_with_model(provider, model)
+            .await
+            .map_err(HarnessError::Protocol)?;
+        Ok(Some(GovernedRuntime { binding, grant }))
+    }
+
+    async fn spawn_run_agent(
+        &self,
+        cwd: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<(Child, crate::StderrTail, Option<GovernedRuntime>), HarnessError> {
+        crate::runtime_policy::validate_model_selection(self.spec.id, model)
+            .map_err(HarnessError::Protocol)?;
+        let canonical_model = model.map(|model| {
+            if self.spec.id == HarnessId::Omp {
+                crate::runtime_policy::canonical_omp_model(model)
+            } else {
+                model.trim().to_owned()
+            }
+        });
+        let runtime = self
+            .admit_governed_runtime(canonical_model.as_deref())
+            .await?;
+        let company_launch = self.company_authorization().await;
+        let spawned = self.spawn_agent_with_context(
+            cwd,
+            company_launch.as_ref(),
+            runtime.as_ref().map(|runtime| &runtime.grant),
+            canonical_model.as_deref(),
+        );
+        match spawned {
+            Ok((child, stderr_tail)) => Ok((child, stderr_tail, runtime)),
+            Err(error) => {
+                if let Some(runtime) = runtime.as_ref()
+                    && let Err(settlement_error) = runtime
+                        .binding
+                        .settle_runtime_run(&runtime.grant, "error", Some(&error.to_string()))
+                        .await
+                {
+                    return Err(HarnessError::Protocol(format!(
+                        "{error}; Company OS could not settle the admitted run: {settlement_error}"
+                    )));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn spawn_agent(
+        &self,
+        cwd: Option<&str>,
+    ) -> Result<(Child, crate::StderrTail), HarnessError> {
+        let company_launch = self.company_authorization().await;
+        self.spawn_agent_with_context(cwd, company_launch.as_ref(), None, None)
+    }
+
+    fn spawn_agent_with_context(
+        &self,
+        cwd: Option<&str>,
+        company_launch: Option<&CompanyOsLaunch>,
+        runtime_grant: Option<&CompanyOsRuntimeGrant>,
+        model: Option<&str>,
+    ) -> Result<(Child, crate::StderrTail), HarnessError> {
         let (exe, args) = self.resolve_launch()?;
         let mut cmd = Command::new(&exe);
         cmd.args(args);
-        crate::compose_child_path(&mut cmd, &exe);
+        if self.governed_provider.is_some() {
+            let grant = runtime_grant.ok_or_else(|| {
+                HarnessError::Protocol(
+                    "Company OS governed provider requires a runtime grant".into(),
+                )
+            })?;
+            let expected_provider = self
+                .governed_provider
+                .and_then(crate::runtime_policy::broker_provider_name)
+                .ok_or_else(|| HarnessError::Protocol("unsupported governed provider".into()))?;
+            if grant.provider != expected_provider {
+                return Err(HarnessError::Protocol(
+                    "Company OS runtime grant provider does not match the selected provider".into(),
+                ));
+            }
+            // A broker is a trust boundary, not a child that inherits the
+            // desktop's ambient credentials. Rebuild its environment from the
+            // server-owned grant only.
+            cmd.env_clear();
+            for (name, value) in broker_environment(grant, model) {
+                cmd.env(name, value);
+            }
+        } else {
+            crate::compose_child_path(&mut cmd, &exe);
+        }
+        if self.spec.id == HarnessId::CompanyOs {
+            // Never inherit a caller-authored authority handoff. Only the
+            // response of the host-side principal-session validation below
+            // may populate these variables for the ACP child.
+            cmd.env_remove("HSM_ACP_VERIFIED_COMPANY_ID")
+                .env_remove("HSM_ACP_VERIFIED_PRINCIPAL")
+                .env_remove("HSM_ACP_VERIFIED_SCOPES");
+        }
+        if let Some(launch) = company_launch {
+            for (name, value) in company_os_environment(launch) {
+                cmd.env(name, value);
+            }
+        }
         if let Some(cwd) = cwd.filter(|c| !c.is_empty()) {
             cmd.current_dir(cwd);
         }
@@ -625,7 +1061,7 @@ impl AcpHarness {
     /// refuses sessions before login still surfaces whatever the handshake
     /// advertised.
     async fn discover_commands(&self) -> Result<Vec<SlashCommand>, HarnessError> {
-        let (mut child, _stderr) = self.spawn_agent(None)?;
+        let (mut child, _stderr) = self.spawn_agent(None).await?;
         let (client, mut incoming) = match (child.stdin.take(), child.stdout.take()) {
             (Some(stdin), Some(stdout)) => RpcClient::new(stdin, stdout),
             _ => {
@@ -689,7 +1125,7 @@ impl AcpHarness {
     /// wire is the source of truth — the spec's static catalog only enriches
     /// matching entries and names the pick when the agent advertises nothing.
     async fn discover_models(&self) -> Result<Vec<Model>, HarnessError> {
-        let (mut child, _stderr) = self.spawn_agent(None)?;
+        let (mut child, _stderr) = self.spawn_agent(None).await?;
         let (client, _incoming) = match (child.stdin.take(), child.stdout.take()) {
             (Some(stdin), Some(stdout)) => RpcClient::new(stdin, stdout),
             _ => {
@@ -985,6 +1421,13 @@ impl Harness for AcpHarness {
     fn display_name(&self) -> &str {
         self.spec.display_name
     }
+    fn execution_lane(&self) -> HarnessExecutionLane {
+        if self.spec.id == HarnessId::CompanyOs || self.governed_provider.is_some() {
+            HarnessExecutionLane::CompanyOsBroker
+        } else {
+            HarnessExecutionLane::LocalDevelopment
+        }
+    }
     fn supports_steering(&self) -> bool {
         true
     }
@@ -1000,6 +1443,9 @@ impl Harness for AcpHarness {
     /// adapter does NOT count when the CLI itself is missing. Explicit
     /// executables (tests, `*_EXECUTABLE` overrides) always count.
     fn installed(&self) -> bool {
+        if self.governed_provider.is_some() {
+            return self.resolve_launch().is_ok();
+        }
         if self.executable.is_some() {
             return true;
         }
@@ -1015,6 +1461,12 @@ impl Harness for AcpHarness {
     /// absent binary still surfaces as NotInstalled, like before.
     async fn models(&self) -> Result<Vec<Model>, HarnessError> {
         self.resolve_launch()?;
+        // Provider discovery is not a governed run. Do not mint a durable
+        // Company OS agent_run merely to populate a picker; the broker's
+        // runtime grant is created only by `run` below.
+        if self.governed_provider.is_some() {
+            return Ok((self.spec.models)());
+        }
         if let Some(models) = self.models_cache.get() {
             return Ok(models.clone());
         }
@@ -1028,6 +1480,12 @@ impl Harness for AcpHarness {
     }
 
     async fn commands(&self) -> Result<Vec<SlashCommand>, HarnessError> {
+        if self.governed_provider.is_some() {
+            self.resolve_launch()?;
+            // Slash-command discovery is likewise advisory and must not
+            // create a server-owned run outside an actual user turn.
+            return Ok(Vec::new());
+        }
         self.commands
             .get_or_try_init(|| self.discover_commands())
             .await
@@ -1039,7 +1497,9 @@ impl Harness for AcpHarness {
         request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
-        let (mut child, stderr_tail) = self.spawn_agent(Some(&request.cwd))?;
+        let (mut child, stderr_tail, governed_runtime) = self
+            .spawn_run_agent(Some(&request.cwd), request.model.as_deref())
+            .await?;
         let stdin = child
             .stdin
             .take()
@@ -1064,6 +1524,7 @@ impl Harness for AcpHarness {
             interrupt_grace: self.interrupt_grace,
             kill_grace: self.kill_grace,
             stderr_tail,
+            governed_runtime,
         }));
 
         Ok(futures::stream::unfold(event_rx, |mut rx| async move {
@@ -1091,6 +1552,7 @@ struct Session {
     interrupt_grace: Duration,
     kill_grace: Duration,
     stderr_tail: crate::StderrTail,
+    governed_runtime: Option<GovernedRuntime>,
 }
 
 fn initialize_params(harness: HarnessId) -> Value {
@@ -1104,11 +1566,16 @@ fn initialize_params(harness: HarnessId) -> Value {
     if harness == HarnessId::Cursor {
         capabilities["_meta"] = json!({ "parameterizedModelPicker": true });
     }
+    let (name, title) = if harness == HarnessId::CompanyOs {
+        ("company-os-desktop", "Company OS")
+    } else {
+        ("zeron", "Zeron")
+    };
     json!({
         "protocolVersion": 1,
         "clientInfo": {
-            "name": "zeron",
-            "title": "Zeron",
+            "name": name,
+            "title": title,
             "version": env!("CARGO_PKG_VERSION"),
         },
         // Declined: agents fall back to their own fs/terminal access, which
@@ -1345,11 +1812,16 @@ fn config_option_sets(
 }
 
 /// The events of one `session/update` notification, session-filtered.
-fn session_update_events(params: &Value, session_id: &str) -> Vec<AgentEvent> {
+fn session_update_events(params: &Value, session_id: &str, harness: HarnessId) -> Vec<AgentEvent> {
     if params.get("sessionId").and_then(Value::as_str) != Some(session_id) {
         return Vec::new();
     }
-    map_update(params.get("update").unwrap_or(&Value::Null))
+    let update = params.get("update").unwrap_or(&Value::Null);
+    if harness == HarnessId::CompanyOs {
+        return events_from_acp_update(update)
+            .unwrap_or_else(|| sanitize_agent_events(map_update(update)));
+    }
+    map_update(update)
 }
 
 /// Per-turn token usage from a settled `session/prompt` response, when the
@@ -1373,23 +1845,92 @@ fn usage_from_response(res: &Result<Value, HarnessError>) -> Option<AgentEvent> 
 fn stop_outcome(
     res: &Result<Value, HarnessError>,
     interrupted: bool,
-) -> (DoneStatus, Option<String>) {
+) -> (DoneStatus, Option<String>, Option<ProviderErrorClass>) {
     if interrupted {
-        return (DoneStatus::Interrupted, None);
+        return (DoneStatus::Interrupted, None, None);
     }
     match res {
         Ok(resp) => match resp.get("stopReason").and_then(Value::as_str) {
-            Some("cancelled") => (DoneStatus::Interrupted, None),
+            Some("cancelled") => (DoneStatus::Interrupted, None, None),
             Some("refusal") => (
                 DoneStatus::Errored,
                 Some("The agent refused to continue.".to_owned()),
+                None,
             ),
             // end_turn / max_tokens / max_turn_requests: the turn ended;
             // partial output is already in the doc.
-            _ => (DoneStatus::Completed, None),
+            _ => (DoneStatus::Completed, None, None),
         },
-        Err(e) => (DoneStatus::Errored, Some(e.to_string())),
+        Err(e) => (
+            DoneStatus::Errored,
+            Some(e.to_string()),
+            Some(classify_provider_error(e)),
+        ),
     }
+}
+
+/// Classify an adapter failure into the credential-pool vocabulary.
+/// Delegates to [`HarnessError::provider_error_class`] so the engine (which
+/// classifies `harness.run()` failures) shares one implementation.
+fn classify_provider_error(error: &HarnessError) -> ProviderErrorClass {
+    error.provider_error_class()
+}
+
+/// A governed ACP turn may only be reported as completed after Company OS
+/// records its nonterminal receipt. Local runs keep the ordinary outcome.
+async fn governed_turn_outcome(
+    runtime: Option<&GovernedRuntime>,
+    status: DoneStatus,
+    error: Option<String>,
+) -> (DoneStatus, Option<String>, bool) {
+    if status != DoneStatus::Completed {
+        return (status, error, false);
+    }
+    let Some(runtime) = runtime else {
+        return (status, error, false);
+    };
+    match runtime
+        .binding
+        .record_runtime_turn(&runtime.grant, Some("ACP turn completed"))
+        .await
+    {
+        Ok(()) => (status, error, false),
+        Err(receipt_error) => (
+            DoneStatus::Errored,
+            Some(format!("Company OS turn receipt failed: {receipt_error}")),
+            true,
+        ),
+    }
+}
+
+fn company_os_authorization_required(harness: HarnessId, error: &HarnessError) -> bool {
+    harness == HarnessId::CompanyOs
+        && error.to_string().contains(
+            "authorization required: verified principal lacks required scope company_os:tasks",
+        )
+}
+
+fn company_os_review_url() -> String {
+    let base = [
+        "COMPANY_OS_DESKTOP_COMPANY_CONSOLE_URL",
+        "HSM_COMPANY_CONSOLE_URL",
+        "HSM_CONSOLE_URL",
+    ]
+    .into_iter()
+    .find_map(env_non_empty)
+    .unwrap_or_else(|| "http://127.0.0.1:3050".to_owned());
+    company_os_review_url_for_base(&base)
+}
+
+fn company_os_review_url_for_base(base: &str) -> String {
+    format!("{}/workspace/governance", base.trim_end_matches('/'))
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 /// One turn: `session/prompt` whose response (the `stopReason`) ends it.
@@ -1829,7 +2370,52 @@ fn steering_call_future(
 
 /// The per-run event loop: one task multiplexing agent messages, the pending
 /// turn, the steering mailbox, the interrupt token, and consumer liveness.
-async fn run_session(session: Session) {
+async fn run_session(mut session: Session) {
+    let terminal_tx = session.event_tx.clone();
+    let governed_runtime = session.governed_runtime.take();
+    let termination = run_session_inner(session, governed_runtime.as_ref()).await;
+    if let Some(runtime) = governed_runtime.as_ref()
+        && let Err(error) = runtime
+            .binding
+            .settle_runtime_run(
+                &runtime.grant,
+                termination,
+                Some("desktop ACP session ended"),
+            )
+            .await
+    {
+        tracing::error!(
+            target: "zeron_harness::acp",
+            %error,
+            status = termination,
+            "Company OS runtime settlement failed"
+        );
+        for event in terminal_settlement_failure_events(termination, &error) {
+            let _ = terminal_tx.send(Ok(event)).await;
+        }
+    }
+}
+
+fn terminal_settlement_failure_events(termination: &str, error: &str) -> Vec<AgentEvent> {
+    let mut events = vec![AgentEvent::Error {
+        message: format!("Company OS runtime settlement failed: {error}"),
+    }];
+    if termination == "success" {
+        events.push(AgentEvent::Done {
+            status: DoneStatus::Errored,
+            result: None,
+            error: Some("Company OS runtime settlement failed".to_owned()),
+            session_id: None,
+            error_class: None,
+        });
+    }
+    events
+}
+
+async fn run_session_inner(
+    session: Session,
+    governed_runtime: Option<&GovernedRuntime>,
+) -> &'static str {
     let Session {
         mut child,
         client,
@@ -1844,6 +2430,7 @@ async fn run_session(session: Session) {
         interrupt_grace,
         kill_grace,
         stderr_tail,
+        governed_runtime: _,
     } = session;
     let RunControls {
         request_input,
@@ -1913,7 +2500,16 @@ async fn run_session(session: Session) {
         // model. Set the model first, then apply optimize_for / effort / fast
         // against the refreshed configOptions in the response.
         let efforts = effort_values(request.reasoning, request.model.as_deref());
-        let requested_model = request.model.as_deref().map(cursor::strip_variant_suffix);
+        let requested_model_value = request.model.as_deref().map(|model| {
+            if harness == HarnessId::Omp {
+                crate::runtime_policy::canonical_omp_model(model)
+            } else {
+                model.trim().to_owned()
+            }
+        });
+        let requested_model = requested_model_value
+            .as_deref()
+            .map(cursor::strip_variant_suffix);
         let mut options_snapshot = session_response;
         if harness == HarnessId::Cursor {
             let model_sets = config_option_sets(
@@ -1993,6 +2589,54 @@ async fn run_session(session: Session) {
         res = setup => match res {
             Ok(v) => v,
             Err(e) => {
+                if company_os_authorization_required(harness, &e) {
+                    let review_url = company_os_review_url();
+                    let _ = event_tx
+                        .send(Ok(AgentEvent::TextDelta {
+                            text: format!(
+                                "Authorization required before Company OS can create governed work.\n\n[Connect company authorization]({review_url})"
+                            ),
+                        }))
+                        .await;
+                    // The engine owns input request ids and the pending
+                    // resolver map. Emitting an ACP-owned InputRequested
+                    // here creates a chip the UI cannot answer, because the
+                    // setup failure happens before ACP's live request loop.
+                    // Stop the failed child first, then use the engine bridge
+                    // so the operator can acknowledge the connection panel.
+                    shutdown_child(&mut child, kill_grace).await;
+                    let questions = vec![UserInputQuestion {
+                        id: "company-os-authorization".to_owned(),
+                        header: "Authorization required".to_owned(),
+                        question: format!(
+                            "Connect an owner or admin principal in Company OS, then relaunch this governed task.\n\n{review_url}"
+                        ),
+                        options: vec![
+                            "Review in Company OS".to_owned(),
+                            "Cancel governed work".to_owned(),
+                        ],
+                        multi_select: false,
+                    }];
+                    // Do not leave a failed run parked forever if the user
+                    // closes the chat while the connection panel is visible.
+                    tokio::select! {
+                        _ = (request_input)(questions) => {}
+                        _ = interrupt.cancelled() => {}
+                    }
+                    let _ = event_tx
+                        .send(Ok(AgentEvent::Done {
+                            status: DoneStatus::Interrupted,
+                            result: None,
+                            error: Some(
+                                "Work stopped safely: Company OS authorization is required."
+                                    .to_owned(),
+                            ),
+                            session_id: None,
+                            error_class: None,
+                        }))
+                        .await;
+                    return "cancelled";
+                }
                 // A child that dies before the handshake used to surface only
                 // the RPC-side symptom ("transport closed") — its exit status
                 // and stderr, both already in hand, were dropped, leaving
@@ -2000,6 +2644,9 @@ async fn run_session(session: Session) {
                 // is already gone, give the reader task a beat to drain the
                 // pipe, then append the crash text; the Done carrying it is
                 // journaled, so the cause survives for later inspection.
+                // Classify before the crash text is appended — the stderr
+                // tail can contain unrelated wording that would misclassify.
+                let error_class = Some(classify_provider_error(&e));
                 let error = match child.try_wait() {
                     Ok(Some(status)) => {
                         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2017,10 +2664,11 @@ async fn run_session(session: Session) {
                         result: None,
                         error: Some(error),
                         session_id: None,
+                        error_class,
                     }))
                     .await;
                 shutdown_child(&mut child, kill_grace).await;
-                return;
+                return "error";
             }
         },
         _ = interrupt.cancelled() => {
@@ -2030,10 +2678,11 @@ async fn run_session(session: Session) {
                     result: None,
                     error: None,
                     session_id: None,
+                    error_class: None,
                 }))
                 .await;
             shutdown_child(&mut child, kill_grace).await;
-            return;
+            return "cancelled";
         }
     };
 
@@ -2052,7 +2701,7 @@ async fn run_session(session: Session) {
     .await
     {
         shutdown_child(&mut child, kill_grace).await;
-        return;
+        return "error";
     }
     if !init_commands.is_empty()
         && !send(
@@ -2064,14 +2713,15 @@ async fn run_session(session: Session) {
         .await
     {
         shutdown_child(&mut child, kill_grace).await;
-        return;
+        return "error";
     }
 
     // ---- main loop --------------------------------------------------------
+    let initial_prompt = crate::skills::prompt_with_index(Path::new(&request.cwd), &request.prompt);
     let mut turn: Option<BoxFuture<'static, Result<Value, HarnessError>>> = Some(prompt_turn(
         client.clone(),
         session_id.clone(),
-        prompt_transform(request.reasoning, &request.prompt),
+        prompt_transform(request.reasoning, &initial_prompt),
     ));
     // Steers waiting for the turn boundary (agents without the extension, or
     // extension steers that lost the turn-end race).
@@ -2086,6 +2736,7 @@ async fn run_session(session: Session) {
     let mut steer_backlog: VecDeque<String> = VecDeque::new();
     let mut steering_open = true;
     let mut interrupted = false;
+    let mut governed_receipt_failed = false;
     let mut interrupt_sent = false;
     let mut done_current = false;
     let mut done_after_interrupt = false;
@@ -2239,7 +2890,7 @@ async fn run_session(session: Session) {
                     match inc {
                         Incoming::Notification { method, params } => {
                             let events = if method == "session/update" {
-                                session_update_events(&params, &session_id)
+                                session_update_events(&params, &session_id, harness)
                             } else {
                                 cursor_notification_events(&method, &params)
                             };
@@ -2290,7 +2941,10 @@ async fn run_session(session: Session) {
                 {
                     break 'main;
                 }
-                let (status, error) = stop_outcome(&res, interrupted);
+                let (status, error, error_class) = stop_outcome(&res, interrupted);
+                let (status, error, receipt_failed) =
+                    governed_turn_outcome(governed_runtime, status, error).await;
+                governed_receipt_failed |= receipt_failed;
                 done_current = true;
                 if interrupted {
                     done_after_interrupt = true;
@@ -2302,13 +2956,14 @@ async fn run_session(session: Session) {
                         result: None,
                         error,
                         session_id: Some(session_id.clone()),
+                        error_class,
                     },
                 )
                 .await
                 {
                     break 'main;
                 }
-                if interrupted || res.is_err() {
+                if interrupted || res.is_err() || status != DoneStatus::Completed {
                     break 'main;
                 }
                 // Persistent session: a queued steer becomes the next turn;
@@ -2366,8 +3021,8 @@ async fn run_session(session: Session) {
                     }
                     // Other notifications (other sessions, agent noise) are
                     // tolerated by design.
-                    let events = if method == "session/update" {
-                        session_update_events(&params, &session_id)
+                    let mut events = if method == "session/update" {
+                        session_update_events(&params, &session_id, harness)
                     } else if method == "_session/turn_ended" {
                         // Autonomous turn-end (claude-agent-acp extension,
                         // `_`-prefixed like `_session/steering`): a turn the
@@ -2388,6 +3043,7 @@ async fn run_session(session: Session) {
                                 result: None,
                                 error: None,
                                 session_id: Some(session_id.clone()),
+                                error_class: None,
                             }]
                         } else {
                             Vec::new()
@@ -2395,11 +3051,30 @@ async fn run_session(session: Session) {
                     } else {
                         cursor_notification_events(&method, &params)
                     };
+                    for ev in &mut events {
+                        if let AgentEvent::Done { status, error, .. } = ev
+                            && *status == DoneStatus::Completed
+                        {
+                            let (checked_status, checked_error, receipt_failed) =
+                                governed_turn_outcome(
+                                    governed_runtime,
+                                    *status,
+                                    error.take(),
+                                )
+                                .await;
+                            *status = checked_status;
+                            *error = checked_error;
+                            governed_receipt_failed |= receipt_failed;
+                        }
+                    }
                     for ev in events {
                         track_turn_signals(&ev, &mut turn_content_seen, &mut open_tools);
                         if !send(&event_tx, ev).await {
                             break 'main;
                         }
+                    }
+                    if governed_receipt_failed {
+                        break 'main;
                     }
                 }
                 Some(Incoming::Request { id, method, params }) => {
@@ -2438,7 +3113,10 @@ async fn run_session(session: Session) {
                         if let Some(usage) = usage_from_response(&res) {
                             let _ = send(&event_tx, usage).await;
                         }
-                        let (status, error) = stop_outcome(&res, interrupted);
+                        let (status, error, error_class) = stop_outcome(&res, interrupted);
+                        let (status, error, receipt_failed) =
+                            governed_turn_outcome(governed_runtime, status, error).await;
+                        governed_receipt_failed |= receipt_failed;
                         done_current = true;
                         if interrupted {
                             done_after_interrupt = true;
@@ -2450,6 +3128,7 @@ async fn run_session(session: Session) {
                                 result: None,
                                 error,
                                 session_id: Some(session_id.clone()),
+                                error_class,
                             },
                         )
                         .await;
@@ -2505,7 +3184,7 @@ async fn run_session(session: Session) {
                             match inc {
                                 Incoming::Notification { method, params } => {
                                     let events = if method == "session/update" {
-                                        session_update_events(&params, &session_id)
+                                        session_update_events(&params, &session_id, harness)
                                     } else {
                                         cursor_notification_events(&method, &params)
                                     };
@@ -2701,18 +3380,29 @@ async fn run_session(session: Session) {
                 {
                     break 'main;
                 }
+                let (status, error, receipt_failed) = governed_turn_outcome(
+                    governed_runtime,
+                    DoneStatus::Completed,
+                    None,
+                )
+                .await;
+                governed_receipt_failed |= receipt_failed;
                 done_current = true;
                 if !send(
                     &event_tx,
                     AgentEvent::Done {
-                        status: DoneStatus::Completed,
+                        status,
                         result: None,
-                        error: None,
+                        error,
                         session_id: Some(session_id.clone()),
+                        error_class: None,
                     },
                 )
                 .await
                 {
+                    break 'main;
+                }
+                if status != DoneStatus::Completed {
                     break 'main;
                 }
                 if let Some(text) = queued_steers.pop_front() {
@@ -2858,6 +3548,7 @@ async fn run_session(session: Session) {
                     result: None,
                     error: None,
                     session_id: Some(session_id.clone()),
+                    error_class: None,
                 }))
                 .await;
         } else if !interrupted && !done_current {
@@ -2869,6 +3560,7 @@ async fn run_session(session: Session) {
                     result: None,
                     error: Some(crate::crash_message(agent_name, status, &stderr_tail)),
                     session_id: Some(session_id.clone()),
+                    error_class: None,
                 }))
                 .await;
         }
@@ -2881,12 +3573,184 @@ async fn run_session(session: Session) {
         handle.abort();
     }
     shutdown_child(&mut child, kill_grace).await;
+    if governed_receipt_failed {
+        "error"
+    } else if interrupted {
+        "cancelled"
+    } else if done_current {
+        "success"
+    } else {
+        "error"
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use zeron_proto::{TodoItem, ToolCall};
+
+    #[test]
+    fn company_os_missing_authority_is_an_authorization_panel_not_a_crash() {
+        let missing = HarnessError::Protocol(
+            "session/new: authorization required: verified principal lacks required scope company_os:tasks"
+                .to_owned(),
+        );
+        assert!(company_os_authorization_required(
+            HarnessId::CompanyOs,
+            &missing
+        ));
+        assert!(!company_os_authorization_required(
+            HarnessId::ClaudeCode,
+            &missing
+        ));
+        assert!(!company_os_authorization_required(
+            HarnessId::CompanyOs,
+            &HarnessError::Protocol("initialize: malformed response".to_owned())
+        ));
+    }
+
+    #[test]
+    fn company_os_review_url_uses_the_configured_console_base() {
+        assert_eq!(
+            company_os_review_url_for_base("http://127.0.0.1:3050/"),
+            "http://127.0.0.1:3050/workspace/governance"
+        );
+    }
+
+    #[test]
+    fn governed_broker_environment_contains_identity_but_no_provider_secret() {
+        let grant = CompanyOsRuntimeGrant {
+            company_id: "company".into(),
+            principal: "owner".into(),
+            scopes: "company_os:tasks".into(),
+            provider: "claude-code".into(),
+            run_id: "00000000-0000-0000-0000-000000000001".into(),
+            policy_version: Some("v1".into()),
+        };
+        let names: Vec<_> = broker_environment(&grant, Some("openai-codex/gpt-5.5"))
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert!(names.contains(&"COMPANY_OS_BROKER_PROVIDER".to_owned()));
+        assert!(names.contains(&"COMPANY_OS_BROKER_RUN_ID".to_owned()));
+        assert!(names.contains(&"COMPANY_OS_BROKER_MODEL".to_owned()));
+        assert!(names.iter().all(|name| {
+            !["TOKEN", "SECRET", "KEY", "PASSWORD", "BEARER"]
+                .iter()
+                .any(|marker| name.contains(marker))
+        }));
+    }
+
+    #[test]
+    fn company_os_environment_delivers_identity_and_governed_model() {
+        let launch = CompanyOsLaunch {
+            authorization: VerifiedCompanyAuthorization {
+                company_id: "00000000-0000-4000-8000-000000000001".into(),
+                principal: "owner".into(),
+                scopes: "company_os:tasks".into(),
+                role: "owner".into(),
+            },
+            governed_model: Some("qwen/qwen3-coder".into()),
+        };
+        let environment = company_os_environment(&launch);
+        assert!(environment.contains(&(
+            "HSM_ACP_VERIFIED_COMPANY_ID".to_owned(),
+            "00000000-0000-4000-8000-000000000001".to_owned()
+        )));
+        assert!(environment.contains(&("HSM_ACP_MODEL".to_owned(), "qwen/qwen3-coder".to_owned())));
+        assert!(environment.iter().all(|(name, _)| {
+            !["TOKEN", "SECRET", "KEY", "PASSWORD", "BEARER"]
+                .iter()
+                .any(|marker| name.contains(marker))
+        }));
+    }
+
+    #[test]
+    fn company_os_environment_without_adopted_model_leaves_launcher_fallback_alone() {
+        let launch = CompanyOsLaunch {
+            authorization: VerifiedCompanyAuthorization {
+                company_id: "00000000-0000-4000-8000-000000000001".into(),
+                principal: "owner".into(),
+                scopes: "company_os:tasks".into(),
+                role: "owner".into(),
+            },
+            governed_model: None,
+        };
+        assert!(
+            company_os_environment(&launch)
+                .iter()
+                .all(|(name, _)| name != "HSM_ACP_MODEL"),
+            "no adopted model must mean no HSM_ACP_MODEL override, so the launcher's env-file fallback still applies"
+        );
+    }
+
+    #[test]
+    fn governed_broker_rejects_a_non_allowlisted_executable() {
+        let error = AcpHarness::governed(HarnessId::ClaudeCode)
+            .expect("Claude has a governed lane")
+            .with_executable("/tmp/not-a-company-os-broker")
+            .launch_command()
+            .expect_err("governed providers must use the named broker contract");
+        assert!(matches!(error, HarnessError::NotInstalled(_)));
+    }
+
+    #[tokio::test]
+    async fn governed_discovery_does_not_require_a_runtime_grant() {
+        let harness = AcpHarness::governed(HarnessId::ClaudeCode)
+            .expect("Claude has a governed lane")
+            .with_executable("/tmp/company-os-provider-broker");
+
+        assert!(harness.commands().await.unwrap().is_empty());
+        assert!(!harness.models().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn governed_turn_withholds_completion_when_its_receipt_cannot_be_written() {
+        let runtime = GovernedRuntime {
+            binding: CompanyOsBinding {
+                api_base: "http://127.0.0.1:0".into(),
+                company_id: "00000000-0000-4000-8000-000000000001".into(),
+                principal_token: "principal-secret".into(),
+                api_bearer_token: "api-secret".into(),
+            },
+            grant: CompanyOsRuntimeGrant {
+                company_id: "00000000-0000-4000-8000-000000000001".into(),
+                principal: "owner".into(),
+                scopes: "company_os:tasks".into(),
+                provider: "omp".into(),
+                run_id: "00000000-0000-4000-8000-000000000002".into(),
+                policy_version: Some("allow-v1".into()),
+            },
+        };
+
+        let (status, error, receipt_failed) =
+            governed_turn_outcome(Some(&runtime), DoneStatus::Completed, None).await;
+
+        assert_eq!(status, DoneStatus::Errored);
+        assert!(receipt_failed);
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|message| message.contains("Company OS turn receipt failed"))
+        );
+    }
+
+    #[test]
+    fn successful_session_cannot_end_green_after_terminal_settlement_failure() {
+        let events = terminal_settlement_failure_events("success", "HTTP 500");
+
+        assert!(matches!(
+            events.as_slice(),
+            [
+                AgentEvent::Error { message },
+                AgentEvent::Done {
+                    status: DoneStatus::Errored,
+                    error: Some(error),
+                    ..
+                }
+            ] if message.contains("HTTP 500") && error == "Company OS runtime settlement failed"
+        ));
+    }
 
     #[test]
     fn steering_capability_reads_initialize_meta() {
@@ -3373,6 +4237,77 @@ mod tests {
             initialize_params(HarnessId::Grok)["clientCapabilities"]
                 .get("_meta")
                 .is_none()
+        );
+    }
+
+    /// Oh My Pi ships its ACP server in the `omp` executable itself.
+    #[test]
+    fn omp_spec_targets_the_native_acp_server() {
+        let spec = omp_spec();
+        assert_eq!(spec.id, HarnessId::Omp);
+        assert_eq!(spec.display_name, "Oh My Pi");
+        assert_eq!(spec.executable, "omp");
+        assert_eq!(spec.cli_executable, "omp");
+        assert_eq!(spec.env_override, "OMP_ACP_EXECUTABLE");
+        assert_eq!(spec.args, &["acp"]);
+        assert!(spec.npx_package.is_none());
+        assert_eq!(spec.steering_mode, SteeringMode::TurnBoundary);
+        assert_eq!(
+            spec.reasoning_levels,
+            &[
+                ReasoningLevel::Minimal,
+                ReasoningLevel::Low,
+                ReasoningLevel::Medium,
+                ReasoningLevel::High,
+                ReasoningLevel::XHigh,
+                ReasoningLevel::Max,
+            ]
+        );
+        let models = (spec.models)();
+        assert!(
+            models
+                .first()
+                .is_some_and(|model| model.id.starts_with("openai-codex/"))
+        );
+        assert!(
+            models
+                .iter()
+                .any(|model| model.id == "openai-codex/gpt-5.5")
+        );
+        assert!(
+            models
+                .iter()
+                .any(|model| model.id == "openai-codex/gpt-5.4-mini")
+        );
+        assert!(models.iter().any(|model| model.id == "default"));
+    }
+
+    #[test]
+    fn omp_model_config_selects_a_provider_qualified_codex_model() {
+        let response = json!({
+            "sessionId": "s-1",
+            "configOptions": [{
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "openai-codex/gpt-5.4",
+                "options": [
+                    { "value": "openai-codex/gpt-5.4" },
+                    { "value": "openai-codex/gpt-5.5" }
+                ]
+            }]
+        });
+        assert_eq!(
+            config_option_sets(
+                &response,
+                Some("openai-codex/gpt-5.5"),
+                &[],
+                &serde_json::Map::new()
+            ),
+            vec![(
+                "model".to_owned(),
+                json!({ "value": "openai-codex/gpt-5.5" })
+            )]
         );
     }
 

@@ -15,8 +15,8 @@ use tokio::sync::{mpsc, oneshot};
 pub use tokio_util::sync::CancellationToken;
 
 use zeron_proto::{
-    AgentEvent, HarnessId, Model, ReasoningLevel, RunRequest, SlashCommand, SteeringMode,
-    UserInputAnswer, UserInputQuestion,
+    AgentEvent, HarnessId, Model, ProviderErrorClass, ReasoningLevel, RunRequest, SlashCommand,
+    SteeringMode, UserInputAnswer, UserInputQuestion,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -25,8 +25,91 @@ pub enum HarnessError {
     NotInstalled(String),
     #[error("harness protocol error: {0}")]
     Protocol(String),
+    /// A JSON-RPC error object from the provider adapter, with its `code`
+    /// preserved. The `message` carries the provider's own wording (rate
+    /// limits, billing, auth) — classification matches on it, so `Display`
+    /// must keep it verbatim. No HTTP status exists on this wire; adapters
+    /// fold provider failures into `code`/`message` however they choose.
+    #[error("provider error: {message}")]
+    Provider { code: Option<i64>, message: String },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl HarnessError {
+    /// Classify this failure into the credential-pool vocabulary.
+    ///
+    /// Message patterns are the primary signal: the adapters
+    /// (claude-agent-acp, codex-acp, pi-acp, omp) fold provider failures into
+    /// JSON-RPC error text with no reliable code discipline, so the JSON-RPC
+    /// `code` only breaks ties. Anything unrecognized is
+    /// [`ProviderErrorClass::Other`] and never triggers rotation — a
+    /// misclassified success path would burn a healthy account's cooldown.
+    pub fn provider_error_class(&self) -> ProviderErrorClass {
+        let (code, message) = match self {
+            Self::Provider { code, message } => (*code, message.as_str()),
+            // Spawn/protocol failures can still carry provider wording (the
+            // pre-handshake crash path folds stderr into the message).
+            Self::Protocol(message) => (None, message.as_str()),
+            _ => return ProviderErrorClass::Other,
+        };
+        let lower = message.to_ascii_lowercase();
+        let has = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
+        // Billing is checked first: quota wording ("quota exceeded") often
+        // also contains "limit", and a billing failure must park the slot
+        // rather than spend a retry on it.
+        if has(&[
+            "credit balance",
+            "billing",
+            "payment required",
+            "insufficient credit",
+            "quota exceeded",
+            "402",
+        ]) {
+            return ProviderErrorClass::Billing;
+        }
+        if has(&[
+            "rate limit",
+            "rate_limit",
+            "usage limit reached",
+            "too many requests",
+            "overloaded",
+            "429",
+        ]) {
+            return ProviderErrorClass::RateLimit;
+        }
+        if has(&[
+            "authentication_error",
+            "unauthorized",
+            "token expired",
+            "oauth token",
+            "invalid api key",
+            "invalid bearer",
+            "401",
+        ]) {
+            return ProviderErrorClass::AuthExpired;
+        }
+        match code {
+            Some(429) => ProviderErrorClass::RateLimit,
+            Some(402) => ProviderErrorClass::Billing,
+            Some(401) => ProviderErrorClass::AuthExpired,
+            _ => ProviderErrorClass::Other,
+        }
+    }
+}
+
+/// The trust boundary a harness uses for a run.
+///
+/// This is deliberately a small, explicit vocabulary. A provider CLI being
+/// selectable is not evidence that its run is Company OS work; only the
+/// broker lane can carry that meaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessExecutionLane {
+    /// Company OS admits the run and owns its scoped tools, approvals and
+    /// receipts before a provider runtime is started.
+    CompanyOsBroker,
+    /// A local/development process with no Company OS business authority.
+    LocalDevelopment,
 }
 
 /// A steer prompt pushed into a live run; delivered at the harness's steering boundary.
@@ -53,6 +136,12 @@ pub struct RunControls {
 pub trait Harness: Send + Sync {
     fn id(&self) -> HarnessId;
     fn display_name(&self) -> &str;
+    /// Whether this harness is backed by Company OS authority or is merely a
+    /// local/development runtime. The latter can never be promoted by a
+    /// prompt or an environment-variable identity handoff.
+    fn execution_lane(&self) -> HarnessExecutionLane {
+        HarnessExecutionLane::LocalDevelopment
+    }
     fn supports_steering(&self) -> bool;
     fn steering_mode(&self) -> SteeringMode;
     fn reasoning_levels(&self) -> &[ReasoningLevel];
@@ -79,9 +168,14 @@ pub trait Harness: Send + Sync {
 pub mod acp;
 pub mod claude;
 pub mod codex;
+pub mod company_auth;
+pub mod compatible;
 pub(crate) mod jsonrpc;
 pub mod mock;
+pub(crate) mod omp_catalog;
+pub mod runtime_policy;
 pub mod shell_env;
+pub mod skills;
 
 /// Bin directories where npm-installed CLIs land under Node version managers.
 /// GUI launches never see these on PATH — the managers shape PATH in shell
@@ -266,4 +360,131 @@ pub(crate) fn send_signal(pid: u32, signal: Signal) {
 #[cfg(not(unix))]
 pub(crate) fn send_signal(_pid: u32, _signal: Signal) {
     // No SIGTERM off unix; `start_kill`/`kill_on_drop` handle termination.
+}
+
+#[cfg(test)]
+mod provider_error_class_tests {
+    use super::*;
+
+    fn provider(message: &str) -> HarnessError {
+        HarnessError::Provider {
+            code: None,
+            message: message.to_owned(),
+        }
+    }
+
+    /// Real-world wording from each adapter. Classification is
+    /// message-pattern-first, so this corpus is the contract: an adapter
+    /// rewording its errors must be caught here, not in production.
+    #[test]
+    fn classifies_adapter_rate_limit_wording() {
+        for message in [
+            "session/prompt: rate_limit_error: Number of requests has exceeded your rate limit",
+            "session/prompt: Claude AI usage limit reached. Your limit will reset at 3pm",
+            "session/prompt: HTTP 429 Too Many Requests",
+            "session/prompt: Overloaded",
+            "session/prompt: upstream returned 429",
+        ] {
+            assert_eq!(
+                provider(message).provider_error_class(),
+                ProviderErrorClass::RateLimit,
+                "expected RateLimit for {message:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_adapter_billing_wording() {
+        for message in [
+            "session/prompt: Your credit balance is too low to access the API",
+            "session/prompt: HTTP 402 Payment Required",
+            "session/prompt: billing_error: subscription inactive",
+            "session/prompt: quota exceeded for this organization",
+        ] {
+            assert_eq!(
+                provider(message).provider_error_class(),
+                ProviderErrorClass::Billing,
+                "expected Billing for {message:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_adapter_auth_wording() {
+        for message in [
+            "session/prompt: authentication_error: invalid x-api-key",
+            "session/prompt: HTTP 401 Unauthorized",
+            "session/prompt: OAuth token has expired",
+            "session/prompt: invalid api key provided",
+        ] {
+            assert_eq!(
+                provider(message).provider_error_class(),
+                ProviderErrorClass::AuthExpired,
+                "expected AuthExpired for {message:?}"
+            );
+        }
+    }
+
+    /// Billing must win over rate-limit when wording contains both — a
+    /// quota failure that retries burns the pool budget for nothing.
+    #[test]
+    fn billing_wins_over_rate_limit_when_both_match() {
+        assert_eq!(
+            provider("quota exceeded: you have hit your usage limit reached cap")
+                .provider_error_class(),
+            ProviderErrorClass::Billing
+        );
+    }
+
+    /// Anything unrecognized must never trigger rotation.
+    #[test]
+    fn unrecognized_and_non_provider_errors_are_other() {
+        for message in [
+            "session/prompt: transport closed",
+            "session/new: agent exited before responding",
+            "tool execution failed: ENOENT",
+        ] {
+            assert_eq!(
+                provider(message).provider_error_class(),
+                ProviderErrorClass::Other,
+                "expected Other for {message:?}"
+            );
+        }
+        assert_eq!(
+            HarnessError::NotInstalled("codex".into()).provider_error_class(),
+            ProviderErrorClass::Other
+        );
+        assert_eq!(
+            HarnessError::Io(std::io::Error::other("disk")).provider_error_class(),
+            ProviderErrorClass::Other
+        );
+    }
+
+    /// The JSON-RPC code only breaks ties when the message says nothing.
+    #[test]
+    fn code_is_the_tiebreaker_when_message_is_opaque() {
+        for (code, expected) in [
+            (429, ProviderErrorClass::RateLimit),
+            (402, ProviderErrorClass::Billing),
+            (401, ProviderErrorClass::AuthExpired),
+            (-32603, ProviderErrorClass::Other),
+        ] {
+            let err = HarnessError::Provider {
+                code: Some(code),
+                message: "internal error".to_owned(),
+            };
+            assert_eq!(err.provider_error_class(), expected, "code {code}");
+        }
+    }
+
+    /// Protocol errors carry provider wording on the pre-handshake crash
+    /// path, so they classify too.
+    #[test]
+    fn protocol_errors_still_classify() {
+        assert_eq!(
+            HarnessError::Protocol("initialize: HTTP 401 Unauthorized".into())
+                .provider_error_class(),
+            ProviderErrorClass::AuthExpired
+        );
+    }
 }

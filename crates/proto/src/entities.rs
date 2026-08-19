@@ -191,6 +191,17 @@ pub struct Session {
     pub status: SessionStatus,
     pub started_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
+    /// Context-window occupancy of the agent's live prompt, from
+    /// [`crate::AgentEvent::ContextWindow`]. Additive + serde-defaulted.
+    ///
+    /// LOCAL ONLY by construction: the registry doc's `upsert_session` writes
+    /// named fields and does not carry these, so they never leave the host —
+    /// which is correct, since only the host's harness sees the frames. A
+    /// remote device's merged row simply has `None` and renders no gauge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_used_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

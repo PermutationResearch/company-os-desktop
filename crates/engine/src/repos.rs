@@ -907,9 +907,9 @@ async fn disposable_worker<T: Send + 'static>(
 /// existence probe per directory entry.
 fn list_folders_blocking(target: &Path) -> Result<FolderListing, EngineError> {
     let read = std::fs::read_dir(target).map_err(|e| match e.kind() {
-        std::io::ErrorKind::PermissionDenied => {
-            EngineError::Other("Zeron doesn't have access to this folder on the device.".into())
-        }
+        std::io::ErrorKind::PermissionDenied => EngineError::Other(
+            "Company OS doesn't have access to this folder on the device.".into(),
+        ),
         _ => EngineError::Other(format!("could not read that folder: {e}")),
     })?;
     let mut entries: Vec<FolderEntry> = Vec::new();

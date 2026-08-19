@@ -1,4 +1,4 @@
-//! zeron — headed by default; `zeron headless` runs the engine alone. Both start
+//! Company OS Desktop — headed by default; `company-os-desktop headless` runs the engine alone. Both start
 //! local-only without credentials. `zeron login` and `zeron logout` select the
 //! profile used by the next engine start without mutating a live runtime.
 
@@ -9,7 +9,10 @@ mod update_cli;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "zeron", about = "Multi-device controller for coding agents")]
+#[command(
+    name = "company-os-desktop",
+    about = "Governed native viewport for Company OS"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -57,33 +60,32 @@ enum DaemonCommand {
     Status,
 }
 
-/// Production edge (Cloudflare Worker + Durable Objects on the zeron.sh zone).
-/// `ZERON_EDGE_URL` overrides (local dev / self-hosting).
-const DEFAULT_EDGE_URL: &str = "https://edge.zeron.sh";
+/// Viewport/session sync is optional and cache-only. The fork does not connect
+/// to Comet/Zeron production by default; configure a fork-owned edge explicitly.
+const DEFAULT_EDGE_URL: &str = "http://127.0.0.1:3050";
 
-/// Production WorkOS AuthKit client id — public knowledge (it appears in every
-/// authorize URL), so baking it in is safe. Overridden by `ZERON_WORKOS_CLIENT_ID`;
-/// set it to the empty string — or set a dev bearer via `ZERON_EDGE_TOKEN` — to
-/// force dev-mode auth instead.
-const DEFAULT_WORKOS_CLIENT_ID: &str = "client_01KWD0EAKZKD50YCQJNYSRE4BY";
-
+/// Cache-sync edge resolution. Company OS business APIs remain separate and
+/// authoritative; this URL can only serve viewport/session synchronization.
 fn edge_url_from_env() -> String {
-    std::env::var("ZERON_EDGE_URL")
+    std::env::var("COMPANY_OS_DESKTOP_EDGE_URL")
+        .or_else(|_| std::env::var("ZERON_EDGE_URL"))
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_EDGE_URL.into())
 }
 
-/// WorkOS client id resolution: explicit env wins (empty string = dev mode);
-/// otherwise a `ZERON_EDGE_TOKEN` dev bearer keeps dev mode (smoke tests,
-/// local wrangler); otherwise the baked production client id makes optional
-/// sync available while a bare start remains local-only.
+/// WorkOS is opt-in for a fork-owned cache-sync edge. There is no baked
+/// upstream tenant or client id in Company OS Desktop.
 fn workos_client_id_from_env(edge_token: &Option<String>) -> Option<String> {
-    match std::env::var("ZERON_WORKOS_CLIENT_ID") {
+    match std::env::var("COMPANY_OS_DESKTOP_WORKOS_CLIENT_ID")
+        .or_else(|_| std::env::var("ZERON_WORKOS_CLIENT_ID"))
+    {
         Ok(v) if v.trim().is_empty() => None,
         Ok(v) => Some(v),
-        Err(_) if edge_token.is_some() => None,
-        Err(_) => Some(DEFAULT_WORKOS_CLIENT_ID.into()),
+        Err(_) => {
+            let _ = edge_token;
+            None
+        }
     }
 }
 
@@ -179,11 +181,13 @@ fn main() -> anyhow::Result<()> {
             DaemonCommand::Status => daemon::status(),
         },
         None => {
+            let _company_os_stack = CompanyOsStack::start();
             let edge_token = std::env::var("ZERON_EDGE_TOKEN").ok();
             // Headed: the UI probes ZERON_IPC_PORT and connects to a running
             // daemon, or embeds the engine in-process (ARCHITECTURE §1).
             zeron_ui::run_app(zeron_ui::UiConfig {
-                data_dir: std::env::var_os("ZERON_DATA_DIR")
+                data_dir: std::env::var_os("COMPANY_OS_DESKTOP_DATA_DIR")
+                    .or_else(|| std::env::var_os("ZERON_DATA_DIR"))
                     .map(std::path::PathBuf::from)
                     .unwrap_or_else(dirs_data_dir),
                 ipc_port: std::env::var("ZERON_IPC_PORT")
@@ -194,7 +198,7 @@ fn main() -> anyhow::Result<()> {
                 workos_client_id: workos_client_id_from_env(&edge_token),
                 edge_token,
                 org_id: std::env::var("ZERON_ORG_ID").ok(),
-                default_harness: zeron_ui::HarnessId::ClaudeCode,
+                default_harness: harness_from_env(),
             });
             Ok(())
         }
@@ -208,7 +212,8 @@ fn engine_config_from_env() -> zeron_engine::EngineConfig {
     // Dev-mode bearer (no WorkOS): an explicit token enables sync.
     let edge_token = std::env::var("ZERON_EDGE_TOKEN").ok();
     zeron_engine::EngineConfig {
-        data_dir: std::env::var_os("ZERON_DATA_DIR")
+        data_dir: std::env::var_os("COMPANY_OS_DESKTOP_DATA_DIR")
+            .or_else(|| std::env::var_os("ZERON_DATA_DIR"))
             .map(std::path::PathBuf::from)
             .unwrap_or_else(dirs_data_dir),
         edge_url: edge_url_from_env(),
@@ -227,27 +232,259 @@ fn engine_config_from_env() -> zeron_engine::EngineConfig {
     }
 }
 
-/// `ZERON_HARNESS` (kebab-case id) picks the default harness for chats without a
-/// config row — `mock` powers the e2e smoke; default `claude-code`.
+/// `COMPANY_OS_DESKTOP_HARNESS` (or legacy `ZERON_HARNESS`) picks the default
+/// harness for cached sessions; the governed Company OS boundary is default.
 fn harness_from_env() -> zeron_engine::HarnessId {
-    match std::env::var("ZERON_HARNESS").as_deref().map(str::trim) {
+    let selected =
+        std::env::var("COMPANY_OS_DESKTOP_HARNESS").or_else(|_| std::env::var("ZERON_HARNESS"));
+    match selected.as_deref().map(str::trim) {
+        Ok("company-os") => zeron_engine::HarnessId::CompanyOs,
         Ok("mock") => zeron_engine::HarnessId::Mock,
         Ok("codex") => zeron_engine::HarnessId::Codex,
         Ok("cursor") => zeron_engine::HarnessId::Cursor,
         Ok("grok") => zeron_engine::HarnessId::Grok,
         Ok("hermes") => zeron_engine::HarnessId::Hermes,
         Ok("pi") => zeron_engine::HarnessId::Pi,
-        _ => zeron_engine::HarnessId::ClaudeCode,
+        Ok("omp") => zeron_engine::HarnessId::Omp,
+        Ok("open-router") | Ok("openrouter") => zeron_engine::HarnessId::OpenRouter,
+        Ok("local") | Ok("ollama") | Ok("lm-studio") => zeron_engine::HarnessId::Local,
+        _ => zeron_engine::HarnessId::CompanyOs,
+    }
+}
+
+const COMPANY_OS_AUTOSTART_ENV: &str = "COMPANY_OS_DESKTOP_AUTOSTART";
+const COMPANY_OS_LAUNCHER: &str = "scripts/company-os";
+const COMPANY_OS_ALLOW_DEGRADED_ENV: &str = "HSM_COMPANY_OS_ALLOW_DEGRADED";
+const COMPANY_OS_AUTO_MIGRATE_ENV: &str = "HSM_COMPANY_OS_AUTO_MIGRATE";
+const COMPANY_OS_WAIT_SECS_ENV: &str = "HSM_AGENTCHAT_WAIT_SECS";
+
+/// Owns the friendly Company OS launcher only when this desktop instance
+/// started it. A healthy stack makes the launcher exit without ownership, so
+/// opening the app never takes down a stack started elsewhere.
+struct CompanyOsStack {
+    child: std::process::Child,
+}
+
+impl CompanyOsStack {
+    fn start() -> Option<Self> {
+        if std::env::var(COMPANY_OS_AUTOSTART_ENV)
+            .ok()
+            .is_some_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off"
+                )
+            })
+        {
+            tracing::info!("Company OS autostart disabled by {COMPANY_OS_AUTOSTART_ENV}");
+            return None;
+        }
+
+        let Some(root) = company_os_root() else {
+            tracing::warn!(
+                "Company OS autostart skipped: repository launcher not found; set HSMII_HOME"
+            );
+            return None;
+        };
+        seed_company_os_home(&root);
+
+        let launcher = root.join(COMPANY_OS_LAUNCHER);
+        let log_path = company_os_stack_log_path();
+        let (stdout, stderr) = launcher_stdio(&log_path);
+        let mut command = std::process::Command::new("/bin/bash");
+        command
+            .current_dir(&root)
+            .arg(&launcher)
+            .arg("--no-open");
+        apply_company_os_launcher_environment(&mut command, &root, &log_path);
+        command
+            .stdout(stdout)
+            .stderr(stderr);
+
+        match command.spawn() {
+            Ok(child) => {
+                tracing::info!(
+                    pid = child.id(),
+                    launcher = %launcher.display(),
+                    log = %log_path.display(),
+                    "Company OS launcher started"
+                );
+                Some(Self { child })
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    launcher = %launcher.display(),
+                    "Company OS autostart failed"
+                );
+                None
+            }
+        }
+    }
+}
+
+fn company_os_allow_degraded_value(
+    existing: Option<std::ffi::OsString>,
+) -> std::ffi::OsString {
+    existing.unwrap_or_else(|| std::ffi::OsString::from("1"))
+}
+
+fn apply_company_os_launcher_environment(
+    command: &mut std::process::Command,
+    root: &std::path::Path,
+    log_path: &std::path::Path,
+) {
+    // The headed desktop needs the Company OS API to authorize brokered ACP
+    // runs even when its separate default native worker has no cloud key. Let
+    // the API/UI boot in the documented degraded mode; the provider broker
+    // still authenticates the selected model and remains the execution gate.
+    command
+        .env("HSMII_HOME", root)
+        .env("HSM_AGENTCHAT_STACK_LOG", log_path)
+        // Finder-launched builds inherit the user's Cargo config, whose
+        // machine-wide sccache wrapper is not usable by the desktop sandbox.
+        // The Company OS launcher must be able to compile its existing local
+        // hsm_console binary without relying on that optional cache.
+        .env("RUSTC_WRAPPER", "")
+        .env(
+            COMPANY_OS_ALLOW_DEGRADED_ENV,
+            company_os_allow_degraded_value(std::env::var_os(COMPANY_OS_ALLOW_DEGRADED_ENV)),
+        );
+    command.env(
+        COMPANY_OS_AUTO_MIGRATE_ENV,
+        company_os_auto_migrate_value(std::env::var_os(COMPANY_OS_AUTO_MIGRATE_ENV)),
+    );
+    command.env(
+        COMPANY_OS_WAIT_SECS_ENV,
+        company_os_wait_secs_value(std::env::var_os(COMPANY_OS_WAIT_SECS_ENV)),
+    );
+}
+
+fn company_os_auto_migrate_value(existing: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    existing.unwrap_or_else(|| std::ffi::OsString::from("0"))
+}
+
+fn company_os_wait_secs_value(existing: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    // A Finder-launched first run may need to compile hsm_console before the
+    // readiness probes can succeed. The launcher default of 240 seconds was
+    // shorter than the observed cold build, causing the desktop to report a
+    // failed run just as the API became ready. Keep the wait configurable for
+    // operators, but give the headed app enough time for a cold local build.
+    existing.unwrap_or_else(|| std::ffi::OsString::from("600"))
+}
+
+impl Drop for CompanyOsStack {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+
+        #[cfg(unix)]
+        let pid = self.child.id();
+        // SAFETY: the pid came from the launcher child created above.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.child.kill();
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) if std::time::Instant::now() >= deadline => break,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn company_os_root() -> Option<std::path::PathBuf> {
+    if let Some(root) = std::env::var_os("HSMII_HOME").map(std::path::PathBuf::from) {
+        return root_has_launcher(&root).then_some(root);
+    }
+
+    for root in [bundled_company_os_root(), compiled_company_os_root()]
+        .into_iter()
+        .flatten()
+    {
+        if root_has_launcher(&root) {
+            return Some(root);
+        }
+    }
+    None
+}
+
+fn root_has_launcher(root: &std::path::Path) -> bool {
+    root.join(COMPANY_OS_LAUNCHER).is_file()
+}
+
+fn compiled_company_os_root() -> Option<std::path::PathBuf> {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(4)
+        .map(std::path::Path::to_path_buf)
+}
+
+fn bundled_company_os_root() -> Option<std::path::PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    let pointer = executable
+        .parent()?
+        .parent()?
+        .join("Resources")
+        .join("hsmii-home");
+    let root = std::fs::read_to_string(pointer).ok()?;
+    let root = root.trim();
+    (!root.is_empty()).then(|| std::path::PathBuf::from(root))
+}
+
+fn seed_company_os_home(root: &std::path::Path) {
+    if std::env::var_os("HSMII_HOME").is_none() {
+        // SAFETY: called from main before `run_app` starts UI/runtime threads.
+        unsafe {
+            std::env::set_var("HSMII_HOME", root);
+        }
+    }
+}
+
+fn company_os_stack_log_path() -> std::path::PathBuf {
+    std::env::var_os("HSM_AGENTCHAT_STACK_LOG")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| dirs_data_dir().join("logs/company-os-agentchat.log"))
+}
+
+fn launcher_stdio(log_path: &std::path::Path) -> (std::process::Stdio, std::process::Stdio) {
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path);
+    match file {
+        Ok(file) => {
+            let stderr = file.try_clone().ok().map(std::process::Stdio::from);
+            let stdout = std::process::Stdio::from(file);
+            (stdout, stderr.unwrap_or_else(std::process::Stdio::null))
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, log = %log_path.display(), "Company OS launcher log unavailable");
+            (std::process::Stdio::null(), std::process::Stdio::null())
+        }
     }
 }
 
 fn dirs_data_dir() -> std::path::PathBuf {
     let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME not set"));
-    let dir = home.join(".zeron");
-    // One-shot 0.2.0 migration: adopt the pre-rename data dir (sign-in,
-    // device identity, prefs) instead of starting fresh.
+    let dir = home.join(".company-os-desktop");
+    // One-shot fork migration. The imported content remains viewport/session
+    // cache; it never becomes Company OS business truth.
     if !dir.exists() {
-        let old = home.join(".comet-native");
+        let old = home.join(".zeron");
         if old.exists() && std::fs::rename(&old, &dir).is_ok() {
             eprintln!("migrated data dir {} -> {}", old.display(), dir.display());
         }
@@ -262,7 +499,9 @@ async fn sync_cli(ipc_port: u16) -> anyhow::Result<()> {
     let client = zeron_rpc::connect_ws(&format!("ws://127.0.0.1:{ipc_port}"))
         .await
         .map_err(|e| {
-            anyhow::anyhow!("no engine listening on 127.0.0.1:{ipc_port} ({e}) — is zeron running?")
+            anyhow::anyhow!(
+                "no engine listening on 127.0.0.1:{ipc_port} ({e}) — is Company OS Desktop running?"
+            )
         })?;
     let status = client
         .call(zeron_rpc::methods::SYNC_STATUS, serde_json::json!({}))
@@ -367,7 +606,7 @@ fn open_log_file(mode: &str) -> Option<std::fs::File> {
 /// Dir-parameterized body of [`open_log_file`] (unit-testable without env).
 fn open_log_file_in(dir: &std::path::Path, mode: &str) -> Option<std::fs::File> {
     std::fs::create_dir_all(dir).ok()?;
-    let path = dir.join(format!("zeron-{mode}.log"));
+    let path = dir.join(format!("company-os-{mode}.log"));
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
@@ -384,7 +623,7 @@ fn open_log_file_in(dir: &std::path::Path, mode: &str) -> Option<std::fs::File> 
         if rc != 0 {
             // A live process owns the canonical log — leave it alone.
             return std::fs::File::create(
-                dir.join(format!("zeron-{mode}.{}.log", std::process::id())),
+                dir.join(format!("company-os-{mode}.{}.log", std::process::id())),
             )
             .ok();
         }
@@ -393,7 +632,7 @@ fn open_log_file_in(dir: &std::path::Path, mode: &str) -> Option<std::fs::File> 
         // to rotate — the probe itself created the empty file.)
         drop(existing);
         if preexisting {
-            let _ = std::fs::rename(&path, dir.join(format!("zeron-{mode}.log.old")));
+            let _ = std::fs::rename(&path, dir.join(format!("company-os-{mode}.log.old")));
         }
         let file = std::fs::File::create(&path).ok()?;
         unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -402,7 +641,7 @@ fn open_log_file_in(dir: &std::path::Path, mode: &str) -> Option<std::fs::File> 
     }
     #[cfg(not(unix))]
     {
-        let _ = std::fs::rename(&path, dir.join(format!("zeron-{mode}.log.old")));
+        let _ = std::fs::rename(&path, dir.join(format!("company-os-{mode}.log.old")));
         std::fs::File::create(&path).ok()
     }
 }
@@ -417,14 +656,14 @@ mod log_file_tests {
         let dir = dir.path();
         // First launch owns the canonical file and keeps writing.
         let first = open_log_file_in(dir, "headed").expect("first log");
-        assert!(dir.join("zeron-headed.log").is_file());
+        assert!(dir.join("company-os-headed.log").is_file());
         // Second launch while the first is alive: canonical file untouched,
         // pid-suffixed overflow file instead (the 2026-08-04 clobber).
         let second = open_log_file_in(dir, "headed").expect("second log");
-        let pid_path = dir.join(format!("zeron-headed.{}.log", std::process::id()));
+        let pid_path = dir.join(format!("company-os-headed.{}.log", std::process::id()));
         assert!(pid_path.is_file(), "expected pid-suffixed overflow log");
         assert!(
-            !dir.join("zeron-headed.log.old").exists(),
+            !dir.join("company-os-headed.log.old").exists(),
             "live canonical log must not be rotated away"
         );
         drop(second);
@@ -432,10 +671,82 @@ mod log_file_tests {
         drop(first);
         let third = open_log_file_in(dir, "headed").expect("third log");
         assert!(
-            dir.join("zeron-headed.log.old").is_file(),
+            dir.join("company-os-headed.log.old").is_file(),
             "rotation resumes"
         );
         drop(third);
+    }
+}
+
+#[cfg(test)]
+mod company_os_launcher_tests {
+    use super::{
+        apply_company_os_launcher_environment, company_os_allow_degraded_value,
+        company_os_auto_migrate_value, company_os_wait_secs_value, compiled_company_os_root,
+        root_has_launcher,
+    };
+
+    #[test]
+    fn desktop_defaults_to_api_only_startup_without_overriding_explicit_strictness() {
+        assert_eq!(
+            company_os_allow_degraded_value(None),
+            std::ffi::OsString::from("1")
+        );
+        assert_eq!(
+            company_os_allow_degraded_value(Some(std::ffi::OsString::from("0"))),
+            std::ffi::OsString::from("0")
+        );
+    }
+
+    #[test]
+    fn desktop_launcher_disables_the_optional_cargo_wrapper() {
+        let mut command = std::process::Command::new("/bin/true");
+        apply_company_os_launcher_environment(
+            &mut command,
+            std::path::Path::new("/tmp/company-os-root"),
+            std::path::Path::new("/tmp/company-os-stack.log"),
+        );
+        let wrapper = command
+            .get_envs()
+            .find(|(name, _)| *name == std::ffi::OsStr::new("RUSTC_WRAPPER"))
+            .and_then(|(_, value)| value);
+        assert_eq!(wrapper, Some(std::ffi::OsStr::new("")));
+    }
+
+    #[test]
+    fn desktop_does_not_auto_apply_unpublished_database_migrations() {
+        assert_eq!(
+            company_os_auto_migrate_value(None),
+            std::ffi::OsString::from("0")
+        );
+        assert_eq!(
+            company_os_auto_migrate_value(Some(std::ffi::OsString::from("1"))),
+            std::ffi::OsString::from("1")
+        );
+    }
+
+    #[test]
+    fn desktop_allows_a_cold_console_build_to_finish() {
+        assert_eq!(
+            company_os_wait_secs_value(None),
+            std::ffi::OsString::from("600")
+        );
+        assert_eq!(
+            company_os_wait_secs_value(Some(std::ffi::OsString::from("12"))),
+            std::ffi::OsString::from("12")
+        );
+    }
+
+    #[test]
+    fn source_build_resolves_the_company_os_launcher() {
+        let root = compiled_company_os_root().expect("desktop source root");
+        assert!(root_has_launcher(&root), "missing scripts/company-os");
+    }
+
+    #[test]
+    fn launcher_probe_rejects_an_unrelated_directory() {
+        let root = tempfile::tempdir().expect("temporary root");
+        assert!(!root_has_launcher(root.path()));
     }
 }
 
@@ -446,7 +757,7 @@ fn sweep_stale_pid_logs(dir: &std::path::Path, mode: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let prefix = format!("zeron-{mode}.");
+    let prefix = format!("company-os-{mode}.");
     let week = std::time::Duration::from_secs(7 * 24 * 60 * 60);
     for entry in entries.flatten() {
         let name = entry.file_name();

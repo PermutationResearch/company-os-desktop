@@ -82,6 +82,13 @@ case "$promptline" in
   fi
   ;;
 
+*scenario:rate-limit*)
+  # A provider rate limit surfaces as a JSON-RPC error on session/prompt —
+  # the shape the credential-pool classifier must recognize. No stopReason:
+  # the turn never produced one.
+  emit "{\"id\":$pid,\"error\":{\"code\":-32603,\"message\":\"rate_limit_error: Number of requests has exceeded your rate limit\"}}"
+  ;;
+
 *scenario:many*)
   # A wide read pass: 14 expandable chips — regression surface for the
   # analytic group-height accounting (auto-height cards clipped the tail).
@@ -91,6 +98,21 @@ case "$promptline" in
     update "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"r$i\",\"title\":\"read file $i\",\"kind\":\"read\",\"status\":\"completed\",\"rawInput\":{\"path\":\"/w/src/file_$i.rs\"},\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"contents of file $i\"}}]}"
     i=$((i+1))
   done
+  emit "{\"id\":$pid,\"result\":{\"stopReason\":\"end_turn\"}}"
+  ;;
+
+*scenario:subagents*)
+  # A fan-out: three subagent dispatches, each in a different adapter's
+  # shape, one of them already reported back. Claude names the persona in
+  # rawInput.subagent_type; cursor names the TOOL in rawInput._toolName and
+  # parks a placeholder in the title; a third adapter puts everything in the
+  # title. All three must arrive as typed Task calls, and only the two still
+  # open may count as running.
+  update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Fanning out."}}'
+  update '{"sessionUpdate":"tool_call","toolCallId":"sa1","title":"Task","kind":"other","status":"pending","rawInput":{"description":"map every call site of fold_event_into_parts","prompt":"read crates/doc and report","subagent_type":"Explore"}}'
+  update '{"sessionUpdate":"tool_call","toolCallId":"sa2","title":"Task: Subagent task","kind":"other","status":"pending","rawInput":{"_toolName":"task","description":"audit the migration set for drift","prompt":"diff every migration"}}'
+  update '{"sessionUpdate":"tool_call","toolCallId":"sa3","title":"Task(quality-engineer): write the fold regression test","kind":"other","status":"pending"}'
+  update '{"sessionUpdate":"tool_call_update","toolCallId":"sa3","status":"completed","content":[{"type":"content","content":{"type":"text","text":"test added"}}]}'
   emit "{\"id\":$pid,\"result\":{\"stopReason\":\"end_turn\"}}"
   ;;
 

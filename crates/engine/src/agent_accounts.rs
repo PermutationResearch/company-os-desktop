@@ -1292,12 +1292,16 @@ mod keychain {
 
 fn harness_slug(harness: HarnessId) -> &'static str {
     match harness {
+        HarnessId::CompanyOs => "company-os",
         HarnessId::ClaudeCode => "claude-code",
         HarnessId::Codex => "codex",
         HarnessId::Cursor => "cursor",
         HarnessId::Grok => "grok",
         HarnessId::Hermes => "hermes",
         HarnessId::Pi => "pi",
+        HarnessId::Omp => "omp",
+        HarnessId::OpenRouter => "open-router",
+        HarnessId::Local => "local",
         HarnessId::Mock => "mock",
     }
 }

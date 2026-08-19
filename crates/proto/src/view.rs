@@ -406,9 +406,7 @@ fn tool_chip_content_raw(call: &crate::ToolCall) -> (&'static str, String) {
         ToolCall::ReadFile { path } => ("Read", path.clone()),
         ToolCall::WriteFile { path, .. } => ("Write", path.clone()),
         ToolCall::EditFile { path, .. } => ("Edit", path.clone()),
-        ToolCall::ApplyPatch { path } => {
-            ("Patch", path.clone().unwrap_or_else(|| "workspace".into()))
-        }
+        ToolCall::ApplyPatch { path, paths } => ("Patch", patch_display(path, paths)),
         ToolCall::Search { pattern, path } => (
             "Search",
             match path {
@@ -424,8 +422,182 @@ fn tool_chip_content_raw(call: &crate::ToolCall) -> (&'static str, String) {
             ("Todo", format!("{done}/{} done", items.len()))
         }
         ToolCall::Mcp { server, tool, .. } => ("MCP", format!("{server} · {tool}")),
+        ToolCall::Task {
+            description,
+            subagent_type,
+            ..
+        } => (
+            "Subagent",
+            match subagent_type {
+                Some(agent) => format!("{agent} · {description}"),
+                None => description.clone(),
+            },
+        ),
         ToolCall::Unknown { name, .. } => ("Tool", name.clone()),
     }
+}
+
+/// Fraction of the context window at which the gauge starts warning.
+///
+/// A DISPLAY threshold, not a claim about behaviour: when an ACP provider
+/// compacts is the provider CLI's business and it never tells us. (The web
+/// console's gauge uses the same 0.85, but there it is a real number —
+/// `LcmConfig.hard_threshold_percent`, where Company OS' own compaction
+/// fires.) Here it only means "getting full".
+pub const CONTEXT_ATTENTION_FRACTION: f32 = 0.85;
+
+/// The context-window gauge for a session: how much of the model's window the
+/// agent's live prompt occupies.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContextGauge {
+    pub used_tokens: u64,
+    pub window_tokens: u64,
+    /// `used / window`, clamped to 0..=1 for drawing. A provider reporting
+    /// more used than window (it happens across a compaction boundary) draws
+    /// a full ring rather than an arc that wraps past itself.
+    pub fraction: f32,
+    pub over_threshold: bool,
+}
+
+impl ContextGauge {
+    /// "62%" — the compact label beside the ring. Rounds toward the reader's
+    /// intuition: never 0% while something is in the window, never 100% until
+    /// it truly is.
+    pub fn percent_label(&self) -> String {
+        let pct = self.fraction * 100.0;
+        if self.used_tokens > 0 && pct < 1.0 {
+            return "<1%".into();
+        }
+        if pct > 99.0 && self.fraction < 1.0 {
+            return "99%".into();
+        }
+        format!("{}%", pct.round() as u32)
+    }
+
+    /// "128K / 200K" — the exact figures, for the hover title.
+    pub fn tokens_label(&self) -> String {
+        format!(
+            "{} / {} tokens",
+            compact_tokens(self.used_tokens),
+            compact_tokens(self.window_tokens)
+        )
+    }
+}
+
+/// 1_234 → "1.2K", 128_000 → "128K", 1_000_000 → "1M".
+fn compact_tokens(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=999_999 => {
+            let k = n as f64 / 1_000.0;
+            if k < 10.0 {
+                format!("{k:.1}K")
+            } else {
+                format!("{}K", k.round() as u64)
+            }
+        }
+        _ => {
+            let m = n as f64 / 1_000_000.0;
+            if m < 10.0 {
+                format!("{m:.1}M")
+            } else {
+                format!("{}M", m.round() as u64)
+            }
+        }
+    }
+}
+
+/// Read a session's context gauge. `None` when the harness has reported no
+/// frame yet (no gauge at all beats a misleading 0%), or when the window is
+/// unknown — there is no denominator to draw against.
+pub fn context_gauge(session: Option<&Session>) -> Option<ContextGauge> {
+    let session = session?;
+    let window_tokens = session.context_window_tokens.filter(|w| *w > 0)?;
+    let used_tokens = session.context_used_tokens?;
+    if used_tokens == 0 {
+        return None;
+    }
+    let fraction = (used_tokens as f32 / window_tokens as f32).clamp(0.0, 1.0);
+    Some(ContextGauge {
+        used_tokens,
+        window_tokens,
+        fraction,
+        over_threshold: fraction >= CONTEXT_ATTENTION_FRACTION,
+    })
+}
+
+/// One subagent dispatch, as the live indicator names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentRun {
+    /// What this subagent was asked to do.
+    pub description: String,
+    /// Its named persona, when the harness has one.
+    pub subagent_type: Option<String>,
+}
+
+impl SubagentRun {
+    /// The one-line label the indicator lists it under — "Explore · trace the
+    /// retry ladder", or just the description when the harness names no type.
+    pub fn label(&self) -> String {
+        match &self.subagent_type {
+            Some(agent) => format!("{agent} · {}", self.description),
+            None => self.description.clone(),
+        }
+    }
+}
+
+/// The subagent dispatches of a turn, split by whether they are still running.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubagentActivity {
+    /// Dispatched and not yet reported back — what the working indicator
+    /// counts and lists, in dispatch order.
+    pub running: Vec<SubagentRun>,
+    /// Already reported back, successfully.
+    pub finished: usize,
+    /// Reported back with an error.
+    pub failed: usize,
+}
+
+impl SubagentActivity {
+    pub fn is_empty(&self) -> bool {
+        self.running.is_empty() && self.finished == 0 && self.failed == 0
+    }
+
+    /// "3 subagents" / "1 subagent" — the count the indicator shows.
+    pub fn running_label(&self) -> String {
+        plural(self.running.len(), "subagent", "subagents")
+    }
+}
+
+/// Reduce a turn's tool calls to its subagent activity.
+///
+/// Takes `(call, resolved, is_error)` triples so each viewport keeps its own
+/// row model, like [`tool_group_summary`]. A dispatch counts as RUNNING until
+/// its tool result lands: that is the only signal any harness gives us — a
+/// nested agent's own tool loop never crosses the ACP session boundary.
+pub fn subagent_activity<'a>(
+    tools: impl IntoIterator<Item = (&'a crate::ToolCall, bool, bool)>,
+) -> SubagentActivity {
+    let mut activity = SubagentActivity::default();
+    for (call, resolved, is_error) in tools {
+        let crate::ToolCall::Task {
+            description,
+            subagent_type,
+            ..
+        } = call
+        else {
+            continue;
+        };
+        match (resolved, is_error) {
+            (false, _) => activity.running.push(SubagentRun {
+                description: single_line(description),
+                subagent_type: subagent_type.clone(),
+            }),
+            (true, false) => activity.finished += 1,
+            (true, true) => activity.failed += 1,
+        }
+    }
+    activity
 }
 
 /// The ToolGroup summary line — "Ran 3 commands · edited 2 files".
@@ -440,6 +612,7 @@ pub fn tool_group_summary(tools: &[(crate::ToolCall, bool)]) -> String {
     let mut searches = 0usize;
     let mut fetches = 0usize;
     let mut todos = 0usize;
+    let mut subagents = 0usize;
     let mut other = 0usize;
     let mut failed = 0usize;
     for (call, is_error) in tools {
@@ -453,10 +626,18 @@ pub fn tool_group_summary(tools: &[(crate::ToolCall, bool)]) -> String {
                     edited.push(path);
                 }
             }
-            ToolCall::ApplyPatch { path } => {
-                let p = path.as_deref().unwrap_or("patch");
-                if !edited.contains(&p) {
-                    edited.push(p);
+            ToolCall::ApplyPatch { path, paths } => {
+                for p in path
+                    .iter()
+                    .map(String::as_str)
+                    .chain(paths.iter().map(String::as_str))
+                {
+                    if !edited.contains(&p) {
+                        edited.push(p);
+                    }
+                }
+                if path.is_none() && paths.is_empty() && !edited.contains(&"patch") {
+                    edited.push("patch");
                 }
             }
             ToolCall::ReadFile { .. } => reads += 1,
@@ -465,6 +646,7 @@ pub fn tool_group_summary(tools: &[(crate::ToolCall, bool)]) -> String {
             }
             ToolCall::WebFetch { .. } => fetches += 1,
             ToolCall::Todo { .. } => todos += 1,
+            ToolCall::Task { .. } => subagents += 1,
             ToolCall::Mcp { .. } | ToolCall::Unknown { .. } => other += 1,
         }
     }
@@ -487,6 +669,12 @@ pub fn tool_group_summary(tools: &[(crate::ToolCall, bool)]) -> String {
     if todos > 0 {
         segments.push("updated todos".to_string());
     }
+    if subagents > 0 {
+        segments.push(format!(
+            "delegated {}",
+            plural(subagents, "subagent", "subagents")
+        ));
+    }
     if other > 0 {
         segments.push(format!("called {}", plural(other, "tool", "tools")));
     }
@@ -503,6 +691,180 @@ pub fn tool_group_summary(tools: &[(crate::ToolCall, bool)]) -> String {
         summary.replace_range(0..1, &upper);
     }
     summary
+}
+
+fn patch_display(path: &Option<String>, paths: &[String]) -> String {
+    if let Some(path) = path {
+        return path.clone();
+    }
+    match paths {
+        [] => "workspace".into(),
+        [path] => path.clone(),
+        [first, second] => format!("2 files · {first}, {second}"),
+        [first, second, rest @ ..] => {
+            format!(
+                "{} files · {first}, {second} +{} more",
+                paths.len(),
+                rest.len()
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tool_view_tests {
+    use super::*;
+    use crate::ToolCall;
+
+    fn session_with(used: Option<u64>, window: Option<u64>) -> crate::Session {
+        crate::Session {
+            chat_id: "c1".into(),
+            device_id: "d1".into(),
+            status: crate::SessionStatus::Working,
+            started_at: None,
+            updated_at: chrono::Utc::now(),
+            context_used_tokens: used,
+            context_window_tokens: window,
+        }
+    }
+
+    #[test]
+    fn the_context_gauge_needs_a_numerator_and_a_denominator() {
+        assert!(context_gauge(None).is_none());
+        assert!(context_gauge(Some(&session_with(None, Some(200_000)))).is_none());
+        assert!(context_gauge(Some(&session_with(Some(1000), None))).is_none());
+        // A zero window would divide by nothing; a zero prompt is not an
+        // empty context, it is no measurement — both render nothing.
+        assert!(context_gauge(Some(&session_with(Some(1000), Some(0)))).is_none());
+        assert!(context_gauge(Some(&session_with(Some(0), Some(200_000)))).is_none());
+    }
+
+    #[test]
+    fn the_context_gauge_reports_fraction_and_crosses_the_attention_threshold() {
+        let low = context_gauge(Some(&session_with(Some(20_000), Some(200_000)))).unwrap();
+        assert!((low.fraction - 0.1).abs() < 1e-6);
+        assert!(!low.over_threshold);
+        assert_eq!(low.percent_label(), "10%");
+        assert_eq!(low.tokens_label(), "20K / 200K tokens");
+
+        let high = context_gauge(Some(&session_with(Some(180_000), Some(200_000)))).unwrap();
+        assert!(high.over_threshold, "90% is past the 85% attention mark");
+        assert_eq!(high.percent_label(), "90%");
+    }
+
+    #[test]
+    fn a_provider_over_its_own_window_draws_a_full_ring_not_a_wrapped_one() {
+        let over = context_gauge(Some(&session_with(Some(220_000), Some(200_000)))).unwrap();
+        assert_eq!(over.fraction, 1.0);
+        assert!(over.over_threshold);
+        // The raw counts survive for the hover card even though the arc caps.
+        assert_eq!(over.used_tokens, 220_000);
+        assert_eq!(over.tokens_label(), "220K / 200K tokens");
+    }
+
+    #[test]
+    fn the_percent_label_never_rounds_away_the_two_ends() {
+        // Something in the window never reads 0%…
+        let sliver = context_gauge(Some(&session_with(Some(200), Some(1_000_000)))).unwrap();
+        assert_eq!(sliver.percent_label(), "<1%");
+        // …and nearly-full never reads 100% until it is.
+        let nearly = context_gauge(Some(&session_with(Some(199_500), Some(200_000)))).unwrap();
+        assert_eq!(nearly.percent_label(), "99%");
+        let full = context_gauge(Some(&session_with(Some(200_000), Some(200_000)))).unwrap();
+        assert_eq!(full.percent_label(), "100%");
+    }
+
+    #[test]
+    fn compact_token_counts_stay_short_at_every_magnitude() {
+        assert_eq!(compact_tokens(0), "0");
+        assert_eq!(compact_tokens(999), "999");
+        assert_eq!(compact_tokens(1_234), "1.2K");
+        assert_eq!(compact_tokens(128_000), "128K");
+        assert_eq!(compact_tokens(1_000_000), "1.0M");
+        assert_eq!(compact_tokens(12_000_000), "12M");
+    }
+
+    fn task(description: &str, subagent_type: Option<&str>) -> ToolCall {
+        ToolCall::Task {
+            description: description.into(),
+            subagent_type: subagent_type.map(str::to_owned),
+            prompt: None,
+        }
+    }
+
+    #[test]
+    fn a_subagent_chip_names_its_persona_before_the_work() {
+        assert_eq!(
+            tool_chip_content(&task("trace the retry ladder", Some("Explore"))),
+            ("Subagent", "Explore · trace the retry ladder".into())
+        );
+        assert_eq!(
+            tool_chip_content(&task("trace the retry ladder", None)),
+            ("Subagent", "trace the retry ladder".into())
+        );
+    }
+
+    #[test]
+    fn subagent_activity_splits_running_from_settled() {
+        let a = task("audit migrations", Some("Explore"));
+        let b = task("draft the plan", None);
+        let c = task("run the suite", None);
+        let d = task("check the gate", None);
+        let activity = subagent_activity([
+            (&a, false, false),
+            (&b, false, false),
+            (&c, true, false),
+            (&d, true, true),
+        ]);
+        assert_eq!(activity.running.len(), 2);
+        assert_eq!(activity.finished, 1);
+        assert_eq!(activity.failed, 1);
+        assert_eq!(activity.running_label(), "2 subagents");
+        assert_eq!(activity.running[0].label(), "Explore · audit migrations");
+        assert_eq!(activity.running[1].label(), "draft the plan");
+    }
+
+    #[test]
+    fn a_turn_without_subagents_reports_nothing() {
+        let exec = ToolCall::Exec {
+            command: "cargo test".into(),
+        };
+        let activity = subagent_activity([(&exec, false, false)]);
+        assert!(activity.is_empty());
+        assert!(activity.running.is_empty());
+    }
+
+    #[test]
+    fn a_multiline_description_collapses_for_the_indicator_row() {
+        let wrapped = task("audit\nevery migration", None);
+        let activity = subagent_activity([(&wrapped, false, false)]);
+        assert_eq!(activity.running[0].description, "audit every migration");
+    }
+
+    #[test]
+    fn the_group_summary_counts_delegated_subagents() {
+        assert_eq!(
+            tool_group_summary(&[
+                (task("audit migrations", None), false),
+                (task("draft the plan", None), false),
+            ]),
+            "Delegated 2 subagents"
+        );
+    }
+
+    #[test]
+    fn multi_file_patch_names_files_and_counts_each_in_the_group_summary() {
+        let patch = ToolCall::ApplyPatch {
+            path: None,
+            paths: vec!["src/a.rs".into(), "src/b.rs".into()],
+        };
+
+        assert_eq!(
+            tool_chip_content(&patch),
+            ("Patch", "2 files · src/a.rs, src/b.rs".into())
+        );
+        assert_eq!(tool_group_summary(&[(patch, false)]), "Edited 2 files");
+    }
 }
 
 /// The status-dot palette, as oklch triples (L, C, H°).

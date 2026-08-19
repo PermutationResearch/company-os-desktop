@@ -78,6 +78,7 @@ impl Harness for ScriptedHarness {
                     result: None,
                     error: None,
                     session_id: Some("hs-1".into()),
+                    error_class: None,
                 },
             ];
             for event in script {
@@ -672,6 +673,8 @@ async fn legacy_workspace_doc_migrates_instantly_on_first_boot() {
                 status: SessionStatus::Idle,
                 started_at: Some(now),
                 updated_at: now,
+                context_used_tokens: None,
+                context_window_tokens: None,
             })
             .unwrap();
         store

@@ -2401,6 +2401,60 @@ impl DocHost {
         }
     }
 
+    /// Bounded resident estimate used by the native memory watchdog.  This is
+    /// intentionally an estimate rather than a raw allocator trace: it is
+    /// stable across platforms and directly tied to the same LRU budget that
+    /// evicts idle docs.
+    pub fn memory_health(&self) -> company_os_viewport::MemoryHealthProjection {
+        let handles = lock(&self.inner.handles);
+        let resident_bytes = handles
+            .values()
+            .map(|handle| handle.resident_estimate())
+            .sum::<usize>() as u64;
+        let budget_bytes = zeron_doc::DOC_LRU_BYTE_BUDGET as u64;
+        let warm_documents = handles.len() as u32;
+        let process = crate::memory::sample();
+        let process_budget_bytes = crate::memory::PROCESS_MEMORY_BUDGET_BYTES;
+        let process_high =
+            process.is_some_and(|memory| memory.pressure_bytes() > process_budget_bytes);
+        let process_elevated = process.is_some_and(|memory| {
+            memory.pressure_bytes().saturating_mul(100) >= process_budget_bytes.saturating_mul(80)
+        });
+        let document_high = resident_bytes > budget_bytes || warm_documents > WARM_DOC_CAP as u32;
+        let document_elevated =
+            resident_bytes.saturating_mul(100) >= budget_bytes.saturating_mul(80);
+        let pressure = if document_high || process_high {
+            "high"
+        } else if document_elevated || process_elevated {
+            "elevated"
+        } else {
+            "normal"
+        };
+        let mitigation = if process_high {
+            Some("Process footprint is above budget; idle documents remain eligible for bounded eviction.".to_owned())
+        } else if pressure != "normal" {
+            Some("Idle transcript documents remain eligible for bounded LRU eviction.".to_owned())
+        } else {
+            None
+        };
+        company_os_viewport::MemoryHealthProjection {
+            schema: company_os_viewport::MEMORY_HEALTH_SCHEMA.to_owned(),
+            resident_bytes,
+            budget_bytes,
+            warm_documents,
+            process_resident_bytes: process.map(|memory| memory.resident_bytes),
+            process_physical_footprint_bytes: process
+                .and_then(|memory| memory.physical_footprint_bytes),
+            process_peak_resident_bytes: process.map(|memory| memory.peak_resident_bytes),
+            process_peak_physical_footprint_bytes: process
+                .and_then(|memory| memory.peak_physical_footprint_bytes),
+            process_budget_bytes: Some(process_budget_bytes),
+            pressure: pressure.to_owned(),
+            mitigation,
+            observed_at: chrono::Utc::now(),
+        }
+    }
+
     /// Close all account-scoped room memberships before graceful engine
     /// draining. Auth-aware join supervisors will not install a late client.
     pub fn disconnect_edge(&self) {

@@ -33,6 +33,53 @@ pub use server::{serve_connection, serve_ws_listener};
 /// RPC method names — single source of truth for both ends.
 /// Full surface: docs/research/feature-inventory.md §2.
 pub mod methods {
+    /// Read-only, secret-free projection of the canonical Company OS extension
+    /// registry for the configured company.
+    pub const LIST_COMPANY_EXTENSIONS: &str = "ListCompanyExtensions";
+    /// Execute an epoch-fenced Company OS lifecycle command and return the
+    /// fresh secret-free extension catalog.
+    pub const TRANSITION_COMPANY_EXTENSION: &str = "TransitionCompanyExtension";
+    /// Stage a signed extension artifact, or stage an update fenced against
+    /// the currently installed version. Company OS remains the install/trust
+    /// authority; the desktop only forwards the governed command.
+    pub const ADMIT_COMPANY_EXTENSION: &str = "AdmitCompanyExtension";
+    /// Inspect one extension version through Company OS' authenticated,
+    /// secret-free projection.
+    pub const INSPECT_COMPANY_EXTENSION: &str = "InspectCompanyExtension";
+    /// Discover extensions and available updates from the Company OS store.
+    pub const LIST_COMPANY_EXTENSION_STORE: &str = "ListCompanyExtensionStore";
+    /// Read Company OS extension health and configuration findings.
+    pub const GET_COMPANY_EXTENSION_DOCTOR: &str = "GetCompanyExtensionDoctor";
+    /// Read bounded diagnostics for one extension version.
+    pub const GET_COMPANY_EXTENSION_DEBUG: &str = "GetCompanyExtensionDebug";
+    /// Enter or leave the server-governed extension runtime safe mode.
+    pub const SET_COMPANY_EXTENSION_SAFE_MODE: &str = "SetCompanyExtensionSafeMode";
+    /// List the host-mediated MCP connector declarations for one extension.
+    pub const LIST_COMPANY_EXTENSION_MCP: &str = "ListCompanyExtensionMcp";
+    /// Register a host-mediated MCP connector declaration.
+    pub const DECLARE_COMPANY_EXTENSION_MCP: &str = "DeclareCompanyExtensionMcp";
+    /// Register a WASI hostcall or declarative GPUI contribution.
+    pub const DECLARE_COMPANY_EXTENSION_CONTRIBUTION: &str = "DeclareCompanyExtensionContribution";
+    /// Link a development extension source tree while development mode is enabled.
+    pub const LINK_COMPANY_EXTENSION_DEV: &str = "LinkCompanyExtensionDev";
+    /// Report a runtime crash; Company OS may quarantine crash-looping versions.
+    pub const REPORT_COMPANY_EXTENSION_CRASH: &str = "ReportCompanyExtensionCrash";
+    /// Read the Company OS ledger projection used by the native home.
+    pub const READ_COMPANY_HOME: &str = "ReadCompanyHome";
+    /// Read the bounded, sanitized activity projection for one chat/run.
+    pub const READ_COMPANY_ACTIVITY: &str = "ReadCompanyActivity";
+    /// Stream sanitized activity rows; raw inputs and reasoning never cross.
+    pub const WATCH_COMPANY_ACTIVITY: &str = "WatchCompanyActivity";
+    /// Read one Company OS workspace file through the authenticated broker.
+    pub const READ_WORKSPACE_FILE: &str = "ReadWorkspaceFile";
+    /// Read one bounded, digest-verified Company OS evidence artifact.
+    pub const READ_COMPANY_EVIDENCE: &str = "ReadCompanyEvidence";
+    /// Write a workspace file through Company OS authority and return a receipt.
+    pub const WRITE_WORKSPACE_FILE: &str = "WriteWorkspaceFile";
+    /// Accept an advisory follow-up through Company OS' task/action route.
+    pub const ACCEPT_COMPANY_FOLLOW_UP: &str = "AcceptCompanyFollowUp";
+    /// Read the bounded native memory watchdog projection.
+    pub const READ_MEMORY_HEALTH: &str = "ReadMemoryHealth";
     pub const LIST_HARNESSES: &str = "ListHarnesses";
     /// Flip a harness's enablement on the target device (Settings → Agents);
     /// replies with the device's fresh `ListHarnesses` catalog.
@@ -220,6 +267,53 @@ mod tests {
     use futures::StreamExt;
 
     struct TestService;
+
+    #[test]
+    fn company_extension_rpc_method_names_are_stable() {
+        assert_eq!(methods::ADMIT_COMPANY_EXTENSION, "AdmitCompanyExtension");
+        assert_eq!(
+            methods::INSPECT_COMPANY_EXTENSION,
+            "InspectCompanyExtension"
+        );
+        assert_eq!(
+            methods::LIST_COMPANY_EXTENSION_STORE,
+            "ListCompanyExtensionStore"
+        );
+        assert_eq!(
+            methods::GET_COMPANY_EXTENSION_DOCTOR,
+            "GetCompanyExtensionDoctor"
+        );
+        assert_eq!(
+            methods::GET_COMPANY_EXTENSION_DEBUG,
+            "GetCompanyExtensionDebug"
+        );
+        assert_eq!(
+            methods::SET_COMPANY_EXTENSION_SAFE_MODE,
+            "SetCompanyExtensionSafeMode"
+        );
+        assert_eq!(
+            methods::LIST_COMPANY_EXTENSION_MCP,
+            "ListCompanyExtensionMcp"
+        );
+        assert_eq!(
+            methods::DECLARE_COMPANY_EXTENSION_MCP,
+            "DeclareCompanyExtensionMcp"
+        );
+        assert_eq!(
+            methods::DECLARE_COMPANY_EXTENSION_CONTRIBUTION,
+            "DeclareCompanyExtensionContribution"
+        );
+        assert_eq!(
+            methods::LINK_COMPANY_EXTENSION_DEV,
+            "LinkCompanyExtensionDev"
+        );
+        assert_eq!(
+            methods::REPORT_COMPANY_EXTENSION_CRASH,
+            "ReportCompanyExtensionCrash"
+        );
+        assert_eq!(methods::ACCEPT_COMPANY_FOLLOW_UP, "AcceptCompanyFollowUp");
+        assert_eq!(methods::READ_COMPANY_EVIDENCE, "ReadCompanyEvidence");
+    }
 
     #[async_trait]
     impl RpcService for TestService {

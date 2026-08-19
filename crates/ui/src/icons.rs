@@ -105,12 +105,19 @@ icon_assets![
     (DOCUMENT_ADD, "document-add"),
     (GLOBAL, "global"),
     (CHECKLIST, "checklist"),
+    // Hand-drawn users-group in the Solar Linear style (like the terminal/
+    // plus/return ports) — the embedded set has no group glyph, and the
+    // subagent chip + live indicator need one.
+    (USERS_GROUP, "users-group"),
     (WIDGET, "widget"),
     (WIFI_OFF, "wifi-off"),
     (CLOSE_CIRCLE, "close-circle"),
     // Hand-drawn info glyph in the Solar Linear style (like the terminal/
     // plus/return ports) — the embedded set has no info-circle.
     (INFO_CIRCLE, "info-circle"),
+    // Hand-drawn dial (circle + needle) in the Solar Linear style — the set
+    // has no gauge glyph, and the user menu's usage section needs one.
+    (GAUGE, "gauge"),
     (DANGER_TRIANGLE, "danger-triangle"),
     (CHAT_ROUND_LINE, "chat-round-line"),
     // Hand-drawn bell + speaker in the Solar Linear style (like the terminal/

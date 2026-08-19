@@ -37,6 +37,10 @@ struct MdSelection {
     dragging: bool,
     /// Resolved spans, document order. Empty while a click hasn't moved.
     spans: Vec<Span>,
+    /// Document elements encountered during this drag. Unlike the paint-frame
+    /// registry this survives virtualization, so scrolling an anchor row out
+    /// of view does not sever the selection.
+    document: Vec<(String, String)>,
 }
 
 fn state() -> &'static Mutex<Option<MdSelection>> {
@@ -76,6 +80,7 @@ pub fn begin(key: &str, ix: usize) {
         anchor_ix: ix,
         dragging: true,
         spans: Vec::new(),
+        document: Vec::new(),
     });
 }
 
@@ -90,6 +95,7 @@ pub fn begin_with_span(key: &str, text: &str, range: Range<usize>) {
             range,
             text: text.to_string(),
         }],
+        document: vec![(key.to_string(), text.to_string())],
     });
 }
 
@@ -100,12 +106,95 @@ pub fn drag_anchor(key: &str) -> Option<usize> {
     (sel.dragging && sel.anchor_key == key).then_some(sel.anchor_ix)
 }
 
+/// Whether a transcript text drag currently owns the pointer.
+pub fn is_dragging() -> bool {
+    state()
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|selection| selection.dragging)
+}
+
 /// Replace the resolved spans (drag update). Returns true if they changed.
 pub fn update_spans(spans: Vec<Span>) -> bool {
     let mut guard = state().lock().unwrap();
     let Some(sel) = guard.as_mut() else {
         return false;
     };
+    if sel.spans == spans {
+        return false;
+    }
+    sel.spans = spans;
+    true
+}
+
+/// Extend the drag against the currently painted document window. Consecutive
+/// frames overlap because the transcript list keeps overdraw; merge that
+/// overlap into a persistent ordered document before resolving the new head.
+/// This keeps the original anchor usable after virtualization unmounts it.
+pub fn update_from_visible(elements: &[(&str, &str)], head: (&str, usize)) -> bool {
+    let mut guard = state().lock().unwrap();
+    let Some(sel) = guard.as_mut().filter(|selection| selection.dragging) else {
+        return false;
+    };
+
+    if sel.document.is_empty() {
+        if !elements
+            .iter()
+            .any(|(key, _)| *key == sel.anchor_key.as_str())
+        {
+            return false;
+        }
+        sel.document = elements
+            .iter()
+            .map(|(key, text)| ((*key).to_string(), (*text).to_string()))
+            .collect();
+    } else if let Some((visible_overlap, document_overlap)) =
+        elements
+            .iter()
+            .enumerate()
+            .find_map(|(visible_ix, (key, _))| {
+                sel.document
+                    .iter()
+                    .position(|(known, _)| known == key)
+                    .map(|document_ix| (visible_ix, document_ix))
+            })
+    {
+        if document_overlap == 0 && visible_overlap > 0 {
+            let mut prefix: Vec<(String, String)> = elements[..visible_overlap]
+                .iter()
+                .map(|(key, text)| ((*key).to_string(), (*text).to_string()))
+                .collect();
+            prefix.append(&mut sel.document);
+            sel.document = prefix;
+        }
+        for (key, text) in elements.iter().skip(visible_overlap + 1) {
+            if !sel.document.iter().any(|(known, _)| known == key) {
+                sel.document.push(((*key).to_string(), (*text).to_string()));
+            }
+        }
+    } else {
+        // Smooth edge scrolling guarantees overlap. A discontinuous jump has
+        // no trustworthy ordering evidence, so retain the last valid range.
+        return false;
+    }
+
+    let Some(anchor_ix) = sel
+        .document
+        .iter()
+        .position(|(key, _)| key == &sel.anchor_key)
+    else {
+        return false;
+    };
+    let Some(head_ix) = sel.document.iter().position(|(key, _)| key == head.0) else {
+        return false;
+    };
+    let document: Vec<(&str, &str)> = sel
+        .document
+        .iter()
+        .map(|(key, text)| (key.as_str(), text.as_str()))
+        .collect();
+    let spans = resolve_spans(&document, (anchor_ix, sel.anchor_ix), (head_ix, head.1));
     if sel.spans == spans {
         return false;
     }
@@ -252,6 +341,7 @@ mod tests {
     fn drag_lifecycle_and_copy_joins() {
         let _state = state_lock();
         begin("p1", 6);
+        assert!(is_dragging());
         assert_eq!(drag_anchor("p1"), Some(6));
         assert_eq!(drag_anchor("p2"), None);
         let spans = resolve_spans(&elems(), (0, 6), (1, 6));
@@ -261,11 +351,30 @@ mod tests {
         assert_eq!(wash_range("p2"), Some(0..6));
         assert_eq!(wash_range("p3"), None);
         assert_eq!(end_drag("p1").as_deref(), Some("paragraph\nsecond"));
+        assert!(!is_dragging());
         assert_eq!(selected_text().as_deref(), Some("paragraph\nsecond"));
         // Settled: a down elsewhere clears via the owner's listener.
         assert!(!clear_if_owner("p2"));
         assert!(clear_if_owner("p1"));
         assert_eq!(selected_text(), None);
+    }
+
+    #[test]
+    fn drag_keeps_its_anchor_when_virtualized_rows_scroll_out() {
+        let _state = state_lock();
+        begin("p1", 6);
+        assert!(update_from_visible(
+            &[("p1", "first paragraph"), ("p2", "second")],
+            ("p2", 6),
+        ));
+        // The anchor row is no longer painted, but the next frame overlaps at
+        // p2. Extending to p3 must retain the earlier selected text and anchor.
+        assert!(update_from_visible(
+            &[("p2", "second"), ("p3", "third one")],
+            ("p3", 5),
+        ));
+        assert_eq!(selected_text().as_deref(), Some("paragraph\nsecond\nthird"));
+        assert_eq!(end_drag("p1").as_deref(), Some("paragraph\nsecond\nthird"));
     }
 
     #[test]

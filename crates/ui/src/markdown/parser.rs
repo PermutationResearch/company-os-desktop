@@ -14,6 +14,7 @@
 use std::ops::Range;
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
+use serde_json::Value;
 
 // ---------------------------------------------------------------------------
 // Tree model
@@ -28,6 +29,10 @@ pub struct InlineStyle {
     pub strikethrough: bool,
     /// Destination URL when inside a link.
     pub link: Option<String>,
+    /// Numeric source marker produced by an explicit inline-citations block.
+    /// The renderer keeps this visually distinct from ordinary prose while
+    /// retaining the source URL in [`Self::link`].
+    pub citation: Option<usize>,
 }
 
 /// One run of identically-styled inline text.
@@ -49,6 +54,11 @@ pub enum Block {
     },
     CodeBlock {
         language: Option<String>,
+        /// Optional fence metadata such as `title="src/main.rs"` or
+        /// `filename=app.tsx`. Keeping this separate from `language` lets the
+        /// renderer show a useful file header without confusing syntax
+        /// highlighting or structured transcript fences.
+        title: Option<String>,
         code: String,
     },
     BlockQuote {
@@ -58,13 +68,84 @@ pub enum Block {
         ordered_start: Option<u64>,
         items: Vec<Vec<Block>>,
     },
+    /// A compact, collapsible agent plan. Standard GFM task lists are
+    /// promoted to this shape, and the explicit `task-list` fence accepts
+    /// richer `pending`/`active`/`done` statuses.
+    TaskList {
+        title: String,
+        items: Vec<TaskItem>,
+    },
     Table {
         header: Vec<Vec<InlineRun>>,
         rows: Vec<Vec<Vec<InlineRun>>>,
         /// Per-column GFM alignment (`:--`/`:-:`/`--:`); unspecified is Left.
         align: Vec<TableAlign>,
     },
+    /// A structured result table emitted by an agent. `comparison` selects
+    /// the slightly stronger comparison treatment without creating a second
+    /// table grammar for the transcript.
+    DataTable {
+        table: StructuredTable,
+    },
+    /// Body text with numbered source markers and a compact source footer.
+    InlineCitations {
+        body: Vec<InlineRun>,
+        sources: Vec<CitationSource>,
+    },
+    /// A governed web-search projection. The UI renders the state and links;
+    /// it never performs a fetch from the markdown renderer.
+    WebSearch {
+        query: String,
+        sources: Vec<SearchSource>,
+        state: SearchState,
+    },
     Rule,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskItem {
+    pub state: TaskState,
+    pub content: Vec<Block>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskState {
+    #[default]
+    Pending,
+    Active,
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuredTable {
+    pub title: Option<String>,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub comparison: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CitationSource {
+    pub index: usize,
+    pub label: String,
+    pub host: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchSource {
+    pub title: String,
+    pub url: String,
+    pub state: SearchState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchState {
+    #[default]
+    Pending,
+    Loading,
+    Done,
+    Failed,
 }
 
 /// GFM column alignment for a table (mdast `align`; `None` renders as Left).
@@ -202,16 +283,9 @@ fn parse_started_block(cur: &mut Cursor) -> Vec<Block> {
             runs: parse_inline_container(cur, &InlineStyle::default()),
         }],
         Tag::CodeBlock(kind) => {
-            let language = match kind {
-                CodeBlockKind::Fenced(info) => {
-                    let lang = info.split_whitespace().next().unwrap_or("");
-                    if lang.is_empty() {
-                        None
-                    } else {
-                        Some(lang.to_string())
-                    }
-                }
-                CodeBlockKind::Indented => None,
+            let (language, title) = match kind {
+                CodeBlockKind::Fenced(info) => parse_code_fence_info(&info),
+                CodeBlockKind::Indented => (None, None),
             };
             let mut code = String::new();
             loop {
@@ -225,7 +299,13 @@ fn parse_started_block(cur: &mut Cursor) -> Vec<Block> {
             if code.ends_with('\n') {
                 code.pop();
             }
-            vec![Block::CodeBlock { language, code }]
+            vec![
+                parse_structured_block(language.as_deref(), &code).unwrap_or(Block::CodeBlock {
+                    language,
+                    title,
+                    code,
+                }),
+            ]
         }
         Tag::BlockQuote(_) => vec![Block::BlockQuote {
             children: parse_block_sequence(cur),
@@ -245,10 +325,29 @@ fn parse_started_block(cur: &mut Cursor) -> Vec<Block> {
                     Some(_) => cur.bump(),
                 }
             }
-            vec![Block::List {
+            let list = Block::List {
                 ordered_start,
                 items,
-            }]
+            };
+            match list {
+                Block::List {
+                    ordered_start: None,
+                    items,
+                } => task_list_from_items(&items)
+                    .map(|task_list| {
+                        vec![Block::TaskList {
+                            title: "To-dos".into(),
+                            items: task_list,
+                        }]
+                    })
+                    .unwrap_or_else(|| {
+                        vec![Block::List {
+                            ordered_start: None,
+                            items,
+                        }]
+                    }),
+                other => vec![other],
+            }
         }
         Tag::Table(align) => {
             let align = align
@@ -285,6 +384,432 @@ fn parse_started_block(cur: &mut Cursor) -> Vec<Block> {
         }
         // Transparent containers (footnote definitions when enabled, etc.).
         _ => parse_block_sequence(cur),
+    }
+}
+
+/// Split a fenced code block's info string into the syntax language and an
+/// optional human-readable file title. Markdown producers use several
+/// conventions (`title=`, `filename=`, quoted values, and `rust,main.rs`), so
+/// accept the small interoperable subset while keeping arbitrary attributes
+/// out of the rendered UI.
+fn parse_code_fence_info(info: &str) -> (Option<String>, Option<String>) {
+    let info = info.trim();
+    if info.is_empty() {
+        return (None, None);
+    }
+
+    let first_end = info
+        .find(|character: char| character.is_whitespace() || character == ',')
+        .unwrap_or(info.len());
+    let first = &info[..first_end];
+    let first_lower = first.to_ascii_lowercase();
+    let language = (!first.is_empty()
+        && !["title=", "filename=", "file="]
+            .iter()
+            .any(|prefix| first_lower.starts_with(prefix)))
+    .then(|| first.to_owned());
+    let comma_title = info.as_bytes().get(first_end) == Some(&b',');
+    let rest = info[first_end..]
+        .trim_start_matches(|character: char| character.is_whitespace() || character == ',')
+        .trim();
+
+    let lower = rest.to_ascii_lowercase();
+    let title = ["title=", "filename=", "file="]
+        .iter()
+        .find_map(|prefix| {
+            let start = lower.find(prefix)? + prefix.len();
+            fence_value(&rest[start..])
+        })
+        .or_else(|| {
+            // `rust,src/main.rs` is a common compact form. A bare second word
+            // is intentionally not treated as a filename unless it looks like
+            // one, so prose attributes do not become noisy headers.
+            (comma_title || rest.contains('/') || rest.contains('.'))
+                .then(|| fence_value(rest))
+                .flatten()
+        });
+
+    (language, title)
+}
+
+fn fence_value(value: &str) -> Option<String> {
+    let value = value.trim().trim_matches(['{', '}']).trim();
+    let value = if let Some(quote) = value.chars().next()
+        && matches!(quote, '\"' | '\'' | '`')
+    {
+        let remainder = &value[quote.len_utf8()..];
+        remainder
+            .find(quote)
+            .map(|end| &remainder[..end])
+            .unwrap_or(remainder)
+    } else {
+        value.split_whitespace().next().unwrap_or(value)
+    };
+    let value = value.trim().trim_matches(['{', '}', ',']);
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return None;
+    }
+    let value: String = value.chars().take(160).collect();
+    (!value.is_empty()).then_some(value)
+}
+
+const MAX_STRUCTURED_ITEMS: usize = 128;
+const MAX_STRUCTURED_COLUMNS: usize = 32;
+const MAX_STRUCTURED_SOURCES: usize = 32;
+const MAX_STRUCTURED_TEXT: usize = 4_000;
+
+/// Parse one of Zeron's explicit structured transcript fences. The fence is
+/// deliberately opt-in: malformed JSON or an unknown schema falls back to a
+/// normal code block so model output is never silently discarded.
+fn parse_structured_block(language: Option<&str>, code: &str) -> Option<Block> {
+    let language = language?.trim().to_ascii_lowercase();
+    let value: Value = serde_json::from_str(code).ok()?;
+    match language.as_str() {
+        "task-list" | "tasklist" | "todos" => parse_task_list_value(&value),
+        "data-table" | "datatable" => parse_data_table_value(&value, false),
+        "comparison-table" | "comparison" => parse_data_table_value(&value, true),
+        "inline-citations" | "citations" => parse_inline_citations_value(&value),
+        "web-search" | "websearch" => parse_web_search_value(&value),
+        _ => None,
+    }
+}
+
+fn bounded_text(value: Option<&Value>) -> Option<String> {
+    let text = value?.as_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut out = text.replace(['\n', '\r'], " ");
+    if out.chars().count() > MAX_STRUCTURED_TEXT {
+        out = out.chars().take(MAX_STRUCTURED_TEXT).collect();
+    }
+    Some(out)
+}
+
+fn plain_runs(text: impl Into<String>) -> Vec<InlineRun> {
+    vec![InlineRun {
+        text: text.into(),
+        style: InlineStyle::default(),
+    }]
+}
+
+fn task_state(value: Option<&Value>) -> TaskState {
+    if value.is_some_and(|value| value.as_bool().unwrap_or(false)) {
+        return TaskState::Done;
+    }
+    match value
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "done" | "complete" | "completed" | "success" => TaskState::Done,
+        "active" | "current" | "running" | "working" | "in-progress" | "in_progress" => {
+            TaskState::Active
+        }
+        _ => TaskState::Pending,
+    }
+}
+
+fn parse_task_list_value(value: &Value) -> Option<Block> {
+    let object = value.as_object()?;
+    let title = bounded_text(object.get("title")).unwrap_or_else(|| "To-dos".into());
+    let values = object.get("items")?.as_array()?;
+    let mut items = Vec::with_capacity(values.len().min(MAX_STRUCTURED_ITEMS));
+    for item in values.iter().take(MAX_STRUCTURED_ITEMS) {
+        let (label, state) = match item {
+            Value::String(label) => (label.clone(), TaskState::Pending),
+            Value::Object(item) => {
+                let label = bounded_text(
+                    item.get("label")
+                        .or_else(|| item.get("title"))
+                        .or_else(|| item.get("text")),
+                )?;
+                let state = if item.get("done").is_some() {
+                    task_state(item.get("done"))
+                } else {
+                    task_state(item.get("status").or_else(|| item.get("state")))
+                };
+                (label, state)
+            }
+            _ => continue,
+        };
+        items.push(TaskItem {
+            state,
+            content: vec![Block::Paragraph {
+                runs: plain_runs(label),
+            }],
+        });
+    }
+    (!items.is_empty()).then_some(Block::TaskList { title, items })
+}
+
+fn task_list_from_items(items: &[Vec<Block>]) -> Option<Vec<TaskItem>> {
+    if items.is_empty() || items.len() > MAX_STRUCTURED_ITEMS {
+        return None;
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Block::Paragraph { runs } = item.first()? else {
+            return None;
+        };
+        let Some(first) = runs.first() else {
+            return None;
+        };
+        let (state, marker_len) = if first.text.starts_with("[x] ") {
+            (TaskState::Done, 4)
+        } else if first.text.starts_with("[ ] ") {
+            (TaskState::Pending, 4)
+        } else {
+            return None;
+        };
+        let mut content = item.to_vec();
+        let Block::Paragraph { runs } = &mut content[0] else {
+            return None;
+        };
+        runs[0].text = runs[0].text[marker_len..].to_owned();
+        if runs[0].text.is_empty() {
+            runs.remove(0);
+        }
+        out.push(TaskItem { state, content });
+    }
+    Some(out)
+}
+
+fn parse_data_table_value(value: &Value, comparison: bool) -> Option<Block> {
+    let object = value.as_object()?;
+    let title = bounded_text(object.get("title"));
+    let column_values = object.get("columns")?.as_array()?;
+    let mut columns = Vec::new();
+    let mut keys = Vec::new();
+    for column in column_values.iter().take(MAX_STRUCTURED_COLUMNS) {
+        match column {
+            Value::String(label) => {
+                let label = bounded_text(Some(&Value::String(label.clone())))?;
+                keys.push(label.clone());
+                columns.push(label);
+            }
+            Value::Object(column) => {
+                let label = bounded_text(
+                    column
+                        .get("label")
+                        .or_else(|| column.get("title"))
+                        .or_else(|| column.get("key")),
+                )?;
+                let key = bounded_text(column.get("key")).unwrap_or_else(|| label.clone());
+                keys.push(key);
+                columns.push(label);
+            }
+            _ => return None,
+        }
+    }
+    if columns.is_empty() {
+        return None;
+    }
+    let rows = object.get("rows")?.as_array()?;
+    let mut parsed_rows = Vec::with_capacity(rows.len().min(MAX_STRUCTURED_ITEMS));
+    for row in rows.iter().take(MAX_STRUCTURED_ITEMS) {
+        let mut parsed = Vec::with_capacity(columns.len());
+        match row {
+            Value::Array(values) => {
+                for value in values.iter().take(columns.len()) {
+                    parsed.push(value_to_cell(value));
+                }
+            }
+            Value::Object(values) => {
+                for key in &keys {
+                    parsed.push(values.get(key).map(value_to_cell).unwrap_or_default());
+                }
+            }
+            _ => continue,
+        }
+        parsed.resize(columns.len(), String::new());
+        parsed_rows.push(parsed);
+    }
+    (!parsed_rows.is_empty()).then_some(Block::DataTable {
+        table: StructuredTable {
+            title,
+            columns,
+            rows: parsed_rows,
+            comparison: comparison
+                || object
+                    .get("comparison")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+        },
+    })
+}
+
+fn value_to_cell(value: &Value) -> String {
+    let text = match value {
+        Value::Null => String::new(),
+        Value::String(value) => value.replace(['\n', '\r'], " "),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(value) => value.to_string(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    };
+    text.chars().take(MAX_STRUCTURED_TEXT).collect()
+}
+
+fn parse_inline_citations_value(value: &Value) -> Option<Block> {
+    let object = value.as_object()?;
+    let text = bounded_text(
+        object
+            .get("text")
+            .or_else(|| object.get("body"))
+            .or_else(|| object.get("content")),
+    )?;
+    let source_values = object.get("sources")?.as_array()?;
+    let mut sources = Vec::with_capacity(source_values.len().min(MAX_STRUCTURED_SOURCES));
+    for (position, source) in source_values
+        .iter()
+        .take(MAX_STRUCTURED_SOURCES)
+        .enumerate()
+    {
+        let source = source.as_object()?;
+        let url = bounded_text(source.get("url").or_else(|| source.get("href")))?;
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            continue;
+        }
+        let index = source
+            .get("n")
+            .or_else(|| source.get("index"))
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .filter(|n| *n > 0)
+            .unwrap_or(position + 1);
+        let label = bounded_text(
+            source
+                .get("label")
+                .or_else(|| source.get("title"))
+                .or_else(|| source.get("name")),
+        )
+        .unwrap_or_else(|| url.clone());
+        let host = bounded_text(source.get("host")).unwrap_or_else(|| host_from_url(&url));
+        sources.push(CitationSource {
+            index,
+            label,
+            host,
+            url,
+        });
+    }
+    if sources.is_empty() {
+        return None;
+    }
+    let body = citation_runs(&text, &sources);
+    Some(Block::InlineCitations { body, sources })
+}
+
+fn host_from_url(url: &str) -> String {
+    url.split("//")
+        .nth(1)
+        .unwrap_or(url)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_owned()
+}
+
+fn citation_runs(text: &str, sources: &[CitationSource]) -> Vec<InlineRun> {
+    let known = |index: usize| sources.iter().find(|source| source.index == index);
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let Some(open_rel) = text[cursor..].find('[') else {
+            out.push(InlineRun {
+                text: text[cursor..].to_owned(),
+                style: InlineStyle::default(),
+            });
+            break;
+        };
+        let open = cursor + open_rel;
+        if open > cursor {
+            out.push(InlineRun {
+                text: text[cursor..open].to_owned(),
+                style: InlineStyle::default(),
+            });
+        }
+        let Some(close_rel) = text[open..].find(']') else {
+            out.push(InlineRun {
+                text: text[open..].to_owned(),
+                style: InlineStyle::default(),
+            });
+            break;
+        };
+        let close = open + close_rel;
+        let number = text[open + 1..close].parse::<usize>().ok();
+        if let Some(number) = number.filter(|number| known(*number).is_some()) {
+            let mut style = InlineStyle::default();
+            style.citation = Some(number);
+            style.link = known(number).map(|source| source.url.clone());
+            out.push(InlineRun {
+                text: text[open..=close].to_owned(),
+                style,
+            });
+        } else {
+            out.push(InlineRun {
+                text: text[open..=close].to_owned(),
+                style: InlineStyle::default(),
+            });
+        }
+        cursor = close + 1;
+    }
+    out.retain(|run| !run.text.is_empty());
+    out
+}
+
+fn parse_web_search_value(value: &Value) -> Option<Block> {
+    let object = value.as_object()?;
+    let query = bounded_text(object.get("query").or_else(|| object.get("text")))?;
+    let state = search_state(object.get("state").or_else(|| object.get("status")));
+    let values = object
+        .get("sources")
+        .or_else(|| object.get("results"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut sources = Vec::with_capacity(values.len().min(MAX_STRUCTURED_SOURCES));
+    for source in values.iter().take(MAX_STRUCTURED_SOURCES) {
+        let source = source.as_object()?;
+        let title = bounded_text(
+            source
+                .get("title")
+                .or_else(|| source.get("label"))
+                .or_else(|| source.get("name")),
+        )?;
+        let url = bounded_text(source.get("url").or_else(|| source.get("href")))?;
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            continue;
+        }
+        let item_state = search_state(source.get("state").or_else(|| source.get("status")));
+        sources.push(SearchSource {
+            title,
+            url,
+            state: if item_state == SearchState::Pending {
+                state
+            } else {
+                item_state
+            },
+        });
+    }
+    Some(Block::WebSearch {
+        query,
+        sources,
+        state,
+    })
+}
+
+fn search_state(value: Option<&Value>) -> SearchState {
+    match value
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "loading" | "running" | "searching" => SearchState::Loading,
+        "done" | "complete" | "completed" | "success" => SearchState::Done,
+        "failed" | "error" => SearchState::Failed,
+        _ => SearchState::Pending,
     }
 }
 
@@ -700,7 +1225,13 @@ impl IncrementalParser {
         // rules and tables have no inline tail to mend.
         if matches!(
             last.block,
-            Block::CodeBlock { .. } | Block::Rule | Block::Table { .. }
+            Block::CodeBlock { .. }
+                | Block::Rule
+                | Block::Table { .. }
+                | Block::TaskList { .. }
+                | Block::DataTable { .. }
+                | Block::InlineCitations { .. }
+                | Block::WebSearch { .. }
         ) {
             return;
         }
@@ -867,12 +1398,40 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         match &tree.blocks[2].block {
-            Block::CodeBlock { language, code } => {
+            Block::CodeBlock {
+                language,
+                title,
+                code,
+            } => {
                 assert_eq!(language.as_deref(), Some("ts"));
+                assert_eq!(*title, None);
                 assert_eq!(code, "let x = 1;");
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn code_fence_metadata_keeps_language_and_file_title_separate() {
+        let titled = parse_full("```rust title=\"src/main.rs\"\nfn main() {}\n```\n");
+        let Block::CodeBlock {
+            language, title, ..
+        } = &titled.blocks[0].block
+        else {
+            panic!("expected code block");
+        };
+        assert_eq!(language.as_deref(), Some("rust"));
+        assert_eq!(title.as_deref(), Some("src/main.rs"));
+
+        let compact = parse_full("```tsx,components/App.tsx\nexport default App;\n```\n");
+        let Block::CodeBlock {
+            language, title, ..
+        } = &compact.blocks[0].block
+        else {
+            panic!("expected compact titled code block");
+        };
+        assert_eq!(language.as_deref(), Some("tsx"));
+        assert_eq!(title.as_deref(), Some("components/App.tsx"));
     }
 
     #[test]
@@ -919,6 +1478,89 @@ mod tests {
             align,
             &vec![TableAlign::Left, TableAlign::Center, TableAlign::Right]
         );
+    }
+
+    #[test]
+    fn gfm_task_lists_promote_to_native_task_blocks() {
+        let tree = parse_full("- [x] ship it\n- [ ] verify it\n");
+        let Block::TaskList { title, items } = &tree.blocks[0].block else {
+            panic!("expected native task list: {tree:?}");
+        };
+        assert_eq!(title, "To-dos");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].state, TaskState::Done);
+        assert_eq!(items[1].state, TaskState::Pending);
+        assert_eq!(flat(&items[0].content[0]), "ship it");
+    }
+
+    #[test]
+    fn structured_task_list_accepts_active_state() {
+        let tree = parse_full(
+            "```task-list\n{\"title\":\"Release\",\"items\":[{\"label\":\"Ship\",\"status\":\"done\"},{\"label\":\"Verify\",\"status\":\"active\"}]}\n```\n",
+        );
+        let Block::TaskList { title, items } = &tree.blocks[0].block else {
+            panic!("expected structured task list: {tree:?}");
+        };
+        assert_eq!(title, "Release");
+        assert_eq!(items[0].state, TaskState::Done);
+        assert_eq!(items[1].state, TaskState::Active);
+    }
+
+    #[test]
+    fn structured_tables_support_object_rows_and_comparison_mode() {
+        let tree = parse_full(
+            "```comparison-table\n{\"title\":\"Models\",\"columns\":[{\"key\":\"model\",\"label\":\"Model\"},{\"key\":\"price\",\"label\":\"Price\"}],\"rows\":[{\"model\":\"local\",\"price\":0}]}\n```\n",
+        );
+        let Block::DataTable { table } = &tree.blocks[0].block else {
+            panic!("expected structured table: {tree:?}");
+        };
+        assert!(table.comparison);
+        assert_eq!(table.columns, vec!["Model", "Price"]);
+        assert_eq!(table.rows, vec![vec!["local", "0"]]);
+    }
+
+    #[test]
+    fn inline_citations_keep_only_valid_http_sources() {
+        let tree = parse_full(
+            "```inline-citations\n{\"text\":\"A claim [1] and an unknown [9].\",\"sources\":[{\"n\":1,\"label\":\"Docs\",\"url\":\"https://example.com/docs\"},{\"n\":2,\"label\":\"Bad\",\"url\":\"javascript:bad\"}]}\n```\n",
+        );
+        let Block::InlineCitations { body, sources } = &tree.blocks[0].block else {
+            panic!("expected citation block: {tree:?}");
+        };
+        assert_eq!(sources.len(), 1);
+        let citation = body
+            .iter()
+            .find(|run| run.style.citation == Some(1))
+            .expect("citation marker");
+        assert_eq!(citation.text, "[1]");
+        assert_eq!(
+            citation.style.link.as_deref(),
+            Some("https://example.com/docs")
+        );
+    }
+
+    #[test]
+    fn web_search_blocks_are_bounded_and_linkable() {
+        let tree = parse_full(
+            "```web-search\n{\"query\":\"rust gpui\",\"state\":\"done\",\"sources\":[{\"title\":\"GPUI\",\"url\":\"https://gpui.rs\",\"status\":\"done\"}]}\n```\n",
+        );
+        let Block::WebSearch {
+            query,
+            sources,
+            state,
+        } = &tree.blocks[0].block
+        else {
+            panic!("expected search block: {tree:?}");
+        };
+        assert_eq!(query, "rust gpui");
+        assert_eq!(*state, SearchState::Done);
+        assert_eq!(sources[0].state, SearchState::Done);
+    }
+
+    #[test]
+    fn malformed_structured_fence_remains_code() {
+        let tree = parse_full("```data-table\nnot json\n```\n");
+        assert!(matches!(tree.blocks[0].block, Block::CodeBlock { .. }));
     }
 
     #[test]

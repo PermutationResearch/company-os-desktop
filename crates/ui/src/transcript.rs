@@ -26,21 +26,27 @@
 //! whole turn is already visible, so there is nothing to scroll to.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, BorderStyle, ClipboardItem, Context, Entity, ListAlignment, ListOffset,
-    ListScrollEvent, ListState, ObjectFit, SharedString, StyledImage as _, StyledText,
+    AnyElement, BorderStyle, ClipboardItem, Context, Entity, Image, ImageFormat, ListAlignment,
+    ListOffset, ListScrollEvent, ListState, ObjectFit, SharedString, StyledImage as _, StyledText,
     Subscription, Task, TextRun, Window, canvas, div, img, list, prelude::*, px, quad,
 };
 
 use zeron_doc::{MessagePart, MessageRole, MessageStatus, SessionMessageEntry};
 use zeron_proto::ToolCall;
 
+use crate::company::{
+    CompanyEvidenceEvent, is_external_url, native_file_url, resolve_workspace_link,
+    workspace_file_activity,
+};
 use crate::markdown::parser::{Block, BlockTree, IncrementalParser, parse_full};
 use crate::markdown::render::{self, RenderCache, RenderOptions};
 use crate::markdown::veil::RowVeil;
@@ -48,6 +54,8 @@ use crate::motion::{self, AnimationExt as _, RESIZE};
 use crate::state::AppState;
 use crate::syntax_cache::{DocumentHighlightKey, SyntaxHighlightCache};
 use crate::theme::Theme;
+use company_os_viewport::{FollowUpProjection, compact_follow_up_title};
+use zeron_rpc::methods;
 use zeron_syntax::LanguageId as Lang;
 
 // ---------------------------------------------------------------------------
@@ -83,6 +91,10 @@ const FOLD_TWEEN_WINDOW: std::time::Duration = std::time::Duration::from_millis(
 pub const ATT_THUMB_W: f32 = 112.0;
 pub const ATT_THUMB_H: f32 = 80.0;
 pub const ATT_STRIP_H: f32 = ATT_THUMB_H + 10.0;
+/// Keep advisory follow-ups useful at a glance; the complete governed list
+/// remains available from Company OS Home rather than pushing the composer
+/// below a wall of ledger rows.
+const MAX_TRANSCRIPT_FOLLOW_UPS: usize = 3;
 
 // ---------------------------------------------------------------------------
 // Stick-to-bottom spring (mugen §1e — same constants as its DEFAULT_SPRING,
@@ -337,6 +349,62 @@ pub fn tool_detail(
 /// The wrap is char-counted, not measured — block heights must be analytic —
 /// so the budget is sized to fit the narrowest useful transcript pane.
 pub const CALL_WRAP_COLS: usize = 80;
+/// Keep short live tool bursts visible, but collapse long agent loops into
+/// their updating summary instead of filling the transcript for minutes.
+const LIVE_TOOL_GROUP_AUTO_OPEN_LIMIT: usize = 5;
+/// Text-selection autoscroll accelerates through this edge band. Per-frame
+/// motion is capped so extending a long selection stays readable and precise.
+const SELECTION_EDGE_ZONE: f32 = 56.0;
+const SELECTION_EDGE_MAX_STEP: f32 = 18.0;
+
+fn selection_edge_scroll_step(pointer_y: f32, top: f32, bottom: f32) -> f32 {
+    if bottom <= top {
+        return 0.0;
+    }
+    if pointer_y < top + SELECTION_EDGE_ZONE {
+        let pressure =
+            ((top + SELECTION_EDGE_ZONE - pointer_y) / SELECTION_EDGE_ZONE).clamp(0.0, 1.0);
+        -SELECTION_EDGE_MAX_STEP * pressure * pressure
+    } else if pointer_y > bottom - SELECTION_EDGE_ZONE {
+        let pressure =
+            ((pointer_y - (bottom - SELECTION_EDGE_ZONE)) / SELECTION_EDGE_ZONE).clamp(0.0, 1.0);
+        SELECTION_EDGE_MAX_STEP * pressure * pressure
+    } else {
+        0.0
+    }
+}
+
+/// Window-level lifecycle for browser-style text-selection autoscroll. The
+/// velocity persists between pointer events so a stationary held pointer keeps
+/// scrolling on animation frames; release parks it synchronously.
+#[derive(Debug, Default, Clone, Copy)]
+struct SelectionAutoscroll {
+    velocity: f32,
+}
+
+impl SelectionAutoscroll {
+    fn observe_window_move(
+        &mut self,
+        pointer_y: f32,
+        viewport: Range<f32>,
+        left_held: bool,
+        selection_active: bool,
+    ) {
+        self.velocity = if left_held && selection_active {
+            selection_edge_scroll_step(pointer_y, viewport.start, viewport.end)
+        } else {
+            0.0
+        };
+    }
+
+    fn observe_window_release(&mut self) {
+        self.velocity = 0.0;
+    }
+
+    fn frame_step(self) -> f32 {
+        self.velocity
+    }
+}
 
 /// Soft-wrap one raw line into [`CALL_WRAP_COLS`]-char chunks so a long
 /// single-line command stays fully readable instead of ellipsizing.
@@ -364,7 +432,10 @@ pub fn call_block(call: &ToolCall) -> Option<ToolDetail> {
             None => path.clone(),
         },
         ToolCall::EditFile { path, .. } => path.clone(),
-        ToolCall::ApplyPatch { path } => path.clone().unwrap_or_else(|| "workspace".into()),
+        ToolCall::ApplyPatch { path, paths } => path
+            .clone()
+            .or_else(|| (!paths.is_empty()).then(|| paths.join("\n")))
+            .unwrap_or_else(|| "workspace".into()),
         ToolCall::Search { pattern, path } => match path {
             Some(path) => format!("{pattern} in {path}"),
             None => pattern.clone(),
@@ -391,6 +462,23 @@ pub fn call_block(call: &ToolCall) -> Option<ToolDetail> {
             ),
             None => format!("{server} · {tool}"),
         },
+        // The delegated brief is stripped before the doc, so a settled
+        // subagent expands to its labels alone; a live one still has it.
+        ToolCall::Task {
+            description,
+            subagent_type,
+            prompt,
+        } => {
+            let mut text = match subagent_type {
+                Some(agent) => format!("{agent} · {description}"),
+                None => description.clone(),
+            };
+            if let Some(prompt) = prompt {
+                text.push('\n');
+                text.push_str(prompt);
+            }
+            text
+        }
         ToolCall::Unknown { name, input } => match input {
             Some(input) => format!(
                 "{name}\n{}",
@@ -547,6 +635,10 @@ pub struct Row {
     /// LAST row of a completed entry (user rows always; assistant rows only
     /// once streaming ends — "the turn isn't at a time yet", chat-view.tsx).
     pub timestamp: Option<i64>,
+    /// Complete raw assistant response, present only on the settled entry's
+    /// final row. This is the one-click copy payload; tool telemetry is not
+    /// mixed into the authored answer.
+    pub response_copy: Option<SharedString>,
 }
 
 /// Absolute hover-timestamp label, e.g. "Jul 1, 3:45 PM" — the exact
@@ -633,6 +725,25 @@ fn tool_fingerprint(tools: &[ToolItem], auto_open: bool) -> u64 {
     fnv1a(&acc)
 }
 
+/// The complete authored assistant answer for the response-level Copy action.
+/// Preserve raw Markdown and paragraph boundaries; omit tool/input/error parts
+/// because they are transcript activity rather than the assistant's answer.
+fn assistant_response_copy_text(entry: &SessionMessageEntry) -> Option<String> {
+    if entry.role != MessageRole::Assistant {
+        return None;
+    }
+    let text = entry
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            MessagePart::Text { text, .. } if !text.is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (!text.is_empty()).then_some(text)
+}
+
 /// Build the block rows of one (already continuation-joined) entry.
 ///
 /// `parse` maps `(part_key, text)` to a block tree — the entity supplies
@@ -681,6 +792,7 @@ pub fn rows_for_entry(
             // User rows always carry the strip (chat-view.tsx: whenever
             // `createdAt` exists — the optimistic echo included).
             timestamp: Some(entry.created_at),
+            response_copy: None,
         }];
     }
 
@@ -696,7 +808,9 @@ pub fn rows_for_entry(
                 return;
             }
             let tools = std::mem::take(group);
-            let auto_open = streaming && last_ix == last_part_ix;
+            let auto_open = streaming
+                && last_ix == last_part_ix
+                && tools.len() <= LIVE_TOOL_GROUP_AUTO_OPEN_LIMIT;
             rows.push(Row {
                 id: format!("{}#g{}", entry.id, group_ix).into(),
                 version: tool_fingerprint(&tools, auto_open),
@@ -707,6 +821,7 @@ pub fn rows_for_entry(
                 },
                 entry_id: entry.id.clone().into(),
                 timestamp: None,
+                response_copy: None,
             });
             *group_ix += 1;
         };
@@ -773,6 +888,7 @@ pub fn rows_for_entry(
                                 turn_start: false,
                                 entry_id: entry_id.clone(),
                                 timestamp: None,
+                                response_copy: None,
                                 kind: if streaming {
                                     RowKind::LiveMarkdown {
                                         tree: tree.clone(),
@@ -811,6 +927,7 @@ pub fn rows_for_entry(
                             },
                             entry_id: entry_id.clone(),
                             timestamp: None,
+                            response_copy: None,
                         });
                     }
                     MessagePart::Error {
@@ -827,6 +944,7 @@ pub fn rows_for_entry(
                             },
                             entry_id: entry_id.clone(),
                             timestamp: None,
+                            response_copy: None,
                         });
                     }
                     // Tools are grouped by the outer arm; nothing reaches here.
@@ -851,6 +969,7 @@ pub fn rows_for_entry(
     // change when streaming flips off (chips).
     if !streaming && let Some(last) = rows.last_mut() {
         last.timestamp = Some(entry.created_at);
+        last.response_copy = assistant_response_copy_text(entry).map(SharedString::from);
         last.version ^= 1 << 62;
     }
     rows
@@ -1022,6 +1141,35 @@ pub fn diff_rows(old: &[Row], new: &[Row]) -> Option<(Range<usize>, usize)> {
 pub fn tool_group_summary(tools: &[ToolItem]) -> String {
     let pairs: Vec<(ToolCall, bool)> = tools.iter().map(|t| (t.call.clone(), t.is_error)).collect();
     zeron_proto::view::tool_group_summary(&pairs)
+}
+
+/// Subagent activity of the LIVE turn — the run's own fan-out.
+///
+/// Scoped to the tail rows that share the last row's entry: a subagent
+/// dispatched in an earlier turn already reported back (or died with its run),
+/// so counting the whole transcript would strand phantom "running" rows on
+/// screen forever. Scanning backwards also keeps this O(live turn) rather than
+/// O(transcript) — it runs on every spinner frame.
+pub fn live_subagent_activity(rows: &[Row]) -> zeron_proto::view::SubagentActivity {
+    let Some(last) = rows.last() else {
+        return zeron_proto::view::SubagentActivity::default();
+    };
+    let live_turn = rows
+        .iter()
+        .rev()
+        .take_while(|row| row.entry_id == last.entry_id)
+        .collect::<Vec<_>>();
+    zeron_proto::view::subagent_activity(
+        live_turn
+            .into_iter()
+            .rev()
+            .filter_map(|row| match &row.kind {
+                RowKind::ToolGroup { tools, .. } => Some(tools.iter()),
+                _ => None,
+            })
+            .flatten()
+            .map(|tool| (&tool.call, tool.resolved, tool.is_error)),
+    )
 }
 
 // `single_line` and the per-kind chip label/detail are shared with the terminal
@@ -1359,6 +1507,13 @@ pub struct Transcript {
     live_parsers: HashMap<String, IncrementalParser>,
     tree_cache: HashMap<String, (usize, Arc<BlockTree>)>,
     folds: HashMap<SharedString, FoldState>,
+    /// Presentation-only disclosure state for structured task-list blocks.
+    /// Company OS task truth remains in the governed projection/ledger.
+    task_lists: HashSet<SharedString>,
+    /// Whether the working indicator's subagent roster is expanded. Render-
+    /// local and deliberately sticky across turns: someone who opened it once
+    /// wants to keep watching the fan-out.
+    subagents_open: bool,
     /// Detail folds (output/diff) per chip, keyed `"{row_id}#d{ix}"` — full
     /// [`FoldState`]s so detail bodies tween open/closed exactly like the
     /// group fold. Render-local like `folds` — never part of the row
@@ -1413,6 +1568,12 @@ pub struct Transcript {
     /// One `on_next_frame` callback in flight at most.
     spring_scheduled: bool,
     scroll_anim: Option<Task<()>>,
+    /// Per-frame list delta while an active text drag presses into the top or
+    /// bottom edge band. Zero parks the selection autoscroll driver.
+    selection_autoscroll: SelectionAutoscroll,
+    /// Right-click message menu: the entry it targets and where it opened.
+    message_menu: crate::popover::Popup<(SharedString, gpui::Point<gpui::Pixels>)>,
+    selection_scroll_scheduled: bool,
     /// MessageRail width gate (set by the shell from the container width).
     rail_enabled: bool,
     /// Height of the shell's composer/status/terminal stack overlaying the
@@ -1431,6 +1592,9 @@ pub struct Transcript {
     /// the companion task after ~1.2s.
     copied_code: Option<(SharedString, usize)>,
     copied_clear: Option<Task<()>>,
+    /// Assistant entry whose whole-response action is showing `Copied`.
+    copied_response: Option<SharedString>,
+    copied_response_clear: Option<Task<()>>,
     /// Transcript attachment being viewed full-size (click a user thumbnail).
     attachment_preview: Option<crate::attachments::PreviewImage>,
     /// Focused while the lightbox is open so Escape reaches it.
@@ -1440,6 +1604,17 @@ pub struct Transcript {
     attachment_loads: HashMap<(String, String), Task<()>>,
     /// Scheduled retry wake-ups for errored sources (the 2s→15s ladder).
     attachment_retries: HashMap<(String, String), Task<()>>,
+    /// Advisory Company OS follow-ups shown below a completed response. They
+    /// are fetched as a sanitized projection and accepted only through the
+    /// governed Company OS action route.
+    follow_ups: Vec<FollowUpProjection>,
+    follow_up_chat: Option<String>,
+    follow_up_response_complete: bool,
+    /// The transcript stays quiet by default.  The small Chief Keef-style
+    /// affordance is the disclosure control for the governed work slate.
+    follow_up_expanded: bool,
+    follow_up_status: Option<SharedString>,
+    follow_up_task: Option<Task<()>>,
     /// Sidecar blob fetches keyed by doc ref (`chatId/partId[.diff]`,
     /// chat2-sync A3). `Ready` holds the UPGRADED detail, built once on
     /// arrival — render swaps it in per chip; rows never rebuild for it.
@@ -1454,12 +1629,71 @@ pub struct Transcript {
     _observe: Subscription,
 }
 
+impl gpui::EventEmitter<CompanyEvidenceEvent> for Transcript {}
+
 /// One sidecar blob fetch's lifecycle.
 enum BlobFetch {
     Loading(#[allow(dead_code)] Task<()>),
     /// Failed with the affordance re-armed as a retry.
     Failed,
     Ready(Arc<ToolDetail>),
+}
+
+struct FollowUpTooltip {
+    count: usize,
+    response_linked: bool,
+    expanded: bool,
+}
+
+fn chief_keef_image() -> Arc<Image> {
+    static IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
+    IMAGE
+        .get_or_init(|| {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../assets/icons/chief-keef.png").to_vec(),
+            ))
+        })
+        .clone()
+}
+
+impl Render for FollowUpTooltip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx);
+        if self.expanded {
+            return div()
+                .px(px(9.0))
+                .py(px(7.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(theme.border_strong)
+                .bg(theme.surface_raised)
+                .shadow_md()
+                .text_size(px(11.0))
+                .text_color(theme.text_muted)
+                .child("Hide next steps");
+        }
+        let source = if self.response_linked {
+            "linked to the completed response"
+        } else {
+            "ranked Company OS work · not generated by this reply"
+        };
+        div()
+            .px(px(9.0))
+            .py(px(7.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(theme.border_strong)
+            .bg(theme.surface_raised)
+            .shadow_md()
+            .text_size(px(11.0))
+            .text_color(theme.text_muted)
+            .child(SharedString::from(format!(
+                "{} Company OS next step{} · {source}",
+                self.count,
+                if self.count == 1 { "" } else { "s" }
+            )))
+    }
 }
 
 impl Transcript {
@@ -1484,6 +1718,8 @@ impl Transcript {
             live_parsers: HashMap::new(),
             tree_cache: HashMap::new(),
             folds: HashMap::new(),
+            task_lists: HashSet::new(),
+            subagents_open: false,
             tool_details: HashMap::new(),
             veils: HashMap::new(),
             veil_baseline: std::collections::HashSet::new(),
@@ -1503,16 +1739,27 @@ impl Transcript {
             spring_kick: false,
             spring_scheduled: false,
             scroll_anim: None,
+            selection_autoscroll: SelectionAutoscroll::default(),
+            message_menu: crate::popover::Popup::default(),
+            selection_scroll_scheduled: false,
             rail_enabled: true,
             bottom_clearance: 0.0,
             rail_hover: None,
             hovered_entry: None,
             copied_code: None,
             copied_clear: None,
+            copied_response: None,
+            copied_response_clear: None,
             attachment_preview: None,
             attachment_preview_focus: cx.focus_handle(),
             attachment_loads: HashMap::new(),
             attachment_retries: HashMap::new(),
+            follow_ups: Vec::new(),
+            follow_up_chat: None,
+            follow_up_response_complete: false,
+            follow_up_expanded: false,
+            follow_up_status: None,
+            follow_up_task: None,
             blob_details: HashMap::new(),
             blob_fetch_order: HashMap::new(),
             blob_fetch_counter: 0,
@@ -1520,6 +1767,34 @@ impl Transcript {
         };
         this.sync(cx);
         this
+    }
+
+    fn markdown_link_handler(&self, cx: &mut Context<Self>) -> Rc<dyn Fn(String, &mut gpui::App)> {
+        let weak = cx.weak_entity();
+        let base_dir = self
+            .state
+            .read(cx)
+            .selected_chat_row()
+            .and_then(|chat| chat.cwd.clone())
+            .map(PathBuf::from);
+        Rc::new(move |url, app| {
+            if let Some(path) = resolve_workspace_link(&url, base_dir.as_deref()) {
+                let activity = workspace_file_activity(&path);
+                if weak
+                    .update(app, |_, cx| {
+                        cx.emit(CompanyEvidenceEvent::OpenEvidence(activity))
+                    })
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            if let Some(file_url) = native_file_url(&url, base_dir.as_deref()) {
+                app.open_url(&file_url);
+            } else if is_external_url(&url) {
+                app.open_url(&url);
+            }
+        })
     }
 
     // ---- rail plumbing (rendering lives in crate::rail) ----
@@ -1708,6 +1983,76 @@ impl Transcript {
             })
             .ok();
         });
+    }
+
+    fn on_selection_window_move(
+        &mut self,
+        event: &gpui::MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = self.selection_autoscroll.frame_step();
+        let top = Theme::TITLEBAR_HEIGHT;
+        let bottom = (f32::from(window.viewport_size().height) - self.bottom_clearance).max(top);
+        self.selection_autoscroll.observe_window_move(
+            f32::from(event.position.y),
+            top..bottom,
+            event.pressed_button == Some(gpui::MouseButton::Left),
+            crate::markdown::selection::is_dragging(),
+        );
+        if (self.selection_autoscroll.frame_step() - previous).abs() > 0.05 {
+            cx.notify();
+        }
+    }
+
+    fn on_selection_window_release(
+        &mut self,
+        _: &gpui::MouseUpEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selection_autoscroll.frame_step() != 0.0 {
+            self.selection_autoscroll.observe_window_release();
+            cx.notify();
+        }
+    }
+
+    fn step_selection_scroll(&mut self, cx: &mut Context<Self>) {
+        self.selection_scroll_scheduled = false;
+        let step = self.selection_autoscroll.frame_step();
+        if !crate::markdown::selection::is_dragging() || step.abs() <= 0.05 {
+            self.selection_autoscroll.observe_window_release();
+            return;
+        }
+
+        self.release_own_turn_hold();
+        self.pinned = false;
+        self.spring.reset();
+        self.spring_last_tick = None;
+        self.scroll_anim = None;
+        // A glued offset resolves NUMERICALLY to the total content height, so
+        // this frame's SMALL edge step lands in an absurd overscroll that
+        // layout's under-fill normalizer re-glues on the very next frame —
+        // the wedge loop `step_own_turn` documents. Upward drags never left
+        // the sentinel (user report: down scrolled, up never did; down only
+        // worked because a view scrolled away from the end isn't glued).
+        // Dissolve the glue exactly as the own-turn driver does: step back a
+        // FULL viewport, which is the same visual position made concrete.
+        if self.is_glued() {
+            let viewport_height = f32::from(self.list.viewport_bounds().size.height);
+            if viewport_height > 0.0 {
+                self.list.scroll_by(px(-viewport_height));
+            }
+        }
+        let before = self.list.scroll_px_offset_for_scrollbar().y;
+        self.list.scroll_by(px(step));
+        let after = self.list.scroll_px_offset_for_scrollbar().y;
+        self.last_scroll_distance = self.distance_from_bottom();
+        self.show_jump_button = self.last_scroll_distance > SCROLL_BUTTON_THRESHOLD_PX;
+        if (f32::from(after) - f32::from(before)).abs() <= 0.05 {
+            self.selection_autoscroll.observe_window_release();
+        }
+        cx.notify();
     }
 
     /// Reserve the reply's space below a locally-sent prompt — EVERY send,
@@ -2176,6 +2521,344 @@ impl Transcript {
         cx.notify();
     }
 
+    fn load_follow_ups(&mut self, chat_id: Option<String>, force: bool, cx: &mut Context<Self>) {
+        if !force && self.follow_up_chat == chat_id {
+            return;
+        }
+        self.follow_up_chat = chat_id.clone();
+        self.follow_ups.clear();
+        self.follow_up_expanded = false;
+        self.follow_up_status = None;
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        let request_chat = chat_id.clone();
+        let params = chat_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .map(|chat_id| serde_json::json!({ "chatId": chat_id }))
+            .unwrap_or_else(|| serde_json::json!({}));
+        self.follow_up_task = Some(cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(methods::READ_COMPANY_HOME, params)
+                .await
+                .and_then(|value| {
+                    serde_json::from_value::<company_os_viewport::CompanyHomeProjection>(value)
+                        .map_err(|error| zeron_rpc::RpcError::Failed(error.to_string()))
+                });
+            this.update(cx, |transcript, cx| {
+                // A chat switch can leave the previous request in flight. Do
+                // not let its global response overwrite the selected chat's
+                // scoped projection.
+                if transcript.follow_up_chat == request_chat {
+                    if let Ok(home) = result {
+                        transcript.follow_ups = home.follow_ups;
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn accept_follow_up(&mut self, follow_up: FollowUpProjection, cx: &mut Context<Self>) {
+        let Some(task_id) = follow_up.task_id.clone() else {
+            self.follow_up_status = Some("This follow-up has no task link".into());
+            cx.notify();
+            return;
+        };
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        self.follow_up_status = Some("Recording follow-up…".into());
+        self.follow_up_task = Some(cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(
+                    methods::ACCEPT_COMPANY_FOLLOW_UP,
+                    serde_json::json!({
+                        "followUpId": follow_up.follow_up_id,
+                        "taskId": task_id,
+                        "title": follow_up.title,
+                    }),
+                )
+                .await;
+            this.update(cx, |transcript, cx| {
+                transcript.follow_up_status = Some(match result {
+                    Ok(value) => format!(
+                        "Follow-up recorded · receipt {}",
+                        value
+                            .get("receiptId")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("recorded")
+                    )
+                    .into(),
+                    Err(error) => format!("Follow-up failed: {error}").into(),
+                });
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Follow-up chips belong after a settled assistant response. A tool-only
+    /// response is complete when its group is no longer auto-open; unresolved
+    /// input chips and streaming tool groups keep the response pending.
+    fn has_completed_response(rows: &[Row]) -> bool {
+        let mut completed = false;
+        for row in rows {
+            match &row.kind {
+                RowKind::LiveMarkdown { .. } => return false,
+                RowKind::ToolGroup { auto_open, .. } if *auto_open => return false,
+                RowKind::InputChip { resolved, .. } if !*resolved => return false,
+                RowKind::Markdown { .. }
+                | RowKind::ToolGroup { .. }
+                | RowKind::ErrorChip { .. }
+                | RowKind::InputChip { .. } => completed = true,
+                RowKind::User { .. } => {}
+            }
+        }
+        completed
+    }
+
+    fn toggle_follow_up_expanded(expanded: bool) -> bool {
+        !expanded
+    }
+
+    fn render_follow_up_chips(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.follow_ups.is_empty() || !self.follow_up_response_complete {
+            return None;
+        }
+        let theme = Theme::of(cx).clone();
+        let status = self.follow_up_status.clone();
+        let mut seen_tasks = HashSet::new();
+        let eligible_follow_ups: Vec<FollowUpProjection> = self
+            .follow_ups
+            .iter()
+            // A recommendation without a task link cannot be accepted
+            // safely, so do not present it as an actionable chip.
+            .filter(|follow_up| {
+                follow_up
+                    .task_id
+                    .as_ref()
+                    .is_some_and(|task_id| seen_tasks.insert(task_id.clone()))
+            })
+            .cloned()
+            .collect();
+        let hidden_count = eligible_follow_ups
+            .len()
+            .saturating_sub(MAX_TRANSCRIPT_FOLLOW_UPS);
+        let visible_follow_ups: Vec<FollowUpProjection> = eligible_follow_ups
+            .into_iter()
+            .take(MAX_TRANSCRIPT_FOLLOW_UPS)
+            .collect();
+        if visible_follow_ups.is_empty() {
+            return None;
+        }
+        let follow_up_count = self.follow_ups.len();
+        let has_response_link = visible_follow_ups
+            .iter()
+            .any(|follow_up| follow_up.response_linked);
+
+        // Keep the conversation surface visually quiet.  The icon is still a
+        // real native button, so the full governed slate remains one click
+        // away instead of being deleted or copied into local state.
+        if !self.follow_up_expanded {
+            let tooltip_linked = has_response_link;
+            return Some(
+                div()
+                    .id("transcript-follow-ups-collapsed")
+                    // Make the disclosure avatar easy to spot and hit without
+                    // turning it back into a toolbar-sized panel.
+                    .size(px(40.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.surface_overlay)
+                    .shadow_md()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.glass_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.follow_up_expanded =
+                            Self::toggle_follow_up_expanded(this.follow_up_expanded);
+                        cx.notify();
+                    }))
+                    .child(
+                        img(chief_keef_image())
+                            .size(px(32.0))
+                            .rounded_full()
+                            .object_fit(ObjectFit::Cover),
+                    )
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| FollowUpTooltip {
+                            count: follow_up_count,
+                            response_linked: tooltip_linked,
+                            expanded: false,
+                        })
+                        .into()
+                    })
+                    .tooltip_show_delay(Duration::from_millis(250))
+                    .into_any_element(),
+            );
+        }
+
+        let heading = if has_response_link {
+            "Suggested next steps"
+        } else {
+            "Company OS suggestions"
+        };
+        let context_label = if has_response_link {
+            "from this response"
+        } else {
+            "from Company OS"
+        };
+        Some(
+            div()
+                .id("transcript-follow-ups-expanded")
+                .max_w(px(420.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .p(px(8.0))
+                .rounded(px(9.0))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.surface_overlay)
+                .shadow_md()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("transcript-follow-ups-toggle")
+                                .size(px(22.0))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(theme.glass_hover()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.follow_up_expanded =
+                                        Self::toggle_follow_up_expanded(this.follow_up_expanded);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    img(chief_keef_image())
+                                        .size(px(18.0))
+                                        .rounded_full()
+                                        .object_fit(ObjectFit::Cover),
+                                )
+                                .tooltip(move |_, cx| {
+                                    cx.new(|_| FollowUpTooltip {
+                                        count: follow_up_count,
+                                        response_linked: has_response_link,
+                                        expanded: true,
+                                    })
+                                    .into()
+                                })
+                                .tooltip_show_delay(Duration::from_millis(250)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text_muted)
+                                .child(heading),
+                        )
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(crate::theme::wash(0.06))
+                                .text_size(px(9.0))
+                                .text_color(theme.text_faint)
+                                .child(context_label),
+                        ),
+                )
+                .child(div().flex().flex_col().gap(px(3.0)).children(
+                    visible_follow_ups.iter().map(|follow_up| {
+                        let action = follow_up.clone();
+                        let title = compact_follow_up_title(&follow_up.title);
+                        div()
+                            .id(SharedString::from(format!(
+                                "transcript-follow-up-{}",
+                                follow_up.follow_up_id
+                            )))
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.glass_hover()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.accept_follow_up(action.clone(), cx)
+                            }))
+                            .child(
+                                crate::icons::icon(crate::icons::CHECKLIST)
+                                    .size(px(15.0))
+                                    .flex_none()
+                                    .text_color(theme.accent),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text)
+                                            .child(SharedString::from(title)),
+                                    ),
+                            )
+                            .child(
+                                crate::icons::icon(crate::icons::ARROW_RIGHT)
+                                    .size(px(12.0))
+                                    .flex_none()
+                                    .text_color(theme.text_muted),
+                            )
+                    }),
+                ))
+                .when(hidden_count > 0, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme.text_faint)
+                            .child(SharedString::from(format!(
+                                "+{hidden_count} more in Company OS Home"
+                            ))),
+                    )
+                })
+                .when_some(status, |el, status| {
+                    el.child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme.text_muted)
+                            .child(status),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
     /// Rebuild rows from app state; splice minimal ranges into the list.
     fn sync(&mut self, cx: &mut Context<Self>) {
         let (selected, entries, echoes) = {
@@ -2188,6 +2871,10 @@ impl Transcript {
         };
 
         let attached = selected != self.chat_id;
+        let was_response_complete = self.follow_up_response_complete;
+        if attached {
+            self.load_follow_ups(selected.clone(), true, cx);
+        }
         if attached {
             let keep_own_turn = self
                 .own_turn
@@ -2197,7 +2884,7 @@ impl Transcript {
                 self.own_turn = None;
                 self.own_turn_kick = false;
             }
-            self.chat_id = selected;
+            self.chat_id = selected.clone();
             self.rows.clear();
             self.row_cache.clear();
             self.live_parsers.clear();
@@ -2224,6 +2911,17 @@ impl Transcript {
         for echo in &echoes {
             new_rows.extend(self.rows_for(echo, true));
         }
+        let response_complete = Self::has_completed_response(&new_rows);
+        if !response_complete && was_response_complete {
+            // A new user turn owns the transcript again.  Do not leave the
+            // disclosure panel expanded across turns or chats.
+            self.follow_up_expanded = false;
+            self.follow_up_status = None;
+        }
+        if !attached && response_complete && !was_response_complete {
+            self.load_follow_ups(selected.clone(), true, cx);
+        }
+        self.follow_up_response_complete = response_complete;
 
         // Text already streamed before this (re)attach is the veil BASELINE:
         // its rows' veils seed instead of fading (render creates them from
@@ -2639,11 +3337,33 @@ impl Transcript {
 
     // ---- rendering ----
 
+    fn task_list_ui(&self, row_id: &SharedString, cx: &mut Context<Self>) -> render::TaskListUi {
+        let key = row_id.clone();
+        let weak = cx.weak_entity();
+        render::TaskListUi {
+            collapsed: self.task_lists.contains(row_id),
+            toggle: Rc::new(move |app| {
+                weak.update(app, |this, cx| {
+                    if !this.task_lists.remove(&key) {
+                        this.task_lists.insert(key.clone());
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }),
+        }
+    }
+
     /// The working loader, INSIDE the conversation flow: appended under the
     /// last row while the run is live (moved out of the shell's status strip
     /// — user request), so it reads as part of the streaming reply and
     /// scrolls away with it. The spinner drives this entity's frames, which
     /// keeps the elapsed timer ticking through delta-quiet tool runs.
+    ///
+    /// While the run has SUBAGENTS out, the strip also carries how many are
+    /// still working, and expands to name what each one was sent to do — a
+    /// fan-out is otherwise invisible from here: a nested agent runs its own
+    /// tool loop inside one opaque tool call.
     fn render_working_trailer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let chat_id = self.chat_id.clone()?;
         let now = chrono::Utc::now();
@@ -2670,34 +3390,101 @@ impl Transcript {
             flavour_word(flavour_seed(&chat_id), elapsed_secs)
         };
         let theme = Theme::of(cx).clone();
+        let activity = live_subagent_activity(&self.rows);
+        let strip = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(Theme::SPACE_SM))
+            .pt(px(10.0))
+            .text_size(px(11.0))
+            .child(crate::loaders::gradient_spinner(
+                "working-indicator",
+                &theme,
+                2.5,
+                cx.entity_id(),
+                cx,
+            ))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(format!("{word}…"))),
+            )
+            .when(!sending, |el| {
+                el.child(
+                    div()
+                        .text_color(theme.text_faint)
+                        .child(SharedString::from(format_elapsed(elapsed_secs))),
+                )
+            })
+            .children(self.render_subagent_pill(&activity, &theme, cx));
         Some(
             div()
                 .flex()
+                .flex_col()
+                .child(strip)
+                .children(
+                    self.subagents_open
+                        .then(|| subagent_roster(&activity, &theme)),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The "N subagents" toggle on the working strip. Absent when nothing is
+    /// out — a run with no fan-out reads exactly as it did before.
+    fn render_subagent_pill(
+        &self,
+        activity: &zeron_proto::view::SubagentActivity,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if activity.running.is_empty() {
+            return None;
+        }
+        let open = self.subagents_open;
+        let settled = activity.finished + activity.failed;
+        Some(
+            div()
+                .id("working-subagents")
+                .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(Theme::SPACE_SM))
-                .pt(px(10.0))
-                .text_size(px(11.0))
-                .child(crate::loaders::gradient_spinner(
-                    "working-indicator",
-                    &theme,
-                    2.5,
-                    cx.entity_id(),
-                    cx,
-                ))
+                .gap(px(5.0))
+                .ml(px(2.0))
+                .px(px(7.0))
+                .h(px(19.0))
+                .rounded(px(6.0))
+                .bg(crate::theme::ink(0.06))
+                .cursor_pointer()
+                .text_color(theme.text_muted)
+                .hover(|s| s.bg(crate::theme::ink(0.10)).text_color(theme.text))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.subagents_open = !this.subagents_open;
+                    cx.notify();
+                }))
                 .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(theme.text_muted)
-                        .child(SharedString::from(format!("{word}…"))),
+                    crate::icons::icon(crate::icons::USERS_GROUP)
+                        .size(px(12.0))
+                        .flex_none(),
                 )
-                .when(!sending, |el| {
+                .child(SharedString::from(activity.running_label()))
+                // "· 2 done" is the only way to tell a fan-out that is
+                // winding down from one that has barely started.
+                .when(settled > 0, |el| {
                     el.child(
                         div()
                             .text_color(theme.text_faint)
-                            .child(SharedString::from(format_elapsed(elapsed_secs))),
+                            .child(SharedString::from(format!("· {settled} done"))),
                     )
                 })
+                .child(
+                    div()
+                        .text_size(px(9.0))
+                        .text_color(theme.text_faint)
+                        .child(SharedString::from(if open { "▾" } else { "▸" })),
+                )
                 .into_any_element(),
         )
     }
@@ -2784,12 +3571,15 @@ impl Transcript {
                 column.into_any_element()
             }
             RowKind::Markdown { tree, block_ix } => {
+                let task_list = self.task_list_ui(&row.id, cx);
                 let opts = RenderOptions {
                     row_key: row.id.clone(),
                     veil: None,
                     cache: (!render_cache_disabled()).then(|| self.render_cache.clone()),
                     now: Instant::now(),
                     copy: Some(self.copy_ui_for(&row.id, cx)),
+                    task_list: Some(task_list),
+                    link_handler: Some(self.markdown_link_handler(cx)),
                 };
                 let highlight = self.code_highlight_for(&row.id, tree, Some(*block_ix), cx);
                 let Some(top) = tree.blocks.get(*block_ix) else {
@@ -2826,12 +3616,15 @@ impl Transcript {
                         })
                         .clone()
                 });
+                let task_list = self.task_list_ui(&row.id, cx);
                 let opts = RenderOptions {
                     row_key: row.id.clone(),
                     veil: veil.clone(),
                     cache: (!render_cache_disabled()).then(|| self.render_cache.clone()),
                     now: Instant::now(),
                     copy: Some(self.copy_ui_for(&row.id, cx)),
+                    task_list: Some(task_list),
+                    link_handler: Some(self.markdown_link_handler(cx)),
                 };
                 let highlight = self.code_highlight_for(&row.id, tree, Some(*block_ix), cx);
                 let Some(top) = tree.blocks.get(*block_ix) else {
@@ -2885,6 +3678,53 @@ impl Transcript {
             .hovered_entry
             .as_ref()
             .is_some_and(|(_, entry)| entry == &row.entry_id);
+        let response_copy = row.response_copy.clone().map(|response| {
+            let copied = self.copied_response.as_ref() == Some(&row.entry_id);
+            let entry_id = row.entry_id.clone();
+            div()
+                .id(SharedString::from(format!(
+                    "copy-response-{}",
+                    row.entry_id
+                )))
+                .h(px(16.0))
+                .px(px(4.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(|style| style.bg(crate::theme::ink(0.07)))
+                .text_size(px(10.5))
+                .text_color(if copied {
+                    theme.accent
+                } else {
+                    theme.text_muted
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.copy_response(entry_id.clone(), response.clone(), cx);
+                }))
+                // Glyph only — the strip reads as timestamp + affordance, and
+                // the CHECK swap plus the accent tint already carry the
+                // "copied" feedback the word used to.
+                .child(
+                    crate::icons::icon(if copied {
+                        crate::icons::CHECK
+                    } else {
+                        crate::icons::COPY
+                    })
+                    .size(px(12.0))
+                    // gpui strokes an SVG with the SVG element's OWN text
+                    // color: `copy.svg` is fill:none/stroke:currentColor, so
+                    // a tint inherited from the parent div paints nothing and
+                    // the glyph was invisible (the label was carrying the
+                    // affordance alone).
+                    .text_color(if copied {
+                        theme.accent
+                    } else {
+                        theme.text_muted
+                    }),
+                )
+        });
         // Vertical breathing room from the source: assistant text blocks sit
         // in a `VStack padding={4}` (chat-view.tsx:183), so the strip starts
         // 4px below the message text — the native markdown column has no such
@@ -2900,6 +3740,7 @@ impl Transcript {
                 .w_full()
                 .flex()
                 .items_center()
+                .gap(px(7.0))
                 // No horizontal inset: the original's `px-1` netted out flush
                 // because its message text was inset by the same amount (group
                 // padding 4 + inner VStack 4 = 8 = group 4 + px-1 4). Here the
@@ -2917,11 +3758,34 @@ impl Transcript {
                             .child(SharedString::from(format_timestamp(ms, &chrono::Local))),
                     ))
                 })
+                .children(response_copy)
         });
         let entry_id = row.entry_id.clone();
         let row_id = row.id.clone();
+        // Prompts and replies carry the menu; tool chips and input chips are
+        // telemetry, not authored messages, so they keep the default handling.
+        let menu_entry_id = row.entry_id.clone();
+        let opens_menu = matches!(
+            row.kind,
+            RowKind::User { .. } | RowKind::Markdown { .. } | RowKind::LiveMarkdown { .. }
+        );
         div()
             .id(row.id.clone())
+            .when(opens_menu, |el| {
+                el.on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                        // Nothing to offer until the entry has copyable text
+                        // (a mid-stream reply has none yet).
+                        if this.message_copy_text(&menu_entry_id).is_none() {
+                            return;
+                        }
+                        this.message_menu
+                            .open((menu_entry_id.clone(), event.position));
+                        cx.notify();
+                    }),
+                )
+            })
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if *hovered {
                     let next = Some((row_id.clone(), entry_id.clone()));
@@ -3002,6 +3866,97 @@ impl Transcript {
         render::CopyUi { handler, copied_ix }
     }
 
+    /// The copy payload for one message entry: the settled assistant response
+    /// when the entry carries one, else the user's own prompt. Every row of an
+    /// entry resolves to the same text, so a right-click anywhere inside a
+    /// multi-block reply copies the whole message rather than one block.
+    /// `None` while a reply is still streaming — `response_copy` only lands on
+    /// the settled final row, the same gate the hover copy button uses.
+    fn message_copy_text(&self, entry_id: &SharedString) -> Option<SharedString> {
+        let mut prompt = None;
+        for row in self.rows.iter().filter(|row| &row.entry_id == entry_id) {
+            if let Some(response) = row.response_copy.as_ref() {
+                return Some(response.clone());
+            }
+            if let RowKind::User { text, .. } = &row.kind
+                && !text.is_empty()
+            {
+                prompt = Some(text.clone());
+            }
+        }
+        prompt
+    }
+
+    fn close_message_menu(&mut self, cx: &mut Context<Self>) {
+        if self.message_menu.begin_close() {
+            crate::popover::reap_popup(cx, |this: &mut Self| &mut this.message_menu);
+        }
+    }
+
+    fn render_message_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (entry_id, position) = self.message_menu.get().cloned()?;
+        let text = self.message_copy_text(&entry_id)?;
+        let theme = Theme::of(cx).clone();
+        let closing = self.message_menu.closing_since();
+        let copy_entry = entry_id.clone();
+        let menu = crate::popover::popover_card(&theme)
+            .w(px(148.0))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.close_message_menu(cx);
+            }))
+            .flex()
+            .flex_col()
+            .child(
+                crate::popover::menu_row(&theme, false, format!("message-menu-copy-{entry_id}"))
+                    // A one-item message menu wants less presence than the
+                    // chat menu's full-size rows.
+                    .text_size(px(12.0))
+                    .py(px(4.0))
+                    .gap(px(8.0))
+                    .id("message-menu-copy")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.copy_response(copy_entry.clone(), text.clone(), cx);
+                        this.close_message_menu(cx);
+                    }))
+                    .child(
+                        crate::icons::icon(crate::icons::COPY)
+                            .size(px(13.0))
+                            .text_color(theme.text_muted),
+                    )
+                    .child(SharedString::from("Copy message")),
+            )
+            .into_any_element();
+        Some(crate::popover::menu_at(
+            "message-context-menu",
+            position,
+            menu,
+            closing,
+        ))
+    }
+
+    fn copy_response(
+        &mut self,
+        entry_id: SharedString,
+        response: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(response.to_string()));
+        self.copied_response = Some(entry_id);
+        self.copied_response_clear = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1200))
+                .await;
+            this.update(cx, |this, cx| {
+                this.copied_response = None;
+                this.copied_response_clear = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
     /// Request highlights for the code blocks of a tree. `only` limits to one
     /// block index (split rows); `None` covers the whole tree (live rows).
     fn code_highlight_for(
@@ -3016,7 +3971,7 @@ impl Transcript {
             if only.is_some_and(|o| o != ix) {
                 continue;
             }
-            if let Block::CodeBlock { language, code } = &top.block
+            if let Block::CodeBlock { language, code, .. } = &top.block
                 && let Some(lang) = language
                     .as_deref()
                     .and_then(zeron_syntax::language_for_alias)
@@ -3679,6 +4634,7 @@ fn tool_icon_path(call: &ToolCall) -> &'static str {
         ToolCall::Glob { .. } => crate::icons::FOLDER_WITH_FILES,
         ToolCall::WebFetch { .. } | ToolCall::WebSearch { .. } => crate::icons::GLOBAL,
         ToolCall::Todo { .. } => crate::icons::CHECKLIST,
+        ToolCall::Task { .. } => crate::icons::USERS_GROUP,
         ToolCall::Mcp { .. } | ToolCall::Unknown { .. } => crate::icons::WIDGET,
     }
 }
@@ -3847,6 +4803,61 @@ fn chip_header_row(tool: &ToolItem, chevron: Option<bool>, theme: &Theme) -> gpu
         })
 }
 
+/// The expanded subagent roster under the working strip: one quiet row per
+/// subagent still out, naming its persona and the work it was sent to do.
+///
+/// Read-only by design. A nested agent's own tool loop never crosses the ACP
+/// session boundary, so this is everything the harness tells us about it —
+/// showing a row per subagent with an affordance that could not act on it
+/// would promise control zeron does not have.
+fn subagent_roster(activity: &zeron_proto::view::SubagentActivity, theme: &Theme) -> AnyElement {
+    div()
+        .pt(px(6.0))
+        .pl(px(6.0))
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .text_size(px(11.5))
+        .children(activity.running.iter().map(|run| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .h(px(17.0))
+                // Guide rail, same hairline the tool chips hang off.
+                .child(
+                    div()
+                        .w(px(1.0))
+                        .h_full()
+                        .flex_none()
+                        .bg(crate::theme::ink(0.10)),
+                )
+                .child(
+                    crate::icons::icon(crate::icons::USERS_GROUP)
+                        .size(px(11.0))
+                        .flex_none()
+                        .text_color(theme.text_faint),
+                )
+                .children(run.subagent_type.clone().map(|agent| {
+                    div()
+                        .flex_none()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(agent))
+                }))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_color(theme.text_faint)
+                        .child(SharedString::from(run.description.clone())),
+                )
+        }))
+        .into_any_element()
+}
+
 /// The header row of an expandable chip card.
 fn chip_header(tool: &ToolItem, open: bool, theme: &Theme) -> gpui::Div {
     chip_header_row(tool, Some(open), theme)
@@ -3954,7 +4965,62 @@ impl Render for Transcript {
                     .ok();
             });
         }
+        if crate::markdown::selection::is_dragging()
+            && self.selection_autoscroll.frame_step().abs() > 0.05
+            && !self.selection_scroll_scheduled
+        {
+            self.selection_scroll_scheduled = true;
+            let entity = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                entity
+                    .update(cx, |this: &mut Transcript, cx| {
+                        this.step_selection_scroll(cx);
+                    })
+                    .ok();
+            });
+        }
+        // GPUI window mouse observers may only be installed DURING PAINT.
+        // This invisible canvas owns the frame-scoped, window-level selection
+        // gesture while the pointer is over the transcript, titlebar,
+        // composer, or beyond the window edge.
+        let selection_autoscroll_events = {
+            let entity = cx.weak_entity();
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, _cx| {
+                    let move_entity = entity.clone();
+                    window.on_mouse_event(
+                        move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+                            if phase != gpui::DispatchPhase::Bubble {
+                                return;
+                            }
+                            move_entity
+                                .update(cx, |this: &mut Transcript, cx| {
+                                    this.on_selection_window_move(event, window, cx);
+                                })
+                                .ok();
+                        },
+                    );
+                    let release_entity = entity.clone();
+                    window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
+                        if phase != gpui::DispatchPhase::Bubble
+                            || event.button != gpui::MouseButton::Left
+                        {
+                            return;
+                        }
+                        release_entity
+                            .update(cx, |this: &mut Transcript, cx| {
+                                this.on_selection_window_release(event, window, cx);
+                            })
+                            .ok();
+                    });
+                },
+            )
+            .absolute()
+            .size_full()
+        };
         let rail = self.render_rail(cx);
+        let message_menu = self.render_message_menu(cx);
         // The scroll-to-bottom pill is rendered by the SHELL (conversation
         // region overlay): it must float just above the composer and paint
         // OVER the bottom fade gradient, which is a later sibling of this
@@ -3963,16 +5029,41 @@ impl Render for Transcript {
             .relative()
             .size_full()
             .min_h_0()
+            .flex()
+            .flex_col()
             // FIRST child ⇒ paints first: clears the frame's markdown text-
             // selection registry before any row's text elements re-register
             // (document paint order = selection order; see markdown/render.rs).
             .child(crate::markdown::render::selection_frame_reset())
+            .child(selection_autoscroll_events)
             .child(
                 list(self.list.clone(), cx.processor(Self::render_row))
-                    .size_full()
+                    .flex_1()
+                    .min_h_0()
                     .with_sizing_behavior(gpui::ListSizingBehavior::Auto),
             )
-            .child(rail);
+            // LAST selection child: after the list has registered all newly
+            // visible text, extend a stationary edge drag into those rows.
+            .child(crate::markdown::render::selection_frame_finalize())
+            // Follow-ups are an action strip, not transcript content. Keep
+            // them anchored above the measured composer stack so the cards
+            // cannot be hidden underneath the input bar or push the latest
+            // response out of the scroll viewport.
+            .when_some(self.render_follow_up_chips(cx), |el, follow_ups| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom(px(self.bottom_clearance + 2.0))
+                        .flex()
+                        .justify_end()
+                        .px(px(16.0))
+                        .child(follow_ups),
+                )
+            })
+            .child(rail)
+            .children(message_menu);
         // Full-size viewer for a clicked user-bubble thumbnail
         // (AttachmentPreviewDialog: bare lightbox, click closes).
         if let Some(preview) = self.attachment_preview.clone() {
@@ -4172,6 +5263,44 @@ mod tests {
     }
 
     #[test]
+    fn active_text_selection_scrolls_smoothly_at_viewport_edges() {
+        let top = 100.0;
+        let bottom = 700.0;
+        assert_eq!(selection_edge_scroll_step(400.0, top, bottom), 0.0);
+        assert!(selection_edge_scroll_step(120.0, top, bottom) < 0.0);
+        assert!(selection_edge_scroll_step(680.0, top, bottom) > 0.0);
+        assert_eq!(
+            selection_edge_scroll_step(80.0, top, bottom),
+            -SELECTION_EDGE_MAX_STEP
+        );
+        assert_eq!(
+            selection_edge_scroll_step(720.0, top, bottom),
+            SELECTION_EDGE_MAX_STEP
+        );
+        assert_eq!(
+            selection_edge_scroll_step(120.0, top, bottom),
+            -selection_edge_scroll_step(680.0, top, bottom)
+        );
+    }
+
+    #[test]
+    fn held_selection_keeps_autoscrolling_outside_the_transcript_until_release() {
+        let mut autoscroll = SelectionAutoscroll::default();
+        let viewport = 100.0..700.0;
+
+        autoscroll.observe_window_move(720.0, viewport.clone(), true, true);
+        assert_eq!(autoscroll.frame_step(), SELECTION_EDGE_MAX_STEP);
+        // No additional pointer event: a held pointer must keep advancing on
+        // subsequent animation frames, as in browsers and word processors.
+        assert_eq!(autoscroll.frame_step(), SELECTION_EDGE_MAX_STEP);
+
+        autoscroll.observe_window_move(80.0, viewport, true, true);
+        assert_eq!(autoscroll.frame_step(), -SELECTION_EDGE_MAX_STEP);
+        autoscroll.observe_window_release();
+        assert_eq!(autoscroll.frame_step(), 0.0);
+    }
+
+    #[test]
     fn restick_is_direction_aware() {
         // Scrolling away from the bottom never resticks, even inside the band
         // (a 20px wheel notch from the pinned bottom must break the pin).
@@ -4241,6 +5370,102 @@ mod tests {
 
     const MD: &str = "# Title\n\npara one\n\n```rust\nlet x = 1;\n```";
 
+    fn task_part(id: &str, description: &str, agent: Option<&str>, resolved: bool) -> MessagePart {
+        MessagePart::Tool {
+            id: id.into(),
+            call: ToolCall::Task {
+                description: description.into(),
+                subagent_type: agent.map(str::to_owned),
+                prompt: None,
+            },
+            is_error: false,
+            resolved,
+            output: None,
+            diff: None,
+            output_ref: None,
+            output_bytes: None,
+            diff_ref: None,
+            diff_stats: None,
+        }
+    }
+
+    #[test]
+    fn the_live_indicator_counts_only_the_unresolved_subagents_of_this_turn() {
+        let entry = assistant(
+            "m1",
+            MessageStatus::Streaming,
+            vec![
+                task_part("s0", "audit migrations", Some("Explore"), false),
+                task_part("s1", "draft the plan", None, false),
+                task_part("s2", "run the suite", None, true),
+                tool_part("t0", "cargo test"),
+            ],
+        );
+        let rows = rows_for_entry(&entry, false, &mut parse);
+        let activity = live_subagent_activity(&rows);
+        assert_eq!(activity.running.len(), 2);
+        assert_eq!(activity.finished, 1);
+        assert_eq!(activity.running_label(), "2 subagents");
+        assert_eq!(activity.running[0].label(), "Explore · audit migrations");
+        assert_eq!(activity.running[1].label(), "draft the plan");
+    }
+
+    #[test]
+    fn an_earlier_turns_subagents_never_count_as_live() {
+        // A dispatch left unresolved by a dead run must not strand a
+        // "1 subagent" badge on the NEXT turn's working strip.
+        let stale = assistant(
+            "m1",
+            MessageStatus::Aborted,
+            vec![task_part("s0", "audit migrations", None, false)],
+        );
+        let live = assistant(
+            "m2",
+            MessageStatus::Streaming,
+            vec![tool_part("t0", "cargo test")],
+        );
+        let mut rows = rows_for_entry(&stale, false, &mut parse);
+        rows.extend(rows_for_entry(&live, false, &mut parse));
+        assert!(live_subagent_activity(&rows).running.is_empty());
+        // …and it still counts while its own turn is the live one.
+        let rows = rows_for_entry(&stale, false, &mut parse);
+        assert_eq!(live_subagent_activity(&rows).running.len(), 1);
+    }
+
+    #[test]
+    fn a_turn_with_no_rows_or_no_subagents_reports_nothing() {
+        assert!(live_subagent_activity(&[]).is_empty());
+        let entry = assistant(
+            "m1",
+            MessageStatus::Streaming,
+            vec![tool_part("t0", "cargo test")],
+        );
+        let rows = rows_for_entry(&entry, false, &mut parse);
+        assert!(live_subagent_activity(&rows).is_empty());
+    }
+
+    #[test]
+    fn a_subagent_chip_reads_as_a_subagent_not_an_unknown_tool() {
+        let call = ToolCall::Task {
+            description: "audit migrations".into(),
+            subagent_type: Some("Explore".into()),
+            prompt: None,
+        };
+        assert_eq!(
+            tool_chip_content(&call),
+            ("Subagent", "Explore · audit migrations".into())
+        );
+        assert_eq!(tool_icon_path(&call), crate::icons::USERS_GROUP);
+        // The doc strips the brief, so the expanded block is the labels alone.
+        let Some(ToolDetail::Output { lines, .. }) = call_block(&call) else {
+            panic!("expected an invocation block");
+        };
+        assert_eq!(
+            lines,
+            vec![SharedString::from("Explore · audit migrations")]
+        );
+    }
+
     #[test]
     fn live_entry_splits_per_block_with_id_continuity() {
         // Live rows split per block exactly like completed ones (the list
@@ -4270,6 +5495,56 @@ mod tests {
             done_rows[0].kind,
             RowKind::Markdown { block_ix: 0, .. }
         ));
+    }
+
+    #[test]
+    fn follow_ups_require_a_settled_assistant_response() {
+        let user = SessionMessageEntry {
+            id: "u1".into(),
+            role: MessageRole::User,
+            parts: vec![text_part("p1", "prompt")],
+            created_at: 0,
+            device_id: "dev".into(),
+            status: None,
+            continuation_of: None,
+        };
+        assert!(!Transcript::has_completed_response(&rows_for_entry(
+            &user, false, &mut parse,
+        )));
+
+        let live = assistant(
+            "a1",
+            MessageStatus::Streaming,
+            vec![text_part("p1", "still working")],
+        );
+        assert!(!Transcript::has_completed_response(&rows_for_entry(
+            &live, false, &mut parse,
+        )));
+
+        let done = assistant(
+            "a1",
+            MessageStatus::Complete,
+            vec![text_part("p1", "finished")],
+        );
+        assert!(Transcript::has_completed_response(&rows_for_entry(
+            &done, false, &mut parse,
+        )));
+
+        let tool = assistant(
+            "a2",
+            MessageStatus::Complete,
+            vec![tool_part("tool", "printf done")],
+        );
+        assert!(Transcript::has_completed_response(&rows_for_entry(
+            &tool, false, &mut parse,
+        )));
+    }
+
+    #[test]
+    fn follow_up_disclosure_toggles_back_to_collapsed() {
+        let expanded = Transcript::toggle_follow_up_expanded(false);
+        assert!(expanded);
+        assert!(!Transcript::toggle_follow_up_expanded(expanded));
     }
 
     #[test]
@@ -4368,6 +5643,25 @@ mod tests {
             panic!()
         };
         assert!(!auto_open);
+    }
+
+    #[test]
+    fn long_streaming_tool_group_stays_compact_by_default() {
+        let mut parts = vec![text_part("t0", "working")];
+        for ix in 0..6 {
+            parts.push(tool_part(&format!("patch-{ix}"), "apply_patch"));
+        }
+        let streaming = assistant("m-long", MessageStatus::Streaming, parts);
+
+        let rows = rows_for_entry(&streaming, false, &mut parse);
+        let RowKind::ToolGroup { tools, auto_open } = &rows[1].kind else {
+            panic!("tool group expected")
+        };
+        assert_eq!(tools.len(), 6);
+        assert!(
+            !auto_open,
+            "a long live tool group should show its compact summary until opened"
+        );
     }
 
     #[test]
@@ -4682,7 +5976,10 @@ mod tests {
             ("Search", "foo in src".to_string())
         );
         assert_eq!(
-            tool_chip_content(&ToolCall::ApplyPatch { path: None }),
+            tool_chip_content(&ToolCall::ApplyPatch {
+                path: None,
+                paths: Vec::new(),
+            }),
             ("Patch", "workspace".to_string())
         );
         assert_eq!(
@@ -4899,5 +6196,23 @@ mod tests {
             vec![text_part("t0", ""), text_part("t1", "   ")],
         );
         assert!(rows_for_entry(&entry, false, &mut parse).is_empty());
+    }
+
+    #[test]
+    fn full_response_copy_preserves_every_text_part_and_markdown() {
+        let entry = assistant(
+            "copy-1",
+            MessageStatus::Complete,
+            vec![
+                text_part("intro", "First paragraph.\n\n- one\n- two"),
+                tool_part("tool", "pwd"),
+                text_part("outro", "```rust\nlet answer = 42;\n```"),
+            ],
+        );
+
+        assert_eq!(
+            assistant_response_copy_text(&entry).as_deref(),
+            Some("First paragraph.\n\n- one\n- two\n\n```rust\nlet answer = 42;\n```")
+        );
     }
 }

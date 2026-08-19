@@ -8,11 +8,12 @@ use futures::StreamExt;
 use tokio::sync::{mpsc, oneshot};
 
 use zeron_harness::{
-    AcpHarness, CancellationToken, Harness, HarnessError, RunControls, SteerMessage,
+    AcpHarness, CancellationToken, Harness, HarnessError, HarnessExecutionLane, RunControls,
+    SteerMessage,
 };
 use zeron_proto::{
-    AgentEvent, DoneStatus, HarnessId, RunRequest, SandboxLevel, SteeringMode, TodoItem, ToolCall,
-    UserInputAnswer,
+    AgentEvent, DoneStatus, HarnessId, ProviderErrorClass, RunRequest, SandboxLevel, SteeringMode,
+    TodoItem, ToolCall, UserInputAnswer,
 };
 
 fn fixture_path() -> PathBuf {
@@ -30,6 +31,77 @@ fn fixture_path() -> PathBuf {
 
 fn harness() -> AcpHarness {
     AcpHarness::grok().with_executable(fixture_path())
+}
+
+#[test]
+fn provider_runtime_selection_has_an_explicit_company_os_boundary() {
+    for provider in [
+        HarnessId::ClaudeCode,
+        HarnessId::Codex,
+        HarnessId::Pi,
+        HarnessId::Omp,
+    ] {
+        let governed = AcpHarness::governed(provider).expect("provider has governed lane");
+        assert_eq!(
+            governed.execution_lane(),
+            HarnessExecutionLane::CompanyOsBroker,
+            "{provider:?} must use the Company OS broker by default"
+        );
+    }
+
+    // The old constructors remain available for an explicit local/dev lane;
+    // selecting one must not silently make it Company OS business truth.
+    assert_eq!(
+        AcpHarness::claude().execution_lane(),
+        HarnessExecutionLane::LocalDevelopment
+    );
+    assert_eq!(
+        AcpHarness::codex().execution_lane(),
+        HarnessExecutionLane::LocalDevelopment
+    );
+}
+
+#[test]
+fn governed_provider_launches_the_company_os_broker_contract() {
+    let governed = AcpHarness::governed(HarnessId::ClaudeCode)
+        .expect("Claude has a governed lane")
+        .with_executable("/tmp/company-os-provider-broker");
+    let (program, args) = governed
+        .launch_command()
+        .expect("the explicit broker test executable resolves");
+
+    assert_eq!(program, PathBuf::from("/tmp/company-os-provider-broker"));
+    assert_eq!(args, ["--provider", "claude-code", "--protocol", "acp"]);
+}
+
+#[test]
+fn governed_codex_and_omp_use_distinct_company_os_broker_slots() {
+    for (provider, broker_name) in [(HarnessId::Codex, "codex"), (HarnessId::Omp, "omp")] {
+        let governed = AcpHarness::governed(provider)
+            .expect("provider has a governed Company OS lane")
+            .with_executable("/tmp/company-os-provider-broker");
+        assert_eq!(
+            governed.execution_lane(),
+            HarnessExecutionLane::CompanyOsBroker
+        );
+        let (program, args) = governed
+            .launch_command()
+            .expect("the explicit broker test executable resolves");
+        assert_eq!(program, PathBuf::from("/tmp/company-os-provider-broker"));
+        assert_eq!(args, ["--provider", broker_name, "--protocol", "acp"]);
+    }
+}
+
+#[test]
+fn direct_codex_and_omp_constructors_remain_local_only() {
+    assert_eq!(
+        AcpHarness::codex().execution_lane(),
+        HarnessExecutionLane::LocalDevelopment
+    );
+    assert_eq!(
+        AcpHarness::omp().execution_lane(),
+        HarnessExecutionLane::LocalDevelopment
+    );
 }
 
 fn request(prompt: &str) -> RunRequest {
@@ -91,6 +163,93 @@ fn dones(events: &[AgentEvent]) -> Vec<(DoneStatus, Option<String>)> {
             _ => None,
         })
         .collect()
+}
+
+/// A provider rate limit must reach the engine as a classified Done — this is
+/// the whole contract the credential pool rotates on. Asserted end to end
+/// (adapter JSON-RPC error → HarnessError::Provider → stop_outcome) because
+/// the classifier's unit corpus cannot prove the wiring.
+#[tokio::test]
+async fn provider_rate_limit_surfaces_as_classified_done() {
+    let (controls, _steer, _token) = controls();
+    let events = run_to_end(&harness(), request("scenario:rate-limit"), controls).await;
+
+    let done = events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::Done {
+                status,
+                error,
+                error_class,
+                ..
+            } => Some((*status, error.clone(), *error_class)),
+            _ => None,
+        })
+        .expect("a Done event");
+
+    assert_eq!(done.0, DoneStatus::Errored);
+    assert_eq!(done.2, Some(ProviderErrorClass::RateLimit));
+    let message = done.1.expect("an error message");
+    assert!(
+        message.contains("rate limit"),
+        "provider wording must survive verbatim for later diagnosis: {message}"
+    );
+}
+
+#[tokio::test]
+async fn a_fan_out_arrives_as_typed_subagent_calls_whatever_shape_the_adapter_uses() {
+    let (controls, _steer, _token) = controls();
+    let events = run_to_end(&harness(), request("scenario:subagents"), controls).await;
+
+    // Claude's shape: the persona rides rawInput.subagent_type and the title
+    // is the bare tool name.
+    assert!(
+        events.contains(&AgentEvent::ToolCall {
+            id: "sa1".into(),
+            call: ToolCall::Task {
+                description: "map every call site of fold_event_into_parts".into(),
+                subagent_type: Some("Explore".into()),
+                prompt: Some("read crates/doc and report".into()),
+            },
+        }),
+        "{events:?}"
+    );
+    // Cursor's shape: the tool is named in rawInput._toolName and the title
+    // is a fixed placeholder that must never become the description.
+    assert!(
+        events.contains(&AgentEvent::ToolCall {
+            id: "sa2".into(),
+            call: ToolCall::Task {
+                description: "audit the migration set for drift".into(),
+                subagent_type: None,
+                prompt: Some("diff every migration".into()),
+            },
+        }),
+        "{events:?}"
+    );
+    // Title-only shape: persona and work both parsed out of the label.
+    assert!(
+        events.contains(&AgentEvent::ToolCall {
+            id: "sa3".into(),
+            call: ToolCall::Task {
+                description: "write the fold regression test".into(),
+                subagent_type: Some("quality-engineer".into()),
+                prompt: None,
+            },
+        }),
+        "{events:?}"
+    );
+
+    // Only the dispatch that reported back resolves — the live count the
+    // working strip shows is the other two.
+    let settled: Vec<&String> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::ToolResult { id, .. } if id.starts_with("sa") => Some(id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(settled, vec!["sa3"], "{events:?}");
 }
 
 #[tokio::test]
@@ -205,8 +364,17 @@ async fn happy_path_maps_chunks_tools_diffs_plans_and_commands() {
         },
     }));
 
-    // usage_update maps to nothing (context gauge, not per-turn tokens).
+    // usage_update is the CONTEXT gauge, never per-turn tokens: it must
+    // reach the gauge event and must never be mistaken for `Usage` (which
+    // drives rate-limit probing).
     assert!(!events.iter().any(|e| matches!(e, AgentEvent::Usage { .. })));
+    assert!(
+        events.contains(&AgentEvent::ContextWindow {
+            used_tokens: 1200,
+            window_tokens: 500_000,
+        }),
+        "{events:?}"
+    );
 
     assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
 }
@@ -279,6 +447,7 @@ async fn claude_and_codex_specs_drive_the_same_wire() {
             AcpHarness::hermes().with_executable(fixture_path()),
         ),
         ("pi", AcpHarness::pi().with_executable(fixture_path())),
+        ("omp", AcpHarness::omp().with_executable(fixture_path())),
         (
             "cursor",
             AcpHarness::cursor().with_executable(fixture_path()),
@@ -953,6 +1122,26 @@ fn hermes_and_pi_descriptor_surfaces_match_registry_expectations() {
     );
 }
 
+#[test]
+fn omp_descriptor_surface_matches_registry_expectations() {
+    let omp = AcpHarness::omp();
+    assert_eq!(omp.id(), HarnessId::Omp);
+    assert_eq!(omp.display_name(), "Oh My Pi");
+    assert!(omp.supports_steering());
+    assert_eq!(omp.steering_mode(), SteeringMode::TurnBoundary);
+    assert_eq!(
+        omp.reasoning_levels(),
+        &[
+            zeron_proto::ReasoningLevel::Minimal,
+            zeron_proto::ReasoningLevel::Low,
+            zeron_proto::ReasoningLevel::Medium,
+            zeron_proto::ReasoningLevel::High,
+            zeron_proto::ReasoningLevel::XHigh,
+            zeron_proto::ReasoningLevel::Max,
+        ]
+    );
+}
+
 /// The 2026-08-12 stuck-Working wedge, end to end: a prompt whose turn was
 /// consumed by CLI-side self-continuation never gets its response. A steer's
 /// `noRunningTurn` steering outcome is the protocol evidence the pending
@@ -1313,6 +1502,7 @@ async fn real_all_harnesses_settle_with_a_mid_turn_steer() {
         ("cursor", AcpHarness::cursor()),
         ("grok", AcpHarness::grok()),
         ("pi", AcpHarness::pi()),
+        ("omp", AcpHarness::omp()),
     ];
     let mut failures: Vec<String> = Vec::new();
     for (name, h) in agents {

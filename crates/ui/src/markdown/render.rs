@@ -23,7 +23,10 @@ use zeron_syntax::{HighlightKind, HighlightSpan, HighlightedDocument};
 
 use crate::theme::Theme;
 
-use super::parser::{Block, BlockTree, InlineRun, TableAlign};
+use super::parser::{
+    Block, BlockTree, CitationSource, InlineRun, SearchSource, SearchState, StructuredTable,
+    TableAlign, TaskItem, TaskState,
+};
 use super::veil::{RowVeil, apply_veil, slice_spans};
 
 /// Gap between markdown blocks inside one message (zeron mdBlockGap).
@@ -79,6 +82,20 @@ pub struct RenderOptions {
     /// Code-block copy-button plumbing (round 9): `None` renders no button
     /// (previews outside the transcript).
     pub copy: Option<CopyUi>,
+    /// Optional transcript-owned disclosure state for a structured task list.
+    /// The renderer never persists or mutates task truth; the callback only
+    /// toggles the local presentation fold.
+    pub task_list: Option<TaskListUi>,
+    /// Optional owner-provided link routing.  Transcript and Company OS
+    /// surfaces use this to keep workspace files inside the right pane;
+    /// ordinary web links still fall back to the platform opener.
+    pub link_handler: Option<Rc<dyn Fn(String, &mut gpui::App)>>,
+}
+
+#[derive(Clone)]
+pub struct TaskListUi {
+    pub collapsed: bool,
+    pub toggle: Rc<dyn Fn(&mut gpui::App)>,
 }
 
 /// Copy-button wiring for one row's code blocks: the handler writes the code
@@ -99,6 +116,8 @@ impl RenderOptions {
             cache: None,
             now: Instant::now(),
             copy: None,
+            task_list: None,
+            link_handler: None,
         }
     }
 }
@@ -217,8 +236,13 @@ pub fn render_block(
             let (size, line) = heading_metrics(*level);
             text_element(runs, size, line, true, top_ix, ix, opts, theme)
         }
-        Block::CodeBlock { language, code } => render_code_block(
+        Block::CodeBlock {
+            language,
+            title,
+            code,
+        } => render_code_block(
             language.as_deref(),
+            title.as_deref(),
             code,
             top_ix,
             ix,
@@ -303,17 +327,369 @@ pub fn render_block(
                 )
             }))
             .into_any_element(),
+        Block::TaskList { title, items } => {
+            render_task_list(title, items, top_ix, ix, opts, theme, window)
+        }
         Block::Table {
             header,
             rows,
             align,
         } => render_table(header, rows, align, top_ix, ix, opts, theme, window),
+        Block::DataTable { table } => render_data_table(table, top_ix, ix, opts, theme, window),
+        Block::InlineCitations { body, sources } => {
+            render_inline_citations(body, sources, top_ix, ix, opts, theme, window)
+        }
+        Block::WebSearch {
+            query,
+            sources,
+            state,
+        } => render_web_search(query, sources, *state, top_ix, ix, opts, theme),
         Block::Rule => div()
             .h(px(1.0))
             .w_full()
             .bg(theme.border)
             .into_any_element(),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_task_list(
+    title: &str,
+    items: &[TaskItem],
+    top_ix: usize,
+    ix: usize,
+    opts: &RenderOptions,
+    theme: &Theme,
+    window: &Window,
+) -> AnyElement {
+    let done = items
+        .iter()
+        .filter(|item| item.state == TaskState::Done)
+        .count();
+    let active = items.iter().any(|item| item.state == TaskState::Active);
+    let disclosure = opts.task_list.clone();
+    let mut header = div()
+        .id(format!("{}-task-list-{ix}", opts.row_key))
+        .flex()
+        .items_center()
+        .gap(px(7.0))
+        .min_h(px(24.0))
+        .text_size(px(13.0))
+        .text_color(theme.text)
+        .cursor_pointer()
+        .child(
+            crate::icons::icon(crate::icons::CHECKLIST)
+                .size(px(15.0))
+                .text_color(if active {
+                    theme.accent
+                } else if done == items.len() {
+                    theme.success
+                } else {
+                    theme.text_muted
+                }),
+        )
+        .child(SharedString::from(title.to_owned()))
+        .child(
+            div()
+                .ml_auto()
+                .text_size(px(11.0))
+                .text_color(theme.text_faint)
+                .child(SharedString::from(format!("{done}/{}", items.len()))),
+        );
+    if let Some(ui) = disclosure.clone() {
+        let toggle = ui.toggle.clone();
+        header = header.on_click(move |_, _, cx| (toggle)(cx)).child(
+            crate::icons::icon(if ui.collapsed {
+                crate::icons::ARROW_RIGHT
+            } else {
+                crate::icons::ARROW_DOWN
+            })
+            .size(px(13.0))
+            .text_color(theme.text_muted),
+        );
+    }
+    if disclosure.as_ref().is_some_and(|ui| ui.collapsed) {
+        return header.into_any_element();
+    }
+
+    let body =
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .pl(px(22.0))
+            .children(items.iter().enumerate().map(|(item_ix, item)| {
+                let marker: AnyElement = match item.state {
+                    TaskState::Done => crate::icons::icon(crate::icons::CHECK)
+                        .size(px(15.0))
+                        .text_color(theme.success)
+                        .into_any_element(),
+                    TaskState::Active => crate::icons::icon(crate::icons::ARROW_RIGHT)
+                        .size(px(15.0))
+                        .text_color(theme.accent)
+                        .into_any_element(),
+                    TaskState::Pending => div()
+                        .mt(px(3.0))
+                        .size(px(10.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.text_faint)
+                        .into_any_element(),
+                };
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(8.0))
+                    .text_color(if item.state == TaskState::Done {
+                        theme.text_muted
+                    } else {
+                        theme.text
+                    })
+                    .child(marker)
+                    .child(div().flex().flex_col().gap(px(3.0)).children(
+                        item.content.iter().enumerate().map(|(child_ix, child)| {
+                            render_block(
+                                child,
+                                top_ix,
+                                ix * 1_000 + item_ix * 100 + child_ix,
+                                opts,
+                                theme,
+                                window,
+                                None,
+                            )
+                        }),
+                    ))
+            }));
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(header)
+        .child(body)
+        .into_any_element()
+}
+
+fn table_runs(values: &[String]) -> Vec<Vec<InlineRun>> {
+    values.iter().map(|value| plain_run(value)).collect()
+}
+
+fn plain_run(text: &str) -> Vec<InlineRun> {
+    vec![InlineRun {
+        text: text.to_owned(),
+        style: Default::default(),
+    }]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_data_table(
+    table: &StructuredTable,
+    top_ix: usize,
+    ix: usize,
+    opts: &RenderOptions,
+    theme: &Theme,
+    window: &Window,
+) -> AnyElement {
+    let header = table_runs(&table.columns);
+    let rows: Vec<Vec<Vec<InlineRun>>> = table.rows.iter().map(|row| table_runs(row)).collect();
+    let mut root = div().flex().flex_col().gap(px(6.0)).w_full();
+    if let Some(title) = &table.title {
+        root = root.child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(if table.comparison {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if table.comparison {
+                    theme.accent
+                } else {
+                    theme.text_muted
+                })
+                .child(SharedString::from(title.clone())),
+        );
+    }
+    root.child(render_table(
+        &header,
+        &rows,
+        &vec![TableAlign::Left; table.columns.len()],
+        top_ix,
+        ix,
+        opts,
+        theme,
+        window,
+    ))
+    .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_inline_citations(
+    body: &[InlineRun],
+    sources: &[CitationSource],
+    top_ix: usize,
+    ix: usize,
+    opts: &RenderOptions,
+    theme: &Theme,
+    _window: &Window,
+) -> AnyElement {
+    let body_el = text_element(
+        body,
+        MD_TEXT_SIZE,
+        MD_LINE_HEIGHT,
+        false,
+        top_ix,
+        ix * 10_000,
+        opts,
+        theme,
+    );
+    let footer = div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .mt(px(5.0))
+        .pt(px(7.0))
+        .border_t_1()
+        .border_color(theme.border.opacity(0.75))
+        .children(sources.iter().enumerate().map(|(source_ix, source)| {
+            let mut style = crate::markdown::parser::InlineStyle::default();
+            style.link = Some(source.url.clone());
+            style.citation = Some(source.index);
+            let runs = vec![InlineRun {
+                text: format!("[{}] {} · {}", source.index, source.label, source.host),
+                style,
+            }];
+            let flat = flatten_cached(
+                &runs,
+                FontWeight::NORMAL,
+                top_ix,
+                ix * 10_000 + source_ix + 1,
+                opts,
+                theme,
+            );
+            div()
+                .text_size(px(11.0))
+                .line_height(px(17.0))
+                .text_color(theme.text_muted)
+                .child(flat_text_element(
+                    &flat,
+                    ix * 10_000 + source_ix + 1,
+                    opts,
+                    theme,
+                ))
+        }));
+    div()
+        .flex()
+        .flex_col()
+        .child(body_el)
+        .child(footer)
+        .into_any_element()
+}
+
+fn search_host(url: &str) -> String {
+    url.split("//")
+        .nth(1)
+        .unwrap_or(url)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_owned()
+}
+
+fn search_marker(state: SearchState, theme: &Theme) -> AnyElement {
+    match state {
+        SearchState::Done => crate::icons::icon(crate::icons::CHECK)
+            .size(px(14.0))
+            .text_color(theme.success)
+            .into_any_element(),
+        SearchState::Loading => crate::icons::icon(crate::icons::GLOBAL)
+            .size(px(14.0))
+            .text_color(theme.accent)
+            .into_any_element(),
+        SearchState::Failed => crate::icons::icon(crate::icons::DANGER_TRIANGLE)
+            .size(px(14.0))
+            .text_color(theme.danger)
+            .into_any_element(),
+        SearchState::Pending => div()
+            .size(px(9.0))
+            .rounded_full()
+            .border_1()
+            .border_color(theme.text_faint)
+            .into_any_element(),
+    }
+}
+
+fn render_web_search(
+    query: &str,
+    sources: &[SearchSource],
+    state: SearchState,
+    top_ix: usize,
+    ix: usize,
+    opts: &RenderOptions,
+    theme: &Theme,
+) -> AnyElement {
+    let action = match state {
+        SearchState::Done => "Sources",
+        SearchState::Failed => "Search failed",
+        SearchState::Loading => "Searching",
+        SearchState::Pending => "Search queued",
+    };
+    let header = div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .text_size(px(13.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.text)
+        .child(
+            crate::icons::icon(crate::icons::MAGNIFER)
+                .size(px(14.0))
+                .text_color(theme.text_muted),
+        )
+        .child(SharedString::from(format!("{action} “{query}”")));
+    let results = div()
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .mt(px(3.0))
+        .ml(px(7.0))
+        .pl(px(11.0))
+        .border_l_1()
+        .border_color(theme.border.opacity(0.75))
+        .children(sources.iter().enumerate().map(|(source_ix, source)| {
+            let text = format!("{} · {}", source.title, search_host(&source.url));
+            let mut style = crate::markdown::parser::InlineStyle::default();
+            style.link = Some(source.url.clone());
+            let runs = vec![InlineRun { text, style }];
+            let flat = flatten_cached(
+                &runs,
+                FontWeight::NORMAL,
+                top_ix,
+                ix * 20_000 + source_ix,
+                opts,
+                theme,
+            );
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(11.0))
+                .line_height(px(17.0))
+                .text_color(theme.text_muted)
+                .child(search_marker(source.state, theme))
+                .child(flat_text_element(
+                    &flat,
+                    ix * 20_000 + source_ix,
+                    opts,
+                    theme,
+                ))
+        }));
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .child(header)
+        .when(!sources.is_empty(), |el| el.child(results))
+        .into_any_element()
 }
 
 /// Tight monochrome heading scale (zeron: h2 ≈ 16px semibold; headings step
@@ -545,7 +921,9 @@ fn flatten_runs_weighted(runs: &[InlineRun], theme: &Theme, base_weight: FontWei
         } else {
             font(theme.font_sans.clone())
         };
-        f.weight = if run.style.bold && base_weight.0 < FontWeight::SEMIBOLD.0 {
+        f.weight = if (run.style.bold || run.style.citation.is_some())
+            && base_weight.0 < FontWeight::SEMIBOLD.0
+        {
             FontWeight::SEMIBOLD
         } else {
             base_weight
@@ -561,7 +939,9 @@ fn flatten_runs_weighted(runs: &[InlineRun], theme: &Theme, base_weight: FontWei
         let is_link = run.style.link.is_some();
         // Inline code reads violet (see `inline_code_text`); everything else
         // stays the monochrome foreground.
-        let color = if run.style.code {
+        let color = if run.style.citation.is_some() {
+            theme.accent
+        } else if run.style.code {
             inline_code_text(theme)
         } else {
             theme.text
@@ -663,10 +1043,15 @@ fn flat_text_element(
     } else {
         let (ranges, urls): (Vec<_>, Vec<_>) = flat.links.iter().cloned().unzip();
         let id: SharedString = format!("{}-t{ix}", opts.row_key).into();
+        let link_handler = opts.link_handler.clone();
         InteractiveText::new(id, styled)
             .on_click(ranges, move |clicked_ix, _window, cx| {
                 if let Some(url) = urls.get(clicked_ix) {
-                    cx.open_url(url);
+                    if let Some(handler) = &link_handler {
+                        handler(url.clone(), cx);
+                    } else {
+                        cx.open_url(url);
+                    }
                 }
             })
             .into_any_element()
@@ -780,6 +1165,7 @@ struct RegEntry {
 
 thread_local! {
     static REGISTRY: RefCell<Vec<RegEntry>> = const { RefCell::new(Vec::new()) };
+    static DRAG_POINTER: RefCell<Option<gpui::Point<gpui::Pixels>>> = const { RefCell::new(None) };
 }
 
 /// A zero-size canvas that clears the selection registry — paint it FIRST in
@@ -789,6 +1175,40 @@ pub fn selection_frame_reset() -> impl IntoElement {
     canvas(
         |_, _, _| (),
         |_, _, _, _| REGISTRY.with(|r| r.borrow_mut().clear()),
+    )
+    .absolute()
+    .w(px(0.0))
+    .h(px(0.0))
+}
+
+/// Paint after the transcript list. Edge autoscroll can reveal new virtualized
+/// rows without emitting another mouse-move event; this finalizer resolves the
+/// held pointer against the freshly painted registry every frame.
+pub fn selection_frame_finalize() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |_, _, _, _| {
+            let pointer = DRAG_POINTER.with(|pointer| *pointer.borrow());
+            if super::selection::is_dragging()
+                && let Some(position) = pointer
+                && let Some(head) = registry_point(position)
+            {
+                REGISTRY.with(|registry| {
+                    let registry = registry.borrow();
+                    let Some(head_entry) = registry.get(head.0) else {
+                        return;
+                    };
+                    let elements: Vec<(&str, &str)> = registry
+                        .iter()
+                        .map(|entry| (entry.key.as_ref(), entry.text.as_ref()))
+                        .collect();
+                    super::selection::update_from_visible(
+                        &elements,
+                        (head_entry.key.as_ref(), head.1),
+                    );
+                });
+            }
+        },
     )
     .absolute()
     .w(px(0.0))
@@ -831,15 +1251,15 @@ fn registry_point(position: gpui::Point<gpui::Pixels>) -> Option<(usize, usize)>
 fn resolve_drag(anchor_key: &str, anchor_ix: usize, head: (usize, usize)) -> bool {
     REGISTRY.with(|r| {
         let reg = r.borrow();
-        let Some(anchor_ei) = reg.iter().position(|e| e.key.as_ref() == anchor_key) else {
-            return false; // anchor scrolled out of the frame — keep spans
+        let _ = (anchor_key, anchor_ix);
+        let Some(head_entry) = reg.get(head.0) else {
+            return false;
         };
         let elements: Vec<(&str, &str)> = reg
             .iter()
             .map(|e| (e.key.as_ref(), e.text.as_ref()))
             .collect();
-        let spans = super::selection::resolve_spans(&elements, (anchor_ei, anchor_ix), head);
-        super::selection::update_spans(spans)
+        super::selection::update_from_visible(&elements, (head_entry.key.as_ref(), head.1))
     })
 }
 
@@ -885,6 +1305,7 @@ fn register_selection_listeners(
             if phase != DispatchPhase::Bubble || !e.dragging() {
                 return;
             }
+            DRAG_POINTER.with(|pointer| *pointer.borrow_mut() = Some(e.position));
             // Only the anchor element's listener drives the drag.
             let Some(anchor_ix) = super::selection::drag_anchor(&key) else {
                 return;
@@ -908,6 +1329,7 @@ fn register_selection_listeners(
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                 _cx.write_to_primary(gpui::ClipboardItem::new_string(_text));
             }
+            DRAG_POINTER.with(|pointer| *pointer.borrow_mut() = None);
         });
     }
 }
@@ -1000,6 +1422,7 @@ fn text_element(
 #[allow(clippy::too_many_arguments)]
 fn render_code_block(
     language: Option<&str>,
+    title: Option<&str>,
     code: &str,
     top_ix: usize,
     ix: usize,
@@ -1099,6 +1522,54 @@ fn render_code_block(
             )
             .when(copied, |el| el.child(SharedString::from("Copied")))
     });
+    let header = if title.is_some() || language.is_some() {
+        let mut row = div()
+            .h(px(30.0))
+            .px(px(CODE_PADDING_X))
+            .pr(px(if opts.copy.is_some() {
+                76.0
+            } else {
+                CODE_PADDING_X
+            }))
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(crate::theme::ink(0.02))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0));
+        if let Some(title) = title {
+            row = row.child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .font_family(theme.font_mono.clone())
+                    .text_size(px(11.5))
+                    .text_color(theme.text.opacity(0.86))
+                    .child(SharedString::from(title.to_owned())),
+            );
+        } else {
+            row = row.child(div().flex_1());
+        }
+        if let Some(language) = language {
+            row = row.child(
+                div()
+                    .flex_none()
+                    .rounded(px(4.0))
+                    .bg(crate::theme::ink(0.07))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .text_size(px(10.5))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(language.to_owned())),
+            );
+        }
+        Some(row.into_any_element())
+    } else {
+        None
+    };
+
     div()
         .rounded(px(10.0))
         // Faint white wash over the near-black panel ≈ #101010 (zeron's code
@@ -1108,20 +1579,7 @@ fn render_code_block(
         .border_color(theme.border)
         .overflow_hidden()
         .relative()
-        .when_some(language, |el, lang| {
-            el.child(
-                div()
-                    .px(px(CODE_PADDING_X))
-                    .py(px(5.0))
-                    .border_b_1()
-                    .border_color(theme.border)
-                    // A whisper of tone separation between header and body.
-                    .bg(crate::theme::ink(0.02))
-                    .text_size(px(11.0))
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(lang.to_string())),
-            )
-        })
+        .children(header)
         .child(
             div()
                 .id(scroll_id)
@@ -1340,6 +1798,26 @@ mod tests {
         assert_eq!(flat.runs[1].color, theme.text);
         assert!(flat.runs[1].underline.is_some());
         assert_eq!(flat.runs[2].font.weight, FontWeight::SEMIBOLD);
+    }
+
+    #[test]
+    fn flatten_runs_marks_citations_with_the_accent() {
+        let theme = Theme::dark();
+        let flat = flatten_runs(
+            &[InlineRun {
+                text: "[1]".into(),
+                style: InlineStyle {
+                    citation: Some(1),
+                    link: Some("https://example.com".into()),
+                    ..Default::default()
+                },
+            }],
+            &theme,
+            false,
+        );
+        assert_eq!(flat.runs[0].color, theme.accent);
+        assert_eq!(flat.links, vec![(0..3, "https://example.com".to_owned())]);
+        assert_eq!(flat.runs[0].font.weight, FontWeight::SEMIBOLD);
     }
 
     #[test]

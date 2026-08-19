@@ -145,6 +145,101 @@ fn unwrap_command_title(title: &str) -> Option<String> {
     }
 }
 
+/// Descriptions agents send in place of a real one (cursor's fixed label, or
+/// the bare tool name before arguments arrive).
+fn is_placeholder_task_description(text: &str) -> bool {
+    matches!(
+        text.trim(),
+        "" | "Task" | "Subagent task" | "Task: Subagent task"
+    )
+}
+
+/// Split a task-shaped title into its agent type and description:
+/// `"Task"` → `(None, None)`, `"Task: find X"` → `(None, "find X")`,
+/// `"Task(Explore): find X"` → `("Explore", "find X")`. `None` when the title
+/// is not task-shaped at all.
+fn split_task_title(title: &str) -> Option<(Option<String>, Option<String>)> {
+    let rest = title.trim().strip_prefix("Task")?;
+    let (kind, rest) = match rest.strip_prefix('(') {
+        Some(after) => {
+            let (inner, after) = after.split_once(')')?;
+            let inner = inner.trim();
+            ((!inner.is_empty()).then(|| inner.to_owned()), after)
+        }
+        None => (None, rest),
+    };
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix(':').unwrap_or(rest).trim();
+    // "Taskmaster" is not a task title — the remainder must be empty or have
+    // been separated from the keyword.
+    if !rest.is_empty() && !title.trim()[4..].starts_with([':', '(', ' ']) {
+        return None;
+    }
+    Some((
+        kind,
+        (!is_placeholder_task_description(rest)).then(|| rest.to_owned()),
+    ))
+}
+
+/// Recognize a SUBAGENT dispatch — the agent delegating a slice of work to a
+/// nested agent that runs its own tool loop. ACP has no typed shape for it, so
+/// this reads the markers the adapters actually emit, in falling order of
+/// confidence:
+///
+/// 1. `rawInput._toolName` naming the tool outright (cursor-agent);
+/// 2. a `subagent_type` / `subagentType` field — Claude's Task input always
+///    carries one, and no other tool input has that key;
+/// 3. a task-shaped `title` (`"Task"`, `"Task: …"`, `"Task(Explore): …"`);
+/// 4. `description` + `prompt` together, the shape the remaining adapters
+///    share when they pass the tool input through verbatim.
+///
+/// Markers 2-4 are only honoured on an UNTYPED call: a call that already
+/// declares itself an exec/read/edit/search/fetch is that tool, whatever its
+/// arguments look like. Only marker 1 outranks the declared kind, because it
+/// names the tool rather than inferring it.
+fn task_call(update: &Value) -> Option<ToolCall> {
+    let raw = update.get("rawInput").filter(|v| !v.is_null());
+    let field = |key: &str| -> Option<String> {
+        raw.and_then(|r| r.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let title = str_field(update, "title");
+    let titled = split_task_title(&title);
+    let subagent_type = field("subagent_type")
+        .or_else(|| field("subagentType"))
+        .or_else(|| titled.as_ref().and_then(|(kind, _)| kind.clone()));
+    let description = field("description").filter(|d| !is_placeholder_task_description(d));
+    let prompt = field("prompt");
+    let named_task = field("_toolName").is_some_and(|name| {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "task" | "agent" | "subagent" | "dispatch_agent"
+        )
+    });
+    let untyped = !matches!(
+        update
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("other"),
+        "execute" | "read" | "edit" | "delete" | "move" | "search" | "fetch"
+    );
+    let inferred =
+        subagent_type.is_some() || titled.is_some() || (description.is_some() && prompt.is_some());
+    if !named_task && !(untyped && inferred) {
+        return None;
+    }
+    Some(ToolCall::Task {
+        description: description
+            .or_else(|| titled.and_then(|(_, description)| description))
+            .unwrap_or_else(|| "Subagent task".to_owned()),
+        subagent_type,
+        prompt,
+    })
+}
+
 fn arg_from_title(title: &str) -> Option<String> {
     let t = title.trim();
     if t.is_empty() || is_placeholder_title(t) {
@@ -160,6 +255,12 @@ fn arg_from_title(title: &str) -> Option<String> {
 /// Title is only used when it looks like a real arg — never a placeholder
 /// label or markdown-escaped summary.
 fn typed_call(update: &Value) -> ToolCall {
+    // Subagent dispatches are recognized before the kind match: they are the
+    // one call whose identity does not follow from `kind` (adapters file them
+    // under "other"/"think"/nothing at all).
+    if let Some(task) = task_call(update) {
+        return task;
+    }
     let kind = update
         .get("kind")
         .and_then(Value::as_str)
@@ -171,6 +272,28 @@ fn typed_call(update: &Value) -> ToolCall {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
+    };
+    let patch_paths = || {
+        let input = ["text", "patch", "input", "content"]
+            .into_iter()
+            .find_map(&raw_str)?;
+        let mut paths = Vec::new();
+        for line in input.lines().map(str::trim) {
+            let path = ["*** Add File: ", "*** Delete File: ", "*** Update File: "]
+                .into_iter()
+                .find_map(|prefix| line.strip_prefix(prefix))
+                .or_else(|| {
+                    line.strip_prefix('[')
+                        .and_then(|path| path.strip_suffix(']'))
+                });
+            let Some(path) = path.map(str::trim).filter(|path| !path.is_empty()) else {
+                continue;
+            };
+            if !paths.iter().any(|known| known == path) {
+                paths.push(path.to_owned());
+            }
+        }
+        Some(paths)
     };
     match kind {
         "execute" => ToolCall::Exec {
@@ -204,17 +327,32 @@ fn typed_call(update: &Value) -> ToolCall {
                     }
                 }
             } else {
-                match raw_str("path")
+                let direct_path = raw_str("path")
                     .or_else(|| raw_str("file_path"))
                     .or_else(|| raw_str("filePath"))
-                    .or_else(|| first_location(update))
-                {
+                    .or_else(|| first_location(update));
+                match direct_path {
                     Some(path) if kind == "edit" => ToolCall::EditFile {
                         path,
                         old_string: None,
                         new_string: None,
                     },
-                    path => ToolCall::ApplyPatch { path },
+                    Some(path) => ToolCall::ApplyPatch {
+                        path: Some(path),
+                        paths: Vec::new(),
+                    },
+                    None => {
+                        let paths = patch_paths().unwrap_or_default();
+                        if kind == "edit" && paths.len() == 1 {
+                            ToolCall::EditFile {
+                                path: paths[0].clone(),
+                                old_string: None,
+                                new_string: None,
+                            }
+                        } else {
+                            ToolCall::ApplyPatch { path: None, paths }
+                        }
+                    }
                 }
             }
         }
@@ -261,20 +399,6 @@ fn typed_call(update: &Value) -> ToolCall {
                 }
             }
         }
-        _ if raw_str("_toolName").as_deref() == Some("task") => ToolCall::Unknown {
-            name: raw_str("description")
-                .filter(|d| d != "Subagent task")
-                .map(|d| format!("Task: {d}"))
-                .or_else(|| arg_from_title(&title))
-                .unwrap_or_else(|| {
-                    if title.is_empty() {
-                        "Task".into()
-                    } else {
-                        title
-                    }
-                }),
-            input: raw.cloned(),
-        },
         _ => ToolCall::Unknown {
             name: if title.is_empty() { kind.into() } else { title },
             input: raw.cloned(),
@@ -366,14 +490,30 @@ pub(crate) fn map_update(update: &Value) -> Vec<AgentEvent> {
             let commands = parse_commands(update.get("availableCommands"));
             vec![AgentEvent::AvailableCommands { commands }]
         }
-        // Context-window gauge, not per-turn input/output tokens — zeron's
-        // Usage event feeds rate-limit probes, so a wrong mapping is worse
-        // than none. Mode/config/session-info updates carry nothing we render.
-        "usage_update" | "current_mode_update" | "config_option_update" | "session_info_update" => {
-            Vec::new()
-        }
+        // `used`/`size` is a CONTEXT-WINDOW gauge, not per-turn input/output
+        // tokens: mapping it to `Usage` would corrupt the rate-limit probes,
+        // which is why it mapped to nothing until `ContextWindow` existed to
+        // carry it honestly. Frames without both numbers still map to nothing.
+        "usage_update" => context_window_event(update).into_iter().collect(),
+        // Mode/config/session-info updates carry nothing we render.
+        "current_mode_update" | "config_option_update" | "session_info_update" => Vec::new(),
         _ => Vec::new(),
     }
+}
+
+/// The context-window gauge carried by `usage_update`: `used` tokens against
+/// the model's `size`. Both are required — a numerator with no denominator
+/// cannot be drawn, and a zero window would divide by nothing. `used` is NOT
+/// clamped here: a provider reporting more than the window (it happens across
+/// a compaction boundary) is real data, and the display layer decides how to
+/// draw it.
+fn context_window_event(update: &Value) -> Option<AgentEvent> {
+    let used_tokens = update.get("used")?.as_u64()?;
+    let window_tokens = update.get("size")?.as_u64().filter(|size| *size > 0)?;
+    Some(AgentEvent::ContextWindow {
+        used_tokens,
+        window_tokens,
+    })
 }
 
 /// A terminal `status` on a tool_call/tool_call_update resolves the call:
@@ -563,6 +703,80 @@ mod tests {
                     new_text: "fn new() {}".into(),
                 }),
             }
+        );
+    }
+
+    #[test]
+    fn pathless_patch_recovers_the_file_from_omp_patch_input() {
+        let update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "patch-1",
+            "title": "Patch workspace",
+            "kind": "edit",
+            "rawInput": {
+                "patch": "*** Begin Patch\n*** Update File: src/company_os/adapter_protocol.rs\n@@\n-old\n+new\n*** End Patch"
+            }
+        });
+
+        assert_eq!(
+            map_update(&update),
+            vec![AgentEvent::ToolCall {
+                id: "patch-1".into(),
+                call: ToolCall::EditFile {
+                    path: "src/company_os/adapter_protocol.rs".into(),
+                    old_string: None,
+                    new_string: None,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn multi_file_omp_patch_retains_every_file_for_display() {
+        let update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "patch-many",
+            "title": "Patch workspace",
+            "kind": "edit",
+            "rawInput": {
+                "text": "*** Begin Patch\n*** Update File: src/a.rs\n@@\n-a\n+A\n*** Update File: src/b.rs\n@@\n-b\n+B\n*** End Patch"
+            }
+        });
+
+        assert_eq!(
+            map_update(&update),
+            vec![AgentEvent::ToolCall {
+                id: "patch-many".into(),
+                call: ToolCall::ApplyPatch {
+                    path: None,
+                    paths: vec!["src/a.rs".into(), "src/b.rs".into()],
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn omp_row_edit_recovers_the_bracketed_file_header() {
+        let update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "row-edit",
+            "title": "Patch workspace",
+            "kind": "edit",
+            "rawInput": {
+                "text": "[services/claude-harness/src/company_runner.ts]\nold text\nnew text"
+            }
+        });
+
+        assert_eq!(
+            map_update(&update),
+            vec![AgentEvent::ToolCall {
+                id: "row-edit".into(),
+                call: ToolCall::EditFile {
+                    path: "services/claude-harness/src/company_runner.ts".into(),
+                    old_string: None,
+                    new_string: None,
+                },
+            }]
         );
     }
 
@@ -817,6 +1031,37 @@ mod tests {
     }
 
     #[test]
+    fn usage_update_maps_to_the_context_gauge_and_needs_both_numbers() {
+        let update = json!({"sessionUpdate": "usage_update", "used": 21429, "size": 200000});
+        assert_eq!(
+            map_update(&update),
+            vec![AgentEvent::ContextWindow {
+                used_tokens: 21429,
+                window_tokens: 200_000,
+            }]
+        );
+        // A cost-bearing terminal frame still carries the gauge.
+        let with_cost = json!({
+            "sessionUpdate": "usage_update",
+            "used": 30000,
+            "size": 200000,
+            "cost": {"amount": 0.02, "currency": "USD"},
+        });
+        assert_eq!(
+            map_update(&with_cost),
+            vec![AgentEvent::ContextWindow {
+                used_tokens: 30000,
+                window_tokens: 200_000,
+            }]
+        );
+        // Numerator with no denominator, or a zero window: nothing to draw.
+        assert!(map_update(&json!({"sessionUpdate": "usage_update", "used": 10})).is_empty());
+        assert!(
+            map_update(&json!({"sessionUpdate": "usage_update", "used": 10, "size": 0})).is_empty()
+        );
+    }
+
+    #[test]
     fn cursor_task_uses_description_not_placeholder_title() {
         let update = json!({
             "sessionUpdate": "tool_call",
@@ -833,15 +1078,114 @@ mod tests {
             map_update(&update),
             vec![AgentEvent::ToolCall {
                 id: "t1".into(),
-                call: ToolCall::Unknown {
-                    name: "Task: Look up multitask docs".into(),
-                    input: Some(json!({
-                        "_toolName": "task",
-                        "description": "Look up multitask docs",
-                        "prompt": "find the reminder",
-                    })),
+                call: ToolCall::Task {
+                    description: "Look up multitask docs".into(),
+                    subagent_type: None,
+                    prompt: Some("find the reminder".into()),
                 },
             }]
         );
+    }
+
+    #[test]
+    fn claude_task_is_recognized_by_its_subagent_type() {
+        let update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t1",
+            "title": "Task",
+            "kind": "other",
+            "rawInput": {
+                "description": "Audit the migration set",
+                "prompt": "read every migration and report drift",
+                "subagent_type": "Explore",
+            },
+        });
+        assert_eq!(
+            map_update(&update),
+            vec![AgentEvent::ToolCall {
+                id: "t1".into(),
+                call: ToolCall::Task {
+                    description: "Audit the migration set".into(),
+                    subagent_type: Some("Explore".into()),
+                    prompt: Some("read every migration and report drift".into()),
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn a_task_shaped_title_carries_the_agent_type_and_description() {
+        let update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t1",
+            "title": "Task(general-purpose): trace the retry ladder",
+            "kind": "other",
+        });
+        assert_eq!(
+            map_update(&update),
+            vec![AgentEvent::ToolCall {
+                id: "t1".into(),
+                call: ToolCall::Task {
+                    description: "trace the retry ladder".into(),
+                    subagent_type: Some("general-purpose".into()),
+                    prompt: None,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn a_placeholder_only_task_still_names_itself() {
+        let update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t1",
+            "title": "Subagent task",
+            "kind": "other",
+            "rawInput": { "_toolName": "task" },
+        });
+        assert_eq!(
+            map_update(&update),
+            vec![AgentEvent::ToolCall {
+                id: "t1".into(),
+                call: ToolCall::Task {
+                    description: "Subagent task".into(),
+                    subagent_type: None,
+                    prompt: None,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn a_declared_kind_outranks_the_task_inference() {
+        // An exec whose rawInput happens to carry description+prompt is still
+        // an exec — only an explicit `_toolName` overrides a declared kind.
+        let update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t1",
+            "title": "`cargo test`",
+            "kind": "execute",
+            "rawInput": {
+                "command": "cargo test",
+                "description": "run the suite",
+                "prompt": "n/a",
+            },
+        });
+        assert_eq!(
+            map_update(&update),
+            vec![AgentEvent::ToolCall {
+                id: "t1".into(),
+                call: ToolCall::Exec {
+                    command: "cargo test".into(),
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn a_title_that_merely_starts_with_task_is_not_a_task() {
+        assert_eq!(split_task_title("Taskmaster runs"), None);
+        assert_eq!(split_task_title("Read File"), None);
+        assert_eq!(split_task_title("Task"), Some((None, None)));
     }
 }

@@ -7,7 +7,17 @@
 #
 # Everything lives under /tmp/zeron-demo-*; re-runs reuse it. Ctrl-C cleans up.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+# Respect the active Cargo configuration when this fork is nested in a parent
+# workspace that redirects target artifacts outside $ROOT/target.
+TARGET_DIR="$(cargo metadata --no-deps --format-version 1 \
+  | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
+if [[ -z "$TARGET_DIR" ]]; then
+  echo "FAIL: cargo metadata did not report a target directory" >&2
+  exit 1
+fi
+COMPANY_OS_DESKTOP="$TARGET_DIR/debug/company-os-desktop"
 
 DAEMON_DIR=/tmp/zeron-demo-daemon
 UI_DIR=/tmp/zeron-demo-ui
@@ -16,12 +26,12 @@ DELAY=""
 [[ "${1:-}" == "--slow" ]] && DELAY=350
 
 echo "▸ building (first run takes a few minutes)…"
-cargo build -p zeron -q
+cargo build -p company-os-desktop -q
 
 echo "▸ starting engine daemon on :$IPC"
 env ZERON_DATA_DIR="$DAEMON_DIR" ZERON_IPC_PORT=$IPC ZERON_HARNESS=mock \
   ${DELAY:+ZERON_MOCK_DELAY_MS=$DELAY} RUST_LOG=warn \
-  ./target/debug/zeron headless &
+  "$COMPANY_OS_DESKTOP" headless &
 DAEMON_PID=$!
 trap 'kill $DAEMON_PID 2>/dev/null || true' EXIT
 for _ in $(seq 1 40); do
@@ -61,5 +71,5 @@ if [[ ! -f "$DAEMON_DIR/.demo-seeded" ]]; then
   touch "$DAEMON_DIR/.demo-seeded"
 fi
 
-echo "▸ opening zeron (composer is live — type into it; --slow shows streaming)"
-ZERON_DATA_DIR="$UI_DIR" ZERON_IPC_PORT=$IPC RUST_LOG=warn ./target/debug/zeron
+echo "▸ opening Company OS Desktop (composer is live — type into it; --slow shows streaming)"
+ZERON_DATA_DIR="$UI_DIR" ZERON_IPC_PORT=$IPC RUST_LOG=warn "$COMPANY_OS_DESKTOP"

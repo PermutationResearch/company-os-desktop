@@ -177,7 +177,7 @@ impl Terminals {
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
-        cmd.env("TERM_PROGRAM", "Zeron");
+        cmd.env("TERM_PROGRAM", "Company OS");
         let mut child = pair
             .slave
             .spawn_command(cmd)

@@ -146,6 +146,7 @@ impl Harness for MockHarness {
                     result: None,
                     error: None,
                     session_id: None,
+                    error_class: None,
                 });
             });
             let stream = futures::stream::unfold(rx, |mut rx| async move {
@@ -269,11 +270,65 @@ impl Harness for MockHarness {
             })
             .into_iter()
             .flatten();
-        let events: Vec<Result<AgentEvent, HarnessError>> = body
-            .iter()
-            .cycle()
-            .take(body.len() * repeat)
-            .cloned()
+        // Dev/testing knob: `ZERON_MOCK_SUBAGENTS=N` dispatches N subagents
+        // mid-reply and settles all but two of them — the only data-side way
+        // to put the working strip's live subagent count (and its roster) on
+        // screen with the mock harness. Two stay out so the roster has more
+        // than one row and the "· N done" tail has something to report.
+        let subagents = std::env::var("ZERON_MOCK_SUBAGENTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        const SUBAGENT_SCRIPT: [(&str, &str); 4] = [
+            ("Explore", "map every call site of fold_event_into_parts"),
+            ("Plan", "design the retry ladder for the ACP reconnect"),
+            ("general-purpose", "audit the migration set for drift"),
+            ("quality-engineer", "write the regression test for the fold"),
+        ];
+        let subagent_events = (0..subagents)
+            .flat_map(|ix| {
+                let (agent, description) = SUBAGENT_SCRIPT[ix % SUBAGENT_SCRIPT.len()];
+                let id = format!("mock-subagent-{ix}");
+                let dispatched = AgentEvent::ToolCall {
+                    id: id.clone(),
+                    call: zeron_proto::ToolCall::Task {
+                        description: description.into(),
+                        subagent_type: Some(agent.into()),
+                        prompt: Some(format!("{description} and report back with citations")),
+                    },
+                };
+                // The last two never report back: that is what "running" means.
+                let settled = (ix + 2 < subagents).then(|| AgentEvent::ToolResult {
+                    id,
+                    is_error: false,
+                    output: None,
+                    diff: None,
+                });
+                std::iter::once(dispatched).chain(settled)
+            })
+            .collect::<Vec<_>>();
+        // Dev/testing knob: `ZERON_MOCK_CONTEXT_PERCENT=N` emits a context
+        // gauge frame at N% of a 200K window — the only data-side way to put
+        // the composer's context ring on screen with the mock harness. Values
+        // over 85 show the attention colour; over 100 exercises the clamp.
+        let context_event = std::env::var("ZERON_MOCK_CONTEXT_PERCENT")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|pct| *pct > 0.0)
+            .map(|pct| {
+                const WINDOW: u64 = 200_000;
+                AgentEvent::ContextWindow {
+                    used_tokens: (WINDOW as f64 * pct / 100.0).round() as u64,
+                    window_tokens: WINDOW,
+                }
+            });
+        // Dispatched BEFORE the reply body so the fan-out is live for the
+        // whole stream — that is the state the working strip reports on, and
+        // `--slow` needs a long window to show it.
+        let events: Vec<Result<AgentEvent, HarnessError>> = context_event
+            .into_iter()
+            .chain(subagent_events)
+            .chain(body.iter().cycle().take(body.len() * repeat).cloned())
             .chain(code_tool_events)
             .chain(code_event)
             .chain(table_event)

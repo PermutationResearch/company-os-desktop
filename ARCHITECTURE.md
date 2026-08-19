@@ -245,6 +245,16 @@ per `docs/research/durable-objects-language.md`.
   had already made this move); mobile app → out of scope for this repo.
 - **Kept verbatim**: session-doc schema shape + constants, command ledger rules, edge DO design,
   render-parts privacy policy, UX behaviors and animation timings.
+- **Added (beyond parity)**: **subagent visibility**. A subagent dispatch is a typed
+  `ToolCall::Task` (`crates/harness/src/acp/normalize.rs::task_call` recognizes it across the
+  adapters' differing shapes) instead of an anonymous `Unknown` chip, so the transcript names it
+  as a *Subagent* and the working strip carries how many are still out — expanding to a roster of
+  what each one was sent to do (`transcript.rs::live_subagent_activity`). Running = dispatched and
+  not yet resolved, scoped to the live turn: a nested agent's own tool loop never crosses the ACP
+  session boundary, so that is the whole of what any harness tells us. The delegated prompt is a
+  payload and is stripped by the render-parts privacy policy like every other tool input; the
+  description and agent type are labels and persist. `ZERON_MOCK_SUBAGENTS=N` scripts a fan-out
+  through the mock harness for look-and-feel checks (`scripts/dev-demo.sh`).
 
 ## 8. Milestones
 

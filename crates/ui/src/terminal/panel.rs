@@ -32,6 +32,7 @@ use crate::state::{AppState, EngineHandle};
 use crate::theme::Theme;
 
 use super::emulator::{CellSnapshot, CursorSnapshot, Emulator, GridPoint, SelectionType, Side};
+use super::splits::{SplitAxis, SplitTree};
 use super::view::{
     COALESCE_MS, InputCoalescer, RESIZE_DEBOUNCE_MS, SELECTION_DRAG_THRESHOLD, TerminalElement,
     cell_at, keystroke_bytes, paste_bytes, terminal_panel_bg,
@@ -41,7 +42,7 @@ use super::view::{
 pub const TAB_WIDTH: f32 = 118.0;
 pub const TAB_BAR_HEIGHT: f32 = 40.0;
 
-actions!(terminal, [ToggleTerminal]);
+actions!(terminal, [ToggleTerminal, OpenTerminalPopout]);
 
 /// Bind the terminal keymap (global): Cmd+J on macOS, Ctrl+J elsewhere.
 pub fn init(cx: &mut App) {
@@ -225,6 +226,7 @@ struct TerminalTab {
 struct ChatTabs {
     tabs: Vec<TerminalTab>,
     active: usize,
+    split: Option<SplitTree>,
 }
 
 /// Drag-reorder state; `epoch` keys the 150 ms slide animation restarts.
@@ -360,8 +362,38 @@ impl TerminalPanel {
     /// Open a fresh tab for the selected chat and return its key.
     pub fn open_tab_for_selected(&mut self, cx: &mut Context<Self>) -> Option<u64> {
         let chat = self.selected_chat(cx)?;
-        self.open_tab(chat, cx);
-        Some(self.tab_seq)
+        Some(self.open_tab(chat, cx))
+    }
+
+    /// Toggle a split layout for the selected chat. Splitting opens a second
+    /// persistent PTY tab and tiles it beside the current tab; closing the
+    /// split only collapses the viewport and leaves both tabs alive.
+    pub fn toggle_split(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = self.selected_chat(cx) else {
+            return;
+        };
+        let Some(tabs) = self.chats.get_mut(&chat) else {
+            return;
+        };
+        if tabs.split.is_some() {
+            tabs.split = None;
+            cx.notify();
+            return;
+        }
+        let Some(active) = tabs.tabs.get(tabs.active).map(|tab| tab.key) else {
+            return;
+        };
+        let _ = tabs;
+        let new_key = self.open_tab(chat.clone(), cx);
+        if new_key == 0 {
+            return;
+        }
+        if let Some(tabs) = self.chats.get_mut(&chat) {
+            let mut tree = SplitTree::single(active);
+            tree.split(active, new_key, SplitAxis::Vertical);
+            tabs.split = Some(tree);
+        }
+        cx.notify();
     }
 
     /// Make `key` the rendered tab of the selected chat.
@@ -450,11 +482,20 @@ impl TerminalPanel {
         tabs.tabs.get(tabs.active)
     }
 
+    fn tab_by_key(&self, chat: &str, key: u64) -> Option<&TerminalTab> {
+        self.chats.get(chat)?.tabs.iter().find(|tab| tab.key == key)
+    }
+
+    pub fn split_panes(&self, cx: &App) -> Option<Vec<u64>> {
+        let chat = self.state.read(cx).selected_chat.clone()?;
+        self.chats.get(&chat)?.split.as_ref().map(SplitTree::panes)
+    }
+
     // ---- open / stream lifecycle ----
 
-    fn open_tab(&mut self, chat: String, cx: &mut Context<Self>) {
+    fn open_tab(&mut self, chat: String, cx: &mut Context<Self>) -> u64 {
         let Some(engine) = self.engine(cx) else {
-            return;
+            return 0;
         };
         self.tab_seq += 1;
         let key = self.tab_seq;
@@ -480,6 +521,7 @@ impl TerminalPanel {
             tab._run = Some(run);
         }
         cx.notify();
+        key
     }
 
     /// OpenTerminal, then pump SubscribeTerminal with reconnect backoff.
@@ -852,6 +894,15 @@ impl TerminalPanel {
         })
     }
 
+    pub fn grid_snapshot_for_key(&self, key: u64, cx: &App) -> Option<GridSnapshot> {
+        let chat = self.state.read(cx).selected_chat.clone()?;
+        let tab = self.tab_by_key(&chat, key)?;
+        Some(GridSnapshot {
+            lines: tab.emulator.lines(),
+            cursor: tab.emulator.cursor(),
+        })
+    }
+
     // ---- selection ----
 
     /// Run `f` against the active tab's emulator.
@@ -1045,6 +1096,12 @@ impl TerminalPanel {
             return;
         };
         let tab = tabs.tabs.remove(ix);
+        if let Some(split) = tabs.split.as_mut() {
+            let _ = split.close(key);
+            if split.panes().len() < 2 {
+                tabs.split = None;
+            }
+        }
         tabs.active = active_after_close(tabs.active, ix, tabs.tabs.len());
         let now_empty = tabs.tabs.is_empty();
         self.drag = None;
@@ -1319,6 +1376,52 @@ impl TerminalPanel {
                             .text_color(theme.text_muted.opacity(0.6)),
                     ),
             )
+            .child(
+                div()
+                    .id("terminal-split")
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .bg(motion::hover_blend(
+                        "term-split",
+                        gpui::transparent_black(),
+                        crate::theme::ink(0.05),
+                    ))
+                    .on_hover(motion::hover_listener("term-split"))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_split(cx)))
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted.opacity(0.75))
+                    .child("Split"),
+            )
+            .child(
+                div()
+                    .id("terminal-popout")
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .bg(motion::hover_blend(
+                        "term-popout",
+                        gpui::transparent_black(),
+                        crate::theme::ink(0.05),
+                    ))
+                    .on_hover(motion::hover_listener("term-popout"))
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(OpenTerminalPopout), cx);
+                    })
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted.opacity(0.75))
+                    .child("Pop out"),
+            )
             // Collapse chevron pinned right (zeron "Hide terminal" ⌘J).
             .child(div().flex_1())
             .child(
@@ -1378,6 +1481,23 @@ impl Render for TerminalPanel {
                 .into_any_element();
         };
         let focused = self.focus_handle.is_focused(window);
+        let grid: gpui::AnyElement = match self.split_panes(cx) {
+            Some(panes) if panes.len() > 1 => div()
+                .flex()
+                .flex_row()
+                .size_full()
+                .children(panes.into_iter().enumerate().map(|(ix, key)| {
+                    div()
+                        .id(SharedString::from(format!("terminal-split-{key}")))
+                        .flex_1()
+                        .min_w_0()
+                        .border_l_1()
+                        .when(ix > 0, |el| el.border_color(crate::theme::hairline(0.12)))
+                        .child(TerminalElement::new_for_tab(cx.entity(), false, key))
+                }))
+                .into_any_element(),
+            _ => TerminalElement::new(cx.entity(), focused).into_any_element(),
+        };
 
         // Embedded (right-pane surface host): the shell's surface tabs
         // replace the internal bar.
@@ -1415,7 +1535,7 @@ impl Render for TerminalPanel {
                         let step = lines.round() as i32;
                         this.scroll_active(step, cx);
                     }))
-                    .child(TerminalElement::new(cx.entity(), focused)),
+                    .child(grid),
             )
             .into_any_element()
     }

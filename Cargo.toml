@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/company-os-viewport",
     "crates/proto",
     "crates/doc",
     "crates/sync",
@@ -29,6 +30,7 @@ zeron-rpc = { path = "crates/rpc" }
 zeron-update = { path = "crates/update" }
 zeron-ui = { path = "crates/ui" }
 zeron-syntax = { path = "crates/syntax" }
+company-os-viewport = { path = "crates/company-os-viewport" }
 
 # CRDT
 loro = "1.13"
@@ -104,6 +106,12 @@ pulldown-cmark = "0.12"
 unicode-segmentation = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 ignore = "0.4"
+
+[patch.crates-io]
+# Both upstream crates are archived at their latest published versions. These
+# revision-pinned forks contain only the compiler-suggested compatibility fix.
+block = { git = "https://github.com/Dicklesworthstone/rust-block", rev = "b39ae859d1ee8e8cb5eef6a516471f1578d26b96" }
+proc-macro-error2 = { git = "https://github.com/getresq/proc-macro-error-2", rev = "220ebfa80473b594de826e440141aaf7fa7a725e" }
 
 [profile.release]
 # Distribution profile (scripts/package-linux.sh): thin LTO buys most of fat

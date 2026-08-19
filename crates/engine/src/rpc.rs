@@ -62,6 +62,8 @@ use zeron_rpc::{LinkCache, RpcError, RpcReply, RpcService, methods, parse_params
 
 use crate::agent_accounts::AgentAccounts;
 use crate::auth::Auth;
+use crate::company_extensions::CompanyExtensionsRpc;
+use crate::company_surfaces::CompanySurfacesRpc;
 use crate::diff_sync::CheckoutDiffSync;
 use crate::doc_host::DocHost;
 use crate::registry::HarnessRegistry;
@@ -159,13 +161,14 @@ fn tool_file_path(call: &ToolCall) -> Option<&str> {
         ToolCall::ReadFile { path }
         | ToolCall::WriteFile { path, .. }
         | ToolCall::EditFile { path, .. } => Some(path),
-        ToolCall::ApplyPatch { path } | ToolCall::Search { path, .. } => path.as_deref(),
+        ToolCall::ApplyPatch { path, .. } | ToolCall::Search { path, .. } => path.as_deref(),
         ToolCall::Exec { .. }
         | ToolCall::Glob { .. }
         | ToolCall::WebFetch { .. }
         | ToolCall::WebSearch { .. }
         | ToolCall::Todo { .. }
         | ToolCall::Mcp { .. }
+        | ToolCall::Task { .. }
         | ToolCall::Unknown { .. } => None,
     }
 }
@@ -370,6 +373,8 @@ enum MutateParams {
 }
 
 pub struct EngineRpc {
+    company_extensions: CompanyExtensionsRpc,
+    company_surfaces: CompanySurfacesRpc,
     sessions: SessionsEngine,
     doc_host: DocHost,
     workspace: WorkspaceHost,
@@ -405,6 +410,8 @@ impl EngineRpc {
             workspace_scope,
         };
         Self {
+            company_extensions: CompanyExtensionsRpc::from_env(),
+            company_surfaces: CompanySurfacesRpc::from_env(),
             sessions,
             doc_host,
             workspace,
@@ -694,6 +701,7 @@ impl EngineRpc {
                             tracing::debug!(chat = %chat_id, error = %err, "deleteSpace interrupt skipped");
                         }
                         doc_host.purge_chat(&chat_id);
+                        sessions.forget_chat(&chat_id);
                     }
                 });
                 Ok(())
@@ -740,6 +748,13 @@ impl EngineRpc {
             MutateParams::DeleteChat { chat_id } => {
                 self.workspace.delete_chat(&chat_id).map_err(failed)?;
                 self.doc_host.purge_chat(&chat_id);
+                let sessions = self.sessions.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = sessions.interrupt(&chat_id).await {
+                        tracing::debug!(chat = %chat_id, error = %err, "deleteChat interrupt skipped");
+                    }
+                    sessions.forget_chat(&chat_id);
+                });
                 Ok(())
             }
             MutateParams::RenameDevice { device_id, name } => self
@@ -981,6 +996,18 @@ impl RpcService for AuthRpc {
 #[async_trait]
 impl RpcService for EngineRpc {
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        if CompanyExtensionsRpc::handles(method) {
+            return self.company_extensions.handle(method, params).await;
+        }
+        if CompanySurfacesRpc::handles(method) {
+            if method == methods::READ_MEMORY_HEALTH {
+                return RpcReply::value(&self.doc_host.memory_health());
+            }
+            return self.company_surfaces.handle(method, params).await;
+        }
+        if method == methods::READ_MEMORY_HEALTH {
+            return RpcReply::value(&self.doc_host.memory_health());
+        }
         // Device-addressed routing: forward calls that target another device over its
         // relay. The target compares the id to its own, so forwards cannot loop.
         if forwardable(method)

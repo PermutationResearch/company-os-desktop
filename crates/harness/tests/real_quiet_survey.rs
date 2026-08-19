@@ -112,6 +112,7 @@ async fn probe_once(harness: AcpHarness) -> ProbeOutcome {
                         result: None,
                         error: Some(e.to_string()),
                         session_id: None,
+                        error_class: None,
                     },
                 ));
                 break;
@@ -205,6 +206,7 @@ async fn real_all_harnesses_quiet_survey() {
         ("grok", AcpHarness::grok),
         ("hermes", AcpHarness::hermes),
         ("pi", AcpHarness::pi),
+        ("omp", AcpHarness::omp),
     ];
     let mut failures: Vec<String> = Vec::new();
     for (name, ctor) in agents {

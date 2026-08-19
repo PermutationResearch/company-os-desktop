@@ -228,6 +228,39 @@ impl SessionsEngine {
         lock(&self.inner.last_requests).get(chat_id).cloned()
     }
 
+    /// Release process-lifetime state for a chat that was deleted.
+    ///
+    /// The document host has its own purge path, but session metadata lives in
+    /// this engine: live-event hubs, status rows, last requests, and harness
+    /// resume ids. Leaving those maps keyed forever made every deleted chat
+    /// retain its broadcast ring and request payload until process exit. A
+    /// caller must interrupt a live run first; returning `false` keeps this
+    /// method safe when deletion races an in-flight turn.
+    pub fn forget_chat(&self, chat_id: &str) -> bool {
+        if lock(&self.inner.runs).contains_key(chat_id) {
+            return false;
+        }
+
+        let mut removed = false;
+        removed |= lock(&self.inner.hubs).remove(chat_id).is_some();
+        removed |= lock(&self.inner.last_requests).remove(chat_id).is_some();
+        removed |= lock(&self.inner.harness_sessions).remove(chat_id).is_some();
+
+        let removed_status = {
+            let mut statuses = lock(&self.inner.statuses);
+            let removed = statuses.remove(chat_id).is_some();
+            if removed {
+                let mut list: Vec<Session> = statuses.values().cloned().collect();
+                list.sort_by(|a, b| a.chat_id.cmp(&b.chat_id));
+                self.inner.sessions_tx.send_replace(list);
+            }
+            removed
+        };
+        removed |= removed_status;
+        self.inner.journal.close(chat_id);
+        removed
+    }
+
     /// Subscribe to a chat's live event stream: returns the journal replay after
     /// `after_seq` plus a live receiver. Subscribe-then-replay ordering means overlap
     /// (dedupe by seq) rather than gaps.
@@ -238,6 +271,9 @@ impl SessionsEngine {
     ) -> Result<(Vec<JournaledEvent>, broadcast::Receiver<JournaledEvent>), EngineError> {
         let rx = {
             let mut hubs = lock(&self.inner.hubs);
+            // A completed stream with no receivers has no in-memory value: the
+            // journal remains the replay source for the next subscriber.
+            hubs.retain(|_, hub| hub.receiver_count() > 0);
             hubs.entry(chat_id.to_string())
                 .or_insert_with(|| broadcast::channel(1024).0)
                 .subscribe()
@@ -642,6 +678,7 @@ impl SessionsEngine {
                 result: None,
                 error: Some(note.into()),
                 session_id: None,
+                error_class: None,
             };
             self.inner.publish(&chat_id, &done);
             let stamped = handle.mark_abandoned_streams(note)?.len();
@@ -774,6 +811,32 @@ impl Inner {
         }
     }
 
+    /// Stamp the harness's context-window gauge onto the live session row.
+    ///
+    /// Deliberately does NOT mirror into the registry doc like
+    /// [`Self::set_status`] does: these frames arrive several times a turn,
+    /// and a doc write per frame would burn the oplog for a number that is
+    /// stale immediately and only the host can observe anyway. It rides the
+    /// local watch channel to this device's UI and stops there. No row is
+    /// CREATED for an unknown chat either — a gauge without a run is nothing
+    /// to show.
+    fn set_context_window(&self, chat_id: &str, used_tokens: u64, window_tokens: u64) {
+        let mut statuses = lock(&self.statuses);
+        let Some(entry) = statuses.get_mut(chat_id) else {
+            return;
+        };
+        if entry.context_used_tokens == Some(used_tokens)
+            && entry.context_window_tokens == Some(window_tokens)
+        {
+            return; // idempotent: unchanged frames must not wake every watcher
+        }
+        entry.context_used_tokens = Some(used_tokens);
+        entry.context_window_tokens = Some(window_tokens);
+        let mut list: Vec<Session> = statuses.values().cloned().collect();
+        list.sort_by(|a, b| a.chat_id.cmp(&b.chat_id));
+        self.sessions_tx.send_replace(list);
+    }
+
     fn set_status(&self, chat_id: &str, status: SessionStatus, fresh_start: bool) {
         let now = Utc::now();
         let session = {
@@ -786,6 +849,8 @@ impl Inner {
                     status,
                     started_at: None,
                     updated_at: now,
+                    context_used_tokens: None,
+                    context_window_tokens: None,
                 });
             // `started_at` is the elapsed-timer base and must only ever mean
             // "this turn". Entering Working from a settled state always
@@ -934,6 +999,16 @@ impl Inner {
         if runs.get(chat_id).is_some_and(|h| h.run_id == run_id) {
             runs.remove(chat_id);
         }
+        drop(runs);
+        // With no live subscriber, the journal is sufficient for replay and
+        // retaining the broadcast ring only grows RSS across chats and turns.
+        let mut hubs = lock(&self.hubs);
+        if hubs
+            .get(chat_id)
+            .is_some_and(|hub| hub.receiver_count() == 0)
+        {
+            hubs.remove(chat_id);
+        }
     }
 }
 
@@ -1080,6 +1155,10 @@ async fn drive_run(
     let mut stream = match harness.run(request, controls).await {
         Ok(stream) => stream,
         Err(err) => {
+            // Broker admission and spawn failures land here rather than in the
+            // event stream, so they are classified on this side — an expired
+            // credential surfacing as a spawn failure is still rotatable.
+            let error_class = Some(err.provider_error_class());
             let message = err.to_string();
             inner.publish(
                 &chat_id,
@@ -1094,6 +1173,7 @@ async fn drive_run(
                     result: None,
                     error: Some(message),
                     session_id: None,
+                    error_class,
                 },
             );
             inner.remove_run(&chat_id, &run_id);
@@ -1205,6 +1285,7 @@ async fn drive_run(
                 result: None,
                 error: None,
                 session_id: None,
+                error_class: None,
             },
             _ = live_heartbeat.tick() => {
                 inner.touch_session(&chat_id);
@@ -1241,12 +1322,18 @@ async fn drive_run(
                     result: None,
                     error: Some(err.to_string()),
                     session_id: None,
+                    // Mid-stream transport/provider failure: classify so an
+                    // expired or rate-limited credential can rotate. (The
+                    // parked-death arm above breaks clean and never reaches
+                    // here — rotation must not replay a finalized turn.)
+                    error_class: Some(err.provider_error_class()),
                 },
                 None if interrupted => AgentEvent::Done {
                     status: DoneStatus::Interrupted,
                     result: None,
                     error: None,
                     session_id: None,
+                    error_class: None,
                 },
                 // Stream end while PARKED idle: a per-turn adapter closing
                 // after its final Done — a clean end, not a crash (the turn
@@ -1258,6 +1345,7 @@ async fn drive_run(
                     result: None,
                     error: Some("harness stream ended without Done".into()),
                     session_id: None,
+                    error_class: None,
                 },
             },
             _ = tokio::time::sleep_until(flush_at), if dirty => {
@@ -1341,6 +1429,19 @@ async fn drive_run(
         // never resume the run. Dropped BEFORE the parked gate below: letting
         // it un-park the session and then dropping it would disarm the idle
         // reaper with no turn running (a leaked child no reap ever ends).
+        // The context gauge rides the session row and never reaches the
+        // transcript, so it settles here — before the parked gate below. The
+        // frames keep arriving after a turn completes (the ACP child goes on
+        // forwarding `session/update`), and that is exactly when the number
+        // matters most: it is what the NEXT prompt will be charged against.
+        if let AgentEvent::ContextWindow {
+            used_tokens,
+            window_tokens,
+        } = &event
+        {
+            inner.set_context_window(&chat_id, *used_tokens, *window_tokens);
+            continue;
+        }
         if let AgentEvent::InputRequested { request_id, .. } = &event {
             let pending = lock(&inner.runs)
                 .get(&chat_id)
@@ -1740,5 +1841,76 @@ async fn drive_run(
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeron_proto::SandboxLevel;
+
+    #[test]
+    fn forgetting_a_deleted_chat_releases_session_state_but_keeps_journal_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Arc::new(RunJournal::open(dir.path()).unwrap());
+        let sessions = SessionsEngine::new(
+            "device-a".into(),
+            journal.clone(),
+            Arc::new(HarnessRegistry::new()),
+        );
+        let chat_id = "deleted-chat";
+        let now = Utc::now();
+
+        journal
+            .append(
+                chat_id,
+                &AgentEvent::TextDelta {
+                    text: "kept".into(),
+                },
+            )
+            .unwrap();
+        lock(&sessions.inner.hubs).insert(chat_id.into(), broadcast::channel(8).0);
+        lock(&sessions.inner.statuses).insert(
+            chat_id.into(),
+            Session {
+                chat_id: chat_id.into(),
+                device_id: "device-a".into(),
+                status: SessionStatus::Idle,
+                started_at: None,
+                updated_at: now,
+                context_used_tokens: None,
+                context_window_tokens: None,
+            },
+        );
+        lock(&sessions.inner.last_requests).insert(
+            chat_id.into(),
+            RunRequest {
+                prompt: "retained request".into(),
+                harness: Some(HarnessId::Mock),
+                model: None,
+                reasoning: None,
+                model_options: serde_json::Map::new(),
+                cwd: "/tmp".into(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                auto_approve: true,
+                resume: None,
+                attachments: Vec::new(),
+            },
+        );
+        lock(&sessions.inner.harness_sessions).insert(
+            chat_id.into(),
+            HarnessSessionRef {
+                session_id: "session-1".into(),
+                cwd: "/tmp".into(),
+            },
+        );
+
+        assert!(sessions.forget_chat(chat_id));
+        assert!(!lock(&sessions.inner.hubs).contains_key(chat_id));
+        assert!(!lock(&sessions.inner.statuses).contains_key(chat_id));
+        assert!(!lock(&sessions.inner.last_requests).contains_key(chat_id));
+        assert!(!lock(&sessions.inner.harness_sessions).contains_key(chat_id));
+        assert!(journal.replay(chat_id, 0).unwrap().len() == 1);
+        assert!(sessions.watch_sessions().borrow().is_empty());
     }
 }

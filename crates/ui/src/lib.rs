@@ -16,9 +16,11 @@ pub mod app_menus;
 pub mod appearance;
 pub mod attachments;
 pub mod changes;
+pub mod company;
 pub mod composer;
 pub mod edge_fade;
 pub mod frost;
+pub mod gauge;
 pub mod history;
 pub mod icons;
 pub mod loaders;
@@ -231,7 +233,7 @@ fn open_main_window(state: gpui::Entity<state::AppState>, boot: EngineBootConfig
             // — if these two ever disagree, vibrancy dies on the first theme
             // change and never comes back.
             window_background: theme::Theme::of(cx).window_background_appearance(),
-            app_id: Some("zeron".into()),
+            app_id: Some("company-os-desktop".into()),
             ..Default::default()
         },
         move |window, cx| {

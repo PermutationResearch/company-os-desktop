@@ -13,4 +13,5 @@
 
 pub mod emulator;
 pub mod panel;
+pub mod splits;
 pub mod view;

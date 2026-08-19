@@ -67,6 +67,7 @@ fn done(status: DoneStatus) -> AgentEvent {
         result: None,
         error: None,
         session_id: Some("hs-sq".into()),
+        error_class: None,
     }
 }
 

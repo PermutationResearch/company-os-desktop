@@ -5,6 +5,16 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HarnessId {
+    /// Company OS' governed ACP boundary. The desktop is a viewport; Company
+    /// OS remains authoritative for principals, permissions, work and proof.
+    CompanyOs,
+    /// OpenRouter's OpenAI-compatible API. Explicitly opt-in and configured
+    /// through `OPENROUTER_API_KEY`; direct provider runs never become
+    /// Company OS business truth.
+    OpenRouter,
+    /// A user-selected local OpenAI-compatible endpoint (Ollama, LM Studio,
+    /// vLLM, or another `/v1` server), configured with `ZERON_LOCAL_BASE_URL`.
+    Local,
     ClaudeCode,
     Codex,
     Cursor,
@@ -14,6 +24,8 @@ pub enum HarnessId {
     Hermes,
     /// The pi coding agent (pi.dev), driven over ACP via the `pi-acp` adapter.
     Pi,
+    /// Oh My Pi (omp.sh), driven through its native `omp acp` server.
+    Omp,
     /// Test harness; never shown in production pickers.
     Mock,
 }
@@ -147,6 +159,10 @@ pub enum ToolCall {
     ApplyPatch {
         #[serde(skip_serializing_if = "Option::is_none")]
         path: Option<String>,
+        /// Every affected file when a patch payload spans multiple paths.
+        /// Additive/defaulted so older stored tool calls remain readable.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paths: Vec<String>,
     },
     Search {
         pattern: String,
@@ -173,6 +189,28 @@ pub enum ToolCall {
         tool: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         input: Option<serde_json::Value>,
+    },
+    /// A SUBAGENT dispatch: the agent handing a slice of work to a nested
+    /// agent that runs its own tool loop (Claude's `Task`, cursor-agent's
+    /// subagent task, and the same shape under the other ACP adapters).
+    ///
+    /// Typed rather than left as [`Self::Unknown`] because zeron counts the
+    /// ones still running and shows what each is working on — a predicate
+    /// that must not be a string match on a display label. `prompt` is the
+    /// full delegated brief and is STRIPPED by the render-parts policy like
+    /// every other tool payload ([`zeron_doc::sanitize_tool_call`]); the
+    /// description and agent type are labels and survive into the doc.
+    #[serde(rename_all = "camelCase")]
+    Task {
+        /// One-line statement of the delegated work.
+        description: String,
+        /// The named agent persona, when the harness has one ("Explore",
+        /// "general-purpose", …).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_type: Option<String>,
+        /// Full brief; STRIPPED by the render-parts policy before the doc.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
     },
     Unknown {
         name: String,
@@ -238,6 +276,22 @@ pub enum DoneStatus {
     Errored,
 }
 
+/// Why a provider turn failed, when the failure is one the credential-pool
+/// engine can act on. Classified from the adapter's JSON-RPC error (code +
+/// message patterns — no HTTP status exists on this wire), so it is a best
+/// effort: anything unrecognized is `Other` and never triggers rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProviderErrorClass {
+    /// 429-shaped: rate limit / usage limit / overloaded.
+    RateLimit,
+    /// 402-shaped: billing, quota, or credit exhaustion.
+    Billing,
+    /// 401-shaped: expired or invalid credential.
+    AuthExpired,
+    Other,
+}
+
 /// The normalized streaming event every harness emits.
 ///
 /// Mirrors zeron's `AgentEvent` tagged enum.
@@ -289,6 +343,23 @@ pub enum AgentEvent {
         input_tokens: u64,
         output_tokens: u64,
     },
+    /// The agent's CONTEXT-WINDOW occupancy — ACP `usage_update`'s
+    /// `used`/`size`: how much of the model's window the prompt it is
+    /// currently carrying takes up.
+    ///
+    /// Deliberately NOT [`Self::Usage`]. Those are per-turn input/output
+    /// tokens feeding rate-limit probes; these are a gauge of one number that
+    /// grows across a session and resets on compaction. The two were the same
+    /// shape on the wire, so the mapping was dropped entirely rather than get
+    /// it wrong — this event is that mapping, done separately.
+    ///
+    /// Live only, never persisted: it describes the prompt at this instant,
+    /// which is already stale by the next turn.
+    #[serde(rename_all = "camelCase")]
+    ContextWindow {
+        used_tokens: u64,
+        window_tokens: u64,
+    },
     /// The agent advertised (or changed) its slash-command set — ACP
     /// `available_commands_update`. The engine caches the latest list per
     /// harness for the composer's `/` popup; never persisted to docs.
@@ -319,6 +390,11 @@ pub enum AgentEvent {
         result: Option<String>,
         error: Option<String>,
         session_id: Option<String>,
+        /// Set only when `status` is `Errored` and the failure classified as
+        /// actionable (rate limit / billing / auth). Drives credential-pool
+        /// rotation; additive and defaulted so journaled events replay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_class: Option<ProviderErrorClass>,
     },
 }
 
@@ -336,6 +412,19 @@ mod tests {
         };
         let json = serde_json::to_string(&ev).unwrap();
         assert_eq!(serde_json::from_str::<AgentEvent>(&json).unwrap(), ev);
+    }
+
+    #[test]
+    fn old_apply_patch_calls_default_the_additive_paths_list() {
+        let old = r#"{"kind":"applyPatch","path":null}"#;
+        let call: ToolCall = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            call,
+            ToolCall::ApplyPatch {
+                path: None,
+                paths: Vec::new(),
+            }
+        );
     }
 
     #[test]
@@ -358,10 +447,46 @@ mod tests {
     }
 
     #[test]
+    fn task_calls_round_trip_and_keep_their_labels_optional() {
+        let call = ToolCall::Task {
+            description: "Audit the migration set".into(),
+            subagent_type: Some("Explore".into()),
+            prompt: Some("read every migration".into()),
+        };
+        let json = serde_json::to_value(&call).unwrap();
+        assert_eq!(json["kind"], "task");
+        assert_eq!(json["subagentType"], "Explore");
+        assert_eq!(serde_json::from_value::<ToolCall>(json).unwrap(), call);
+        // A sanitized (doc-resident) task drops both optional fields entirely.
+        let bare = ToolCall::Task {
+            description: "Audit the migration set".into(),
+            subagent_type: None,
+            prompt: None,
+        };
+        let json = serde_json::to_value(&bare).unwrap();
+        assert!(json.get("subagentType").is_none());
+        assert!(json.get("prompt").is_none());
+        assert_eq!(serde_json::from_value::<ToolCall>(json).unwrap(), bare);
+    }
+
+    #[test]
     fn harness_id_uses_kebab_case() {
         assert_eq!(
             serde_json::to_string(&HarnessId::ClaudeCode).unwrap(),
             "\"claude-code\""
         );
+        assert_eq!(
+            serde_json::to_string(&HarnessId::CompanyOs).unwrap(),
+            "\"company-os\""
+        );
+        assert_eq!(
+            serde_json::to_string(&HarnessId::OpenRouter).unwrap(),
+            "\"open-router\""
+        );
+        assert_eq!(
+            serde_json::to_string(&HarnessId::Local).unwrap(),
+            "\"local\""
+        );
+        assert_eq!(serde_json::to_string(&HarnessId::Omp).unwrap(), "\"omp\"");
     }
 }

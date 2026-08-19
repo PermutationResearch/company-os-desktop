@@ -7,6 +7,8 @@ publish.workspace = true
 
 [dependencies]
 zeron-proto.workspace = true
+company-os-viewport.workspace = true
+reqwest.workspace = true
 base64 = "0.22"
 tokio.workspace = true
 tokio-util.workspace = true
@@ -15,6 +17,7 @@ futures.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+rusqlite.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

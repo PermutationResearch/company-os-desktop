@@ -2911,7 +2911,7 @@ impl Render for Changes {
                 } else if message.contains("unknown method") {
                     (
                         SharedString::from(
-                            "This chat's device is running an older Zeron — update it to view branch and turn diffs",
+                            "This task's device is running an older Company OS Desktop — update it to view proposed changes",
                         ),
                         false,
                     )

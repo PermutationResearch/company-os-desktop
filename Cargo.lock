@@ -731,8 +731,7 @@ dependencies = [
 [[package]]
 name = "block"
 version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d8c1fef690941d3e7788d328517591fecc684c084084702d6ff1641e993699a"
+source = "git+https://github.com/Dicklesworthstone/rust-block?rev=b39ae859d1ee8e8cb5eef6a516471f1578d26b96#b39ae859d1ee8e8cb5eef6a516471f1578d26b96"
 
 [[package]]
 name = "block-buffer"
@@ -1144,6 +1143,36 @@ name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
+
+[[package]]
+name = "company-os-desktop"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "mimalloc",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zeron-engine",
+ "zeron-rpc",
+ "zeron-ui",
+ "zeron-update",
+]
+
+[[package]]
+name = "company-os-viewport"
+version = "0.2.1"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zeron-proto",
+]
 
 [[package]]
 name = "compression-codecs"
@@ -5120,8 +5149,7 @@ dependencies = [
 [[package]]
 name = "proc-macro-error-attr2"
 version = "2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96de42df36bb9bba5542fe9f1a054b8cc87e172759a1868aa05c1f3acc89dfc5"
+source = "git+https://github.com/getresq/proc-macro-error-2?rev=220ebfa80473b594de826e440141aaf7fa7a725e#220ebfa80473b594de826e440141aaf7fa7a725e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5130,8 +5158,7 @@ dependencies = [
 [[package]]
 name = "proc-macro-error2"
 version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11ec05c52be0a07b08061f7dd003e7d7092e0472bc731b4af7bb1ef876109802"
+source = "git+https://github.com/getresq/proc-macro-error-2?rev=220ebfa80473b594de826e440141aaf7fa7a725e#220ebfa80473b594de826e440141aaf7fa7a725e"
 dependencies = [
  "proc-macro-error-attr2",
  "proc-macro2",
@@ -9097,25 +9124,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zeron"
-version = "0.2.1"
-dependencies = [
- "anyhow",
- "clap",
- "libc",
- "mimalloc",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "zeron-engine",
- "zeron-rpc",
- "zeron-ui",
- "zeron-update",
-]
-
-[[package]]
 name = "zeron-doc"
 version = "0.2.1"
 dependencies = [
@@ -9137,11 +9145,13 @@ dependencies = [
  "async-trait",
  "base64",
  "chrono",
+ "company-os-viewport",
  "futures",
  "gethostname",
  "ignore",
  "libc",
  "loro",
+ "mach2",
  "notify",
  "portable-pty",
  "reqwest",
@@ -9171,8 +9181,11 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64",
+ "company-os-viewport",
  "futures",
  "libc",
+ "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -9278,6 +9291,7 @@ dependencies = [
  "async-trait",
  "base64",
  "chrono",
+ "company-os-viewport",
  "futures",
  "gpui",
  "gpui_platform",
