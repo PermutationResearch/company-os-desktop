@@ -1118,7 +1118,54 @@ pub struct AgentsPage {
     save_notice: Option<SharedString>,
     save_error: Option<SharedString>,
     save_task: Option<Task<()>>,
+    /// The create form is open (mutually exclusive with `selected`).
+    creating: bool,
+    name_input: Entity<ComposerInput>,
+    /// Delete asks twice: the first click arms, the second calls Company OS.
+    delete_armed: bool,
 }
+
+/// Quick-fill presets for the create form: name, title, persona briefing.
+/// Purely local seeds for the inputs — the governed create route remains the
+/// only way a row comes to exist. (Server-side templates over
+/// `agent_definitions` need an HTTP listing route first.)
+const ROSTER_PRESETS: &[(&str, &str, &str)] = &[
+    (
+        "agt_builder",
+        "Agent Builder",
+        "Builds your agents with you, then keeps making them better.",
+    ),
+    (
+        "berdy",
+        "Hand-off Helper",
+        "Helps you with your work, and takes on the work you'd rather hand off.",
+    ),
+    (
+        "builder",
+        "Practical Partner",
+        "You are Builder, a practical partner for implementing product work. Help the user thoughtfully and directly.",
+    ),
+    (
+        "choosey",
+        "Decision Sharpener",
+        "Makes choices clearer without making them for you. Use it to stop going in circles.",
+    ),
+    (
+        "copycat",
+        "Writing Voice",
+        "Helps you write without sounding like it helped you write. Learns your style over time.",
+    ),
+    (
+        "generalist",
+        "Flexible Collaborator",
+        "You are Generalist, a flexible collaborator for a little of everything. Help the user thoughtfully and directly.",
+    ),
+    (
+        "pushback",
+        "Critical Eye",
+        "The critical eye you need to make things better. Hand it your draft or add it to a chat.",
+    ),
+];
 
 impl AgentsPage {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
@@ -1127,6 +1174,9 @@ impl AgentsPage {
             cx.new(|cx| ComposerInput::new("Persona briefing — who is this agent?", cx));
         let budget_input =
             cx.new(|cx| ComposerInput::new("Monthly budget in USD, empty = none", cx));
+        let name_input = cx.new(|cx| {
+            ComposerInput::new("Immutable name — letters, digits, underscore, hyphen", cx)
+        });
         let mut page = Self {
             state,
             agents: None,
@@ -1143,6 +1193,9 @@ impl AgentsPage {
             save_notice: None,
             save_error: None,
             save_task: None,
+            creating: false,
+            name_input,
+            delete_armed: false,
         };
         page.load(cx);
         page
@@ -1184,6 +1237,8 @@ impl AgentsPage {
         self.reports_open = false;
         self.save_notice = None;
         self.save_error = None;
+        self.creating = false;
+        self.delete_armed = false;
         cx.notify();
     }
 
@@ -1192,7 +1247,157 @@ impl AgentsPage {
         self.reports_open = false;
         self.save_notice = None;
         self.save_error = None;
+        self.creating = false;
+        self.delete_armed = false;
         cx.notify();
+    }
+
+    fn open_create(&mut self, cx: &mut Context<Self>) {
+        self.selected = None;
+        self.creating = true;
+        self.delete_armed = false;
+        self.save_notice = None;
+        self.save_error = None;
+        self.name_input
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.title_input
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.briefing_input
+            .update(cx, |input, cx| input.set_text("", cx));
+        cx.notify();
+    }
+
+    fn apply_preset(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some((name, title, briefing)) = ROSTER_PRESETS.get(index).copied() else {
+            return;
+        };
+        self.name_input
+            .update(cx, |input, cx| input.set_text(name, cx));
+        self.title_input
+            .update(cx, |input, cx| input.set_text(title, cx));
+        self.briefing_input
+            .update(cx, |input, cx| input.set_text(briefing, cx));
+        cx.notify();
+    }
+
+    fn create(&mut self, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        let name = self.name_input.read(cx).text().trim().to_owned();
+        if name.is_empty() {
+            self.save_error = Some("The agent needs a name.".into());
+            cx.notify();
+            return;
+        }
+        let title = self.title_input.read(cx).text().trim().to_owned();
+        let briefing = self.briefing_input.read(cx).text().trim_end().to_owned();
+        let mut params = serde_json::Map::new();
+        params.insert("name".into(), serde_json::Value::String(name));
+        if !title.is_empty() {
+            params.insert("title".into(), serde_json::Value::String(title));
+        }
+        if !briefing.trim().is_empty() {
+            params.insert("briefing".into(), serde_json::Value::String(briefing));
+        }
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.save_error = Some("Company OS engine is not connected".into());
+            cx.notify();
+            return;
+        };
+        self.saving = true;
+        self.save_error = None;
+        self.save_notice = None;
+        cx.notify();
+        self.save_task = Some(cx.spawn(async move |this, cx| {
+            let reply = engine
+                .client()
+                .call(
+                    methods::CREATE_COMPANY_AGENT,
+                    serde_json::Value::Object(params),
+                )
+                .await;
+            this.update(cx, |page, cx| {
+                page.saving = false;
+                match reply.map_err(|error| error.to_string()).and_then(|value| {
+                    serde_json::from_value::<CompanyAgentProjection>(value)
+                        .map_err(|error| error.to_string())
+                }) {
+                    Ok(created) => {
+                        let created_id = created.agent_id.clone();
+                        if let Some(roster) = page.agents.as_mut() {
+                            roster.agents.push(created);
+                        }
+                        page.creating = false;
+                        page.select_agent(created_id, cx);
+                        page.save_notice = Some(
+                            "Created — Company OS recorded a company_agent_created receipt.".into(),
+                        );
+                    }
+                    Err(error) => {
+                        page.save_error = Some(SharedString::from(error));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn delete(&mut self, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        if !self.delete_armed {
+            self.delete_armed = true;
+            self.save_error = None;
+            self.save_notice = None;
+            cx.notify();
+            return;
+        }
+        let Some(agent) = self.selected_agent() else {
+            return;
+        };
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.save_error = Some("Company OS engine is not connected".into());
+            cx.notify();
+            return;
+        };
+        self.saving = true;
+        self.save_error = None;
+        self.save_notice = None;
+        cx.notify();
+        let agent_id = agent.agent_id.clone();
+        let agent_name = agent.name.clone();
+        self.save_task = Some(cx.spawn(async move |this, cx| {
+            let reply = engine
+                .client()
+                .call(
+                    methods::DELETE_COMPANY_AGENT,
+                    serde_json::json!({ "agentId": agent_id }),
+                )
+                .await;
+            this.update(cx, |page, cx| {
+                page.saving = false;
+                page.delete_armed = false;
+                match reply {
+                    Ok(_) => {
+                        if let Some(roster) = page.agents.as_mut() {
+                            roster.agents.retain(|slot| slot.agent_id != agent_id);
+                        }
+                        page.selected = None;
+                        page.save_notice = Some(SharedString::from(format!(
+                            "Deleted {agent_name} — Company OS recorded a company_agent_deleted receipt."
+                        )));
+                    }
+                    Err(error) => {
+                        page.save_error = Some(SharedString::from(error.to_string()));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     /// Build the PATCH params from the drafts, containing only fields that
@@ -1750,6 +1955,146 @@ impl AgentsPage {
                         )
                     }),
             )
+            .child(
+                div()
+                    .mt(px(10.0))
+                    .pt(px(12.0))
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .id("company-agent-delete")
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded(px(7.0))
+                            .bg(theme
+                                .danger
+                                .opacity(if self.delete_armed { 0.3 } else { 0.12 }))
+                            .text_color(theme.danger)
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .on_click(cx.listener(|this, _, _, cx| this.delete(cx)))
+                            .child(if self.delete_armed {
+                                "Click again to delete permanently"
+                            } else {
+                                "Delete agent"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_faint)
+                            .child(
+                                "Deleting crosses the governed route; the last active owner or \
+                                 admin is refused.",
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_create(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::of(cx).clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .id("company-agents-create-back")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted)
+                    .hover(|style| style.text_color(theme.text))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_editor(cx)))
+                    .child("← All agents"),
+            )
+            .child(
+                div()
+                    .text_size(px(16.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.text)
+                    .child("New agent"),
+            )
+            .child(Self::field_label(&theme, "Start from a preset (optional)"))
+            .child(
+                div().flex().flex_wrap().gap(px(6.0)).children(
+                    ROSTER_PRESETS
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (name, _, _))| {
+                            let solid = gpui::hsla(agent_hue(name), 0.5, 0.55, 1.0);
+                            div()
+                                .id(SharedString::from(format!("agent-preset-{name}")))
+                                .px(px(9.0))
+                                .py(px(5.0))
+                                .rounded(px(7.0))
+                                .bg(solid.opacity(0.15))
+                                .text_color(solid)
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.apply_preset(index, cx)),
+                                )
+                                .child(SharedString::from((*name).to_owned()))
+                        }),
+                ),
+            )
+            .child(Self::field_label(&theme, "Name (immutable identifier)"))
+            .child(
+                div()
+                    .h(px(36.0))
+                    .w(px(320.0))
+                    .child(self.name_input.clone()),
+            )
+            .child(Self::field_label(&theme, "Title"))
+            .child(div().h(px(36.0)).child(self.title_input.clone()))
+            .child(Self::field_label(&theme, "Persona briefing"))
+            .child(
+                div()
+                    .h(px(180.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(self.briefing_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .id("company-agent-create")
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded(px(7.0))
+                            .bg(theme.accent.opacity(0.18))
+                            .text_color(theme.accent)
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .on_click(cx.listener(|this, _, _, cx| this.create(cx)))
+                            .child(if self.saving {
+                                "Creating…"
+                            } else {
+                                "Create governed agent"
+                            }),
+                    )
+                    .when_some(self.save_error.clone(), |el, error| {
+                        el.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.danger)
+                                .child(error),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 }
@@ -1759,25 +2104,85 @@ impl Render for AgentsPage {
         let theme = Theme::of(cx).clone();
         let refresh = cx.listener(|this, _, _, cx| this.load(cx));
         let editing = self.selected_agent();
-        let body: AnyElement = if let Some(agent) = editing.as_ref() {
+        let body: AnyElement = if self.creating {
+            self.render_create(cx)
+        } else if let Some(agent) = editing.as_ref() {
             self.render_editor(agent, cx)
         } else {
             match (&self.agents, &self.error) {
-                (Some(roster), _) if roster.agents.is_empty() => div()
-                    .text_size(px(12.0))
-                    .text_color(theme.text_faint)
-                    .child("The Company OS roster is empty — agents created through Company OS will appear here.")
-                    .into_any_element(),
                 (Some(roster), _) => {
                     let cards: Vec<CompanyAgentProjection> = roster.agents.clone();
+                    let empty = cards.is_empty();
+                    let plus_card = div()
+                        .id("company-agent-new")
+                        .w(px(208.0))
+                        .min_h(px(180.0))
+                        .p(px(14.0))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.glass_hover()))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_create(cx)))
+                        .child(
+                            div()
+                                .text_size(px(28.0))
+                                .text_color(theme.text_faint)
+                                .child("+"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_muted)
+                                .child("New agent"),
+                        );
                     div()
                         .flex()
-                        .flex_wrap()
-                        .gap(px(14.0))
-                        .children(
-                            cards
-                                .iter()
-                                .map(|agent| Self::render_card(agent, &theme, cx)),
+                        .flex_col()
+                        .gap(px(12.0))
+                        .when_some(self.save_notice.clone(), |el, notice| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.success)
+                                    .child(notice),
+                            )
+                        })
+                        .when_some(self.save_error.clone(), |el, error| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.danger)
+                                    .child(error),
+                            )
+                        })
+                        .when(empty, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_faint)
+                                    .child(
+                                        "The Company OS roster is empty — create the first agent \
+                                         to get started.",
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(14.0))
+                                .child(plus_card)
+                                .children(
+                                    cards
+                                        .iter()
+                                        .map(|agent| Self::render_card(agent, &theme, cx)),
+                                ),
                         )
                         .into_any_element()
                 }

@@ -86,6 +86,14 @@ pub mod methods {
     /// receipt is recorded in the same transaction). Returns the fresh
     /// roster projection for that agent.
     pub const PATCH_COMPANY_AGENT: &str = "PatchCompanyAgent";
+    /// Create one workforce agent through the governed Company OS POST route
+    /// (owner/admin enforced server-side; `company_agent_created` receipt in
+    /// the same transaction). Returns the new agent's roster projection.
+    pub const CREATE_COMPANY_AGENT: &str = "CreateCompanyAgent";
+    /// Delete one workforce agent through the governed Company OS DELETE
+    /// route (owner/admin enforced; the last active owner/admin is refused;
+    /// `company_agent_deleted` receipt in the same transaction).
+    pub const DELETE_COMPANY_AGENT: &str = "DeleteCompanyAgent";
     /// Read the bounded native memory watchdog projection.
     pub const READ_MEMORY_HEALTH: &str = "ReadMemoryHealth";
     pub const LIST_HARNESSES: &str = "ListHarnesses";

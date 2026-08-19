@@ -147,6 +147,65 @@ struct PatchAgentParams {
     reports_to: Option<Option<String>>,
 }
 
+/// A new roster agent. `name` is the immutable identifier (server rule:
+/// 1–128 chars of letters/digits/underscore/hyphen, mirrored here to fail
+/// fast); role defaults to the server's "worker" when omitted.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateAgentParams {
+    name: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    briefing: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteAgentParams {
+    agent_id: String,
+}
+
+/// Mirror of the server's `valid_agent_name` so a bad name fails in the app
+/// instead of as a round-trip 400.
+fn valid_roster_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Reduce a non-success roster mutation response to the operator-facing
+/// message: 403 becomes the authority sentence, other failures carry the
+/// server's sanitized `error` detail when present.
+fn mutation_failure(status: reqwest::StatusCode, text: &str) -> Option<String> {
+    if status.as_u16() == 403 {
+        return Some(
+            "Company OS refused the edit: active owner or admin authority required".to_owned(),
+        );
+    }
+    if status.is_success() {
+        return None;
+    }
+    let detail = serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(Value::as_str)
+                .map(sanitize_public_text)
+        })
+        .unwrap_or_default();
+    Some(if detail.is_empty() {
+        format!("Company OS returned HTTP {}", status.as_u16())
+    } else {
+        format!("Company OS returned HTTP {}: {detail}", status.as_u16())
+    })
+}
+
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FollowUpParams {
@@ -476,26 +535,8 @@ impl CompanySurfacesClient {
             .map_err(|error| error.to_string())?;
         let status = response.status();
         let text = response.text().await.map_err(|error| error.to_string())?;
-        if status.as_u16() == 403 {
-            return Err(
-                "Company OS refused the edit: active owner or admin authority required".into(),
-            );
-        }
-        if !status.is_success() {
-            let detail = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|value| {
-                    value
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .map(sanitize_public_text)
-                })
-                .unwrap_or_default();
-            return Err(if detail.is_empty() {
-                format!("Company OS returned HTTP {}", status.as_u16())
-            } else {
-                format!("Company OS returned HTTP {}: {detail}", status.as_u16())
-            });
+        if let Some(failure) = mutation_failure(status, &text) {
+            return Err(failure);
         }
         let value: Value = serde_json::from_str(&text)
             .map_err(|error| format!("invalid Company OS JSON: {error}"))?;
@@ -503,6 +544,81 @@ impl CompanySurfacesClient {
             .get("agent")
             .and_then(|row| parse_agent_row(row, &self.config.company_id))
             .ok_or_else(|| "Company OS did not return the updated agent".to_owned())
+    }
+
+    async fn create_agent(
+        &self,
+        params: &CreateAgentParams,
+    ) -> Result<CompanyAgentProjection, String> {
+        let name = params.name.trim();
+        if !valid_roster_name(name) {
+            return Err(
+                "name must be 1–128 characters: letters, digits, underscore, hyphen only".into(),
+            );
+        }
+        let mut body = serde_json::Map::new();
+        body.insert("name".into(), Value::String(name.to_owned()));
+        if let Some(title) = params
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            body.insert("title".into(), Value::String(title.to_owned()));
+        }
+        if let Some(briefing) = params
+            .briefing
+            .as_deref()
+            .map(str::trim_end)
+            .filter(|b| !b.trim().is_empty())
+        {
+            body.insert("briefing".into(), Value::String(briefing.to_owned()));
+        }
+        if let Some(role) = params
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
+            body.insert("role".into(), Value::String(role.to_owned()));
+        }
+        let response = self
+            .auth(
+                self.http
+                    .post(self.url("agents"))
+                    .header("content-type", "application/json")
+                    .json(&Value::Object(body)),
+            )
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        let text = response.text().await.map_err(|error| error.to_string())?;
+        if let Some(failure) = mutation_failure(status, &text) {
+            return Err(failure);
+        }
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|error| format!("invalid Company OS JSON: {error}"))?;
+        value
+            .get("agent")
+            .and_then(|row| parse_agent_row(row, &self.config.company_id))
+            .ok_or_else(|| "Company OS did not return the created agent".to_owned())
+    }
+
+    async fn delete_agent(&self, params: &DeleteAgentParams) -> Result<Value, String> {
+        let agent_id = uuid::Uuid::parse_str(params.agent_id.trim())
+            .map_err(|_| "agent id is not a Company OS agent UUID".to_owned())?;
+        let response = self
+            .auth(self.http.delete(self.url(&format!("agents/{agent_id}"))))
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        let text = response.text().await.map_err(|error| error.to_string())?;
+        if let Some(failure) = mutation_failure(status, &text) {
+            return Err(failure);
+        }
+        Ok(serde_json::json!({ "deleted": true, "agentId": agent_id.to_string() }))
     }
 
     async fn activity_value(&self, chat_id: Option<&str>, limit: usize) -> Result<Value, String> {
@@ -954,6 +1070,8 @@ impl CompanySurfacesRpc {
                 | methods::ACCEPT_COMPANY_FOLLOW_UP
                 | methods::READ_COMPANY_AGENTS
                 | methods::PATCH_COMPANY_AGENT
+                | methods::CREATE_COMPANY_AGENT
+                | methods::DELETE_COMPANY_AGENT
         )
     }
 }
@@ -1017,6 +1135,26 @@ impl RpcService for CompanySurfacesRpc {
                 RpcReply::value(
                     &client
                         .patch_agent(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::CREATE_COMPANY_AGENT => {
+                let params: CreateAgentParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .create_agent(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::DELETE_COMPANY_AGENT => {
+                let params: DeleteAgentParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .delete_agent(&params)
                         .await
                         .map_err(RpcError::Failed)?,
                 )
@@ -1138,6 +1276,40 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(patch_agent_body(&unchanged).unwrap_err(), "nothing to save");
+    }
+
+    #[test]
+    fn roster_name_rule_mirrors_the_server() {
+        assert!(valid_roster_name("agt_builder"));
+        assert!(valid_roster_name("push-back2"));
+        assert!(!valid_roster_name(""));
+        assert!(!valid_roster_name("has space"));
+        assert!(!valid_roster_name("Agt. Builder"));
+        assert!(!valid_roster_name(&"x".repeat(129)));
+    }
+
+    #[test]
+    fn mutation_failures_map_to_operator_messages() {
+        use reqwest::StatusCode;
+        assert_eq!(mutation_failure(StatusCode::OK, ""), None);
+        assert_eq!(mutation_failure(StatusCode::CREATED, "{}"), None);
+        assert!(
+            mutation_failure(StatusCode::FORBIDDEN, "{}")
+                .unwrap()
+                .contains("owner or admin authority required")
+        );
+        assert_eq!(
+            mutation_failure(
+                StatusCode::CONFLICT,
+                r#"{"error":"agent name already exists in this company"}"#
+            )
+            .unwrap(),
+            "Company OS returned HTTP 409: agent name already exists in this company"
+        );
+        assert_eq!(
+            mutation_failure(StatusCode::INTERNAL_SERVER_ERROR, "not json").unwrap(),
+            "Company OS returned HTTP 500"
+        );
     }
 
     #[test]
