@@ -18,8 +18,8 @@ use company_os_viewport::{
     project_activity,
 };
 use gpui::{
-    AnyElement, Context, Entity, Render, SharedString, Subscription, Task, Window, div, prelude::*,
-    px,
+    AnyElement, Context, Entity, Render, SharedString, Subscription, Task, Window, div, img,
+    prelude::*, px,
 };
 use zeron_rpc::methods;
 
@@ -1125,6 +1125,93 @@ pub struct AgentsPage {
     delete_armed: bool,
 }
 
+/// Character art for the built-in roster, embedded in the binary and keyed by
+/// roster name (~35 KB each at 256 px). Purely cosmetic — an agent whose name
+/// matches gets its portrait; everyone else keeps the generated initials
+/// avatar. Uploaded per-agent avatars over blob_artifacts remain the durable
+/// follow-up once the server grows an avatar column.
+static AGENT_AVATARS: std::sync::LazyLock<
+    std::collections::HashMap<&'static str, std::sync::Arc<gpui::Image>>,
+> = std::sync::LazyLock::new(|| {
+    [
+        (
+            "agt_builder",
+            &include_bytes!("../assets/agents/agt_builder.png")[..],
+        ),
+        ("berdy", &include_bytes!("../assets/agents/berdy.png")[..]),
+        (
+            "builder",
+            &include_bytes!("../assets/agents/builder.png")[..],
+        ),
+        (
+            "choosey",
+            &include_bytes!("../assets/agents/choosey.png")[..],
+        ),
+        (
+            "copycat",
+            &include_bytes!("../assets/agents/copycat.png")[..],
+        ),
+        (
+            "generalist",
+            &include_bytes!("../assets/agents/generalist.png")[..],
+        ),
+        (
+            "pushback",
+            &include_bytes!("../assets/agents/pushback.png")[..],
+        ),
+    ]
+    .into_iter()
+    .map(|(name, bytes)| {
+        (
+            name,
+            std::sync::Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                bytes.to_vec(),
+            )),
+        )
+    })
+    .collect()
+});
+
+pub(crate) fn preset_avatar(name: &str) -> Option<std::sync::Arc<gpui::Image>> {
+    AGENT_AVATARS
+        .get(name.to_ascii_lowercase().as_str())
+        .cloned()
+}
+
+/// The roster avatar: the embedded portrait when the name has one, otherwise
+/// the deterministic initials disc. The portrait keeps its white product-shot
+/// ground so the crop stays uniform on both themes.
+fn avatar_element(name: &str, size: f32) -> AnyElement {
+    if let Some(image) = preset_avatar(name) {
+        return div()
+            .size(px(size))
+            .flex_none()
+            .rounded(px(size * 0.21))
+            .overflow_hidden()
+            .bg(gpui::hsla(0.0, 0.0, 1.0, 1.0))
+            .child(img(image).size_full().object_fit(gpui::ObjectFit::Cover))
+            .into_any_element();
+    }
+    let solid = gpui::hsla(agent_hue(name), 0.5, 0.55, 1.0);
+    div()
+        .size(px(size))
+        .flex_none()
+        .rounded_full()
+        .bg(solid.opacity(0.2))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .text_size(px(size * 0.32))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(solid)
+                .child(SharedString::from(agent_initials(name))),
+        )
+        .into_any_element()
+}
+
 /// Quick-fill presets for the create form: name, title, persona briefing.
 /// Purely local seeds for the inputs — the governed create route remains the
 /// only way a row comes to exist. (Server-side templates over
@@ -1571,7 +1658,6 @@ impl AgentsPage {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let solid = gpui::hsla(agent_hue(&agent.name), 0.5, 0.55, 1.0);
         let is_authority = matches!(agent.role.to_ascii_lowercase().as_str(), "owner" | "admin");
         let inactive = agent.status != "active";
         let subtitle = agent.title.clone().unwrap_or_else(|| agent.role.clone());
@@ -1599,22 +1685,7 @@ impl AgentsPage {
             .hover(|style| style.bg(theme.glass_hover()))
             .on_click(cx.listener(move |this, _, _, cx| this.select_agent(agent_id.clone(), cx)))
             .when(inactive, |el| el.opacity(0.6))
-            .child(
-                div()
-                    .size(px(56.0))
-                    .rounded_full()
-                    .bg(solid.opacity(0.2))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .text_size(px(18.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(solid)
-                            .child(SharedString::from(agent_initials(&agent.name))),
-                    ),
-            )
+            .child(avatar_element(&agent.name, 64.0))
             .child(
                 div()
                     .max_w_full()
@@ -1700,7 +1771,6 @@ impl AgentsPage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::of(cx).clone();
-        let solid = gpui::hsla(agent_hue(&agent.name), 0.5, 0.55, 1.0);
         let effective_status = self
             .status_draft
             .clone()
@@ -1821,22 +1891,7 @@ impl AgentsPage {
                     .flex()
                     .items_center()
                     .gap(px(12.0))
-                    .child(
-                        div()
-                            .size(px(56.0))
-                            .rounded_full()
-                            .bg(solid.opacity(0.2))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .text_size(px(18.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(solid)
-                                    .child(SharedString::from(agent_initials(&agent.name))),
-                            ),
-                    )
+                    .child(avatar_element(&agent.name, 72.0))
                     .child(
                         div()
                             .flex()
@@ -2831,6 +2886,21 @@ mod tests {
         read_local_workspace_document, read_local_workspace_document_after_error,
         resolve_workspace_link, source_location,
     };
+
+    #[test]
+    fn every_roster_preset_has_an_embedded_portrait() {
+        for (name, _, _) in super::ROSTER_PRESETS {
+            assert!(
+                super::preset_avatar(name).is_some(),
+                "missing embedded avatar for preset {name}"
+            );
+        }
+        assert!(
+            super::preset_avatar("BUILDER").is_some(),
+            "case-insensitive"
+        );
+        assert!(super::preset_avatar("someone_else").is_none());
+    }
 
     #[test]
     fn budget_dollars_round_trip() {
