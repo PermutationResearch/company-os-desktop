@@ -79,8 +79,13 @@ pub mod methods {
     /// Accept an advisory follow-up through Company OS' task/action route.
     pub const ACCEPT_COMPANY_FOLLOW_UP: &str = "AcceptCompanyFollowUp";
     /// Read the sanitized Company OS workforce roster (`company_agents`).
-    /// Read-only projection: adapter configs and budgets never cross.
+    /// Read-only projection: adapter configs never cross.
     pub const READ_COMPANY_AGENTS: &str = "ReadCompanyAgents";
+    /// Adjust one workforce agent through the governed Company OS PATCH route
+    /// (owner/admin authority enforced server-side; a `company_agent_updated`
+    /// receipt is recorded in the same transaction). Returns the fresh
+    /// roster projection for that agent.
+    pub const PATCH_COMPANY_AGENT: &str = "PatchCompanyAgent";
     /// Read the bounded native memory watchdog projection.
     pub const READ_MEMORY_HEALTH: &str = "ReadMemoryHealth";
     pub const LIST_HARNESSES: &str = "ListHarnesses";

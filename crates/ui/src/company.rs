@@ -1041,26 +1041,291 @@ pub(crate) fn briefing_one_liner(briefing: &str) -> Option<String> {
     Some(compact)
 }
 
-/// The read-only workforce gallery: one card per `company_agents` row. Purely
-/// a projection — creating or adjusting an agent stays behind the governed
-/// Company OS routes and lands in a later slice.
+/// Render the roster's monthly budget (cents) as the dollars text the editor
+/// seeds its input with. Whole dollars stay whole ("1200"); fractional cents
+/// keep two places ("1200.50").
+pub(crate) fn format_budget_dollars(cents: i64) -> String {
+    let dollars = cents / 100;
+    let remainder = (cents % 100).abs();
+    if remainder == 0 {
+        format!("{dollars}")
+    } else {
+        format!("{dollars}.{remainder:02}")
+    }
+}
+
+/// Parse the editor's dollars text back to cents. Empty means "no budget"
+/// (clears the field); anything else must be a non-negative amount with at
+/// most two decimal places — fail closed rather than guess.
+pub(crate) fn parse_budget_dollars(text: &str) -> Result<Option<i64>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let (whole, fraction) = match text.split_once('.') {
+        None => (text, ""),
+        Some(parts) => parts,
+    };
+    let valid_whole = !whole.is_empty() && whole.chars().all(|c| c.is_ascii_digit());
+    let valid_fraction = fraction.len() <= 2 && fraction.chars().all(|c| c.is_ascii_digit());
+    if !valid_whole || !valid_fraction {
+        return Err("budget must be a dollar amount like 1200 or 1200.50".to_owned());
+    }
+    let whole: i64 = whole
+        .parse()
+        .map_err(|_| "budget is too large".to_owned())?;
+    let mut fraction_cents: i64 = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse().unwrap_or(0)
+    };
+    if fraction.len() == 1 {
+        fraction_cents *= 10;
+    }
+    let cents = whole
+        .checked_mul(100)
+        .and_then(|cents| cents.checked_add(fraction_cents))
+        .ok_or_else(|| "budget is too large".to_owned())?;
+    if i32::try_from(cents).is_err() {
+        return Err("budget is too large".to_owned());
+    }
+    Ok(Some(cents))
+}
+
+/// The workforce gallery plus the governed editor: one card per
+/// `company_agents` row; selecting a card opens the editor, whose Save crosses
+/// Company OS' admission-checked PATCH route (owner/admin enforced
+/// server-side, `company_agent_updated` receipt recorded in the same
+/// transaction). The page never mutates local roster state on its own — it
+/// re-projects what Company OS returns.
 pub struct AgentsPage {
     state: Entity<AppState>,
     agents: Option<CompanyAgentsProjection>,
     error: Option<SharedString>,
     load_task: Option<Task<()>>,
+    /// The agent open in the editor (roster id), if any.
+    selected: Option<String>,
+    title_input: Entity<ComposerInput>,
+    briefing_input: Entity<ComposerInput>,
+    budget_input: Entity<ComposerInput>,
+    /// Status chip choice not yet saved; `None` keeps the server value.
+    status_draft: Option<String>,
+    /// Reports-to choice not yet saved; outer `None` keeps the server value,
+    /// `Some(None)` selects "no manager".
+    reports_draft: Option<Option<String>>,
+    reports_open: bool,
+    saving: bool,
+    save_notice: Option<SharedString>,
+    save_error: Option<SharedString>,
+    save_task: Option<Task<()>>,
 }
 
 impl AgentsPage {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let title_input = cx.new(|cx| ComposerInput::new("Job title", cx));
+        let briefing_input =
+            cx.new(|cx| ComposerInput::new("Persona briefing — who is this agent?", cx));
+        let budget_input =
+            cx.new(|cx| ComposerInput::new("Monthly budget in USD, empty = none", cx));
         let mut page = Self {
             state,
             agents: None,
             error: None,
             load_task: None,
+            selected: None,
+            title_input,
+            briefing_input,
+            budget_input,
+            status_draft: None,
+            reports_draft: None,
+            reports_open: false,
+            saving: false,
+            save_notice: None,
+            save_error: None,
+            save_task: None,
         };
         page.load(cx);
         page
+    }
+
+    fn selected_agent(&self) -> Option<CompanyAgentProjection> {
+        let selected = self.selected.as_deref()?;
+        self.agents
+            .as_ref()?
+            .agents
+            .iter()
+            .find(|agent| agent.agent_id == selected)
+            .cloned()
+    }
+
+    fn select_agent(&mut self, agent_id: String, cx: &mut Context<Self>) {
+        self.selected = Some(agent_id);
+        let Some(agent) = self.selected_agent() else {
+            self.selected = None;
+            return;
+        };
+        self.title_input.update(cx, |input, cx| {
+            input.set_text(agent.title.clone().unwrap_or_default(), cx)
+        });
+        self.briefing_input.update(cx, |input, cx| {
+            input.set_text(agent.briefing.clone().unwrap_or_default(), cx)
+        });
+        self.budget_input.update(cx, |input, cx| {
+            input.set_text(
+                agent
+                    .budget_monthly_cents
+                    .map(format_budget_dollars)
+                    .unwrap_or_default(),
+                cx,
+            )
+        });
+        self.status_draft = None;
+        self.reports_draft = None;
+        self.reports_open = false;
+        self.save_notice = None;
+        self.save_error = None;
+        cx.notify();
+    }
+
+    fn close_editor(&mut self, cx: &mut Context<Self>) {
+        self.selected = None;
+        self.reports_open = false;
+        self.save_notice = None;
+        self.save_error = None;
+        cx.notify();
+    }
+
+    /// Build the PATCH params from the drafts, containing only fields that
+    /// actually differ from the server projection. `agentId` is always
+    /// present; an otherwise-empty map means "nothing to save".
+    fn pending_patch(
+        &self,
+        agent: &CompanyAgentProjection,
+        cx: &Context<Self>,
+    ) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+        let mut params = serde_json::Map::new();
+        params.insert(
+            "agentId".into(),
+            serde_json::Value::String(agent.agent_id.clone()),
+        );
+        let title = self.title_input.read(cx).text().trim().to_owned();
+        if title != agent.title.clone().unwrap_or_default() {
+            params.insert(
+                "title".into(),
+                if title.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::String(title)
+                },
+            );
+        }
+        let briefing = self.briefing_input.read(cx).text().trim_end().to_owned();
+        if briefing != agent.briefing.clone().unwrap_or_default() {
+            params.insert(
+                "briefing".into(),
+                if briefing.trim().is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::String(briefing)
+                },
+            );
+        }
+        let budget = parse_budget_dollars(self.budget_input.read(cx).text())?;
+        if budget != agent.budget_monthly_cents {
+            params.insert(
+                "budgetMonthlyCents".into(),
+                budget
+                    .map(serde_json::Value::from)
+                    .unwrap_or(serde_json::Value::Null),
+            );
+        }
+        if let Some(status) = &self.status_draft
+            && *status != agent.status
+        {
+            params.insert("status".into(), serde_json::Value::String(status.clone()));
+        }
+        if let Some(manager) = &self.reports_draft
+            && *manager != agent.reports_to
+        {
+            params.insert(
+                "reportsTo".into(),
+                manager
+                    .clone()
+                    .map(serde_json::Value::String)
+                    .unwrap_or(serde_json::Value::Null),
+            );
+        }
+        Ok(params)
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        let Some(agent) = self.selected_agent() else {
+            return;
+        };
+        let params = match self.pending_patch(&agent, cx) {
+            Ok(params) => params,
+            Err(error) => {
+                self.save_error = Some(SharedString::from(error));
+                self.save_notice = None;
+                cx.notify();
+                return;
+            }
+        };
+        if params.len() == 1 {
+            self.save_error = None;
+            self.save_notice = Some("No changes to save.".into());
+            cx.notify();
+            return;
+        }
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.save_error = Some("Company OS engine is not connected".into());
+            cx.notify();
+            return;
+        };
+        self.saving = true;
+        self.save_error = None;
+        self.save_notice = None;
+        cx.notify();
+        self.save_task = Some(cx.spawn(async move |this, cx| {
+            let reply = engine
+                .client()
+                .call(
+                    methods::PATCH_COMPANY_AGENT,
+                    serde_json::Value::Object(params),
+                )
+                .await;
+            this.update(cx, |page, cx| {
+                page.saving = false;
+                match reply.map_err(|error| error.to_string()).and_then(|value| {
+                    serde_json::from_value::<CompanyAgentProjection>(value)
+                        .map_err(|error| error.to_string())
+                }) {
+                    Ok(updated) => {
+                        if let Some(roster) = page.agents.as_mut()
+                            && let Some(slot) = roster
+                                .agents
+                                .iter_mut()
+                                .find(|slot| slot.agent_id == updated.agent_id)
+                        {
+                            *slot = updated;
+                        }
+                        page.status_draft = None;
+                        page.reports_draft = None;
+                        page.save_notice = Some(
+                            "Saved — Company OS recorded a company_agent_updated receipt.".into(),
+                        );
+                    }
+                    Err(error) => {
+                        page.save_error = Some(SharedString::from(error));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
@@ -1096,7 +1361,11 @@ impl AgentsPage {
         }));
     }
 
-    fn render_card(agent: &CompanyAgentProjection, theme: &Theme) -> AnyElement {
+    fn render_card(
+        agent: &CompanyAgentProjection,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let solid = gpui::hsla(agent_hue(&agent.name), 0.5, 0.55, 1.0);
         let is_authority = matches!(agent.role.to_ascii_lowercase().as_str(), "owner" | "admin");
         let inactive = agent.status != "active";
@@ -1106,6 +1375,7 @@ impl AgentsPage {
             .as_deref()
             .and_then(briefing_one_liner)
             .unwrap_or_else(|| "No briefing yet".to_owned());
+        let agent_id = agent.agent_id.clone();
         div()
             .id(SharedString::from(format!(
                 "company-agent-{}",
@@ -1120,6 +1390,9 @@ impl AgentsPage {
             .flex_col()
             .items_center()
             .gap(px(8.0))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.glass_hover()))
+            .on_click(cx.listener(move |this, _, _, cx| this.select_agent(agent_id.clone(), cx)))
             .when(inactive, |el| el.opacity(0.6))
             .child(
                 div()
@@ -1206,39 +1479,319 @@ impl AgentsPage {
             )
             .into_any_element()
     }
+
+    fn field_label(theme: &Theme, label: &str) -> AnyElement {
+        div()
+            .text_size(px(11.0))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(theme.text_muted)
+            .child(SharedString::from(label.to_owned()))
+            .into_any_element()
+    }
+
+    fn render_editor(
+        &mut self,
+        agent: &CompanyAgentProjection,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::of(cx).clone();
+        let solid = gpui::hsla(agent_hue(&agent.name), 0.5, 0.55, 1.0);
+        let effective_status = self
+            .status_draft
+            .clone()
+            .unwrap_or_else(|| agent.status.clone());
+        let effective_manager = self
+            .reports_draft
+            .clone()
+            .unwrap_or_else(|| agent.reports_to.clone());
+        let roster: Vec<(String, String)> = self
+            .agents
+            .as_ref()
+            .map(|roster| {
+                roster
+                    .agents
+                    .iter()
+                    .filter(|candidate| candidate.agent_id != agent.agent_id)
+                    .map(|candidate| (candidate.agent_id.clone(), candidate.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let manager_label = effective_manager
+            .as_deref()
+            .map(|manager_id| {
+                roster
+                    .iter()
+                    .find(|(id, _)| id == manager_id)
+                    .map(|(_, name)| name.clone())
+                    .unwrap_or_else(|| manager_id.to_owned())
+            })
+            .unwrap_or_else(|| "No manager".to_owned());
+
+        let status_chip = |status: &'static str, cx: &mut Context<Self>| {
+            let active = effective_status == status;
+            div()
+                .id(SharedString::from(format!("agent-status-{status}")))
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(7.0))
+                .text_size(px(11.0))
+                .cursor_pointer()
+                .bg(if active {
+                    theme.accent.opacity(0.18)
+                } else {
+                    theme.glass_hover()
+                })
+                .text_color(if active { theme.accent } else { theme.text })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.status_draft = Some(status.to_owned());
+                    cx.notify();
+                }))
+                .child(status)
+        };
+
+        let manager_options = self.reports_open.then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .mt(px(4.0))
+                .p(px(4.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .id("agent-manager-none")
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .text_size(px(11.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.glass_hover()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reports_draft = Some(None);
+                            this.reports_open = false;
+                            cx.notify();
+                        }))
+                        .child("No manager"),
+                )
+                .children(roster.iter().map(|(candidate_id, candidate_name)| {
+                    let candidate_id = candidate_id.clone();
+                    div()
+                        .id(SharedString::from(format!("agent-manager-{candidate_id}")))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .text_size(px(11.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.glass_hover()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.reports_draft = Some(Some(candidate_id.clone()));
+                            this.reports_open = false;
+                            cx.notify();
+                        }))
+                        .child(SharedString::from(candidate_name.clone()))
+                }))
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .id("company-agents-back")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted)
+                    .hover(|style| style.text_color(theme.text))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_editor(cx)))
+                    .child("← All agents"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .size(px(56.0))
+                            .rounded_full()
+                            .bg(solid.opacity(0.2))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .text_size(px(18.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(solid)
+                                    .child(SharedString::from(agent_initials(&agent.name))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(16.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child(SharedString::from(agent.name.clone())),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child(SharedString::from(format!(
+                                        "{} · {}",
+                                        agent.role,
+                                        agent
+                                            .adapter_type
+                                            .clone()
+                                            .unwrap_or_else(|| "no adapter".to_owned())
+                                    ))),
+                            ),
+                    ),
+            )
+            .child(Self::field_label(&theme, "Title"))
+            .child(div().h(px(36.0)).child(self.title_input.clone()))
+            .child(Self::field_label(&theme, "Persona briefing"))
+            .child(
+                div()
+                    .h(px(180.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(self.briefing_input.clone()),
+            )
+            .child(Self::field_label(
+                &theme,
+                "Monthly budget (USD, empty = none)",
+            ))
+            .child(
+                div()
+                    .h(px(36.0))
+                    .w(px(220.0))
+                    .child(self.budget_input.clone()),
+            )
+            .child(Self::field_label(&theme, "Status"))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .child(status_chip("active", cx))
+                    .child(status_chip("paused", cx)),
+            )
+            .child(Self::field_label(&theme, "Reports to"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("agent-manager-toggle")
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(7.0))
+                            .w(px(220.0))
+                            .bg(theme.glass_hover())
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reports_open = !this.reports_open;
+                                cx.notify();
+                            }))
+                            .child(SharedString::from(manager_label)),
+                    )
+                    .when_some(manager_options, |el, options| el.child(options)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .id("company-agent-save")
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded(px(7.0))
+                            .bg(theme.accent.opacity(0.18))
+                            .text_color(theme.accent)
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .on_click(cx.listener(|this, _, _, cx| this.save(cx)))
+                            .child(if self.saving {
+                                "Saving…"
+                            } else {
+                                "Save governed edit"
+                            }),
+                    )
+                    .when_some(self.save_notice.clone(), |el, notice| {
+                        el.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.success)
+                                .child(notice),
+                        )
+                    })
+                    .when_some(self.save_error.clone(), |el, error| {
+                        el.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.danger)
+                                .child(error),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for AgentsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
         let refresh = cx.listener(|this, _, _, cx| this.load(cx));
-        let body: AnyElement = match (&self.agents, &self.error) {
-            (Some(roster), _) if roster.agents.is_empty() => div()
-                .text_size(px(12.0))
-                .text_color(theme.text_faint)
-                .child("The Company OS roster is empty — agents created through Company OS will appear here.")
-                .into_any_element(),
-            (Some(roster), _) => div()
-                .flex()
-                .flex_wrap()
-                .gap(px(14.0))
-                .children(
-                    roster
-                        .agents
-                        .iter()
-                        .map(|agent| Self::render_card(agent, &theme)),
-                )
-                .into_any_element(),
-            (None, Some(error)) => div()
-                .text_size(px(12.0))
-                .text_color(theme.danger)
-                .child(error.clone())
-                .into_any_element(),
-            (None, None) => div()
-                .text_size(px(12.0))
-                .text_color(theme.text_faint)
-                .child("Loading the workforce roster…")
-                .into_any_element(),
+        let editing = self.selected_agent();
+        let body: AnyElement = if let Some(agent) = editing.as_ref() {
+            self.render_editor(agent, cx)
+        } else {
+            match (&self.agents, &self.error) {
+                (Some(roster), _) if roster.agents.is_empty() => div()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_faint)
+                    .child("The Company OS roster is empty — agents created through Company OS will appear here.")
+                    .into_any_element(),
+                (Some(roster), _) => {
+                    let cards: Vec<CompanyAgentProjection> = roster.agents.clone();
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(14.0))
+                        .children(
+                            cards
+                                .iter()
+                                .map(|agent| Self::render_card(agent, &theme, cx)),
+                        )
+                        .into_any_element()
+                }
+                (None, Some(error)) => div()
+                    .text_size(px(12.0))
+                    .text_color(theme.danger)
+                    .child(error.clone())
+                    .into_any_element(),
+                (None, None) => div()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_faint)
+                    .child("Loading the workforce roster…")
+                    .into_any_element(),
+            }
         };
         let count = self
             .agents
@@ -1294,8 +1847,8 @@ impl Render for AgentsPage {
                             .text_size(px(11.0))
                             .text_color(theme.text_muted)
                             .child(
-                                "Read-only projection of the governed Company OS workforce roster. \
-                                 Adjusting an agent crosses the admission-checked Company OS routes.",
+                                "Projection of the governed Company OS workforce roster. Edits \
+                                 cross the admission-checked Company OS routes and record receipts.",
                             ),
                     )
                     .child(body),
@@ -1868,10 +2421,37 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        EvidenceDocument, agent_hue, agent_initials, briefing_one_liner, format_bytes,
-        is_external_url, markdown_source, native_file_url, read_local_workspace_document,
-        read_local_workspace_document_after_error, resolve_workspace_link, source_location,
+        EvidenceDocument, agent_hue, agent_initials, briefing_one_liner, format_budget_dollars,
+        format_bytes, is_external_url, markdown_source, native_file_url, parse_budget_dollars,
+        read_local_workspace_document, read_local_workspace_document_after_error,
+        resolve_workspace_link, source_location,
     };
+
+    #[test]
+    fn budget_dollars_round_trip() {
+        assert_eq!(format_budget_dollars(120_000), "1200");
+        assert_eq!(format_budget_dollars(120_050), "1200.50");
+        assert_eq!(format_budget_dollars(5), "0.05");
+        assert_eq!(parse_budget_dollars(""), Ok(None));
+        assert_eq!(parse_budget_dollars("  "), Ok(None));
+        assert_eq!(parse_budget_dollars("1200"), Ok(Some(120_000)));
+        assert_eq!(parse_budget_dollars("1200.5"), Ok(Some(120_050)));
+        assert_eq!(parse_budget_dollars("1200.50"), Ok(Some(120_050)));
+        assert_eq!(parse_budget_dollars("0.05"), Ok(Some(5)));
+        for cents in [120_000_i64, 120_050, 5, 99, 100] {
+            assert_eq!(
+                parse_budget_dollars(&format_budget_dollars(cents)),
+                Ok(Some(cents)),
+                "round trip for {cents}"
+            );
+        }
+        assert!(parse_budget_dollars("-5").is_err());
+        assert!(parse_budget_dollars("12,00").is_err());
+        assert!(parse_budget_dollars("1200.505").is_err());
+        assert!(parse_budget_dollars("1e9").is_err());
+        // Over the server's i32-cents range fails closed here, not on the wire.
+        assert!(parse_budget_dollars("999999999999").is_err());
+    }
 
     #[test]
     fn agent_initials_cover_roster_name_shapes() {

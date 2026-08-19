@@ -443,10 +443,10 @@ pub struct CompanyHomeProjection {
 }
 
 /// One workforce agent projected from the governed `company_agents` roster.
-/// Deliberately summary-only: adapter configuration, budgets, and any other
-/// operational detail stay behind the Company OS API until a governed editor
-/// surface requests them explicitly. Mutations are out of scope here — they
-/// cross the admission-checked HTTP routes and return receipts.
+/// Adapter configuration (which can carry credentials) never crosses this
+/// seam; operational fields the roster editor owns — title, briefing, status,
+/// budget, reports-to — do. Mutations still cross the admission-checked
+/// Company OS HTTP routes and record receipts server-side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompanyAgentProjection {
@@ -464,6 +464,8 @@ pub struct CompanyAgentProjection {
     /// Which execution adapter runs this agent (type only — never its config).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_monthly_cents: Option<i64>,
     pub status: String,
     #[serde(default)]
     pub sort_order: i32,

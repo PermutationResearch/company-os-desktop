@@ -116,6 +116,37 @@ struct AgentsParams {
     limit: Option<usize>,
 }
 
+/// Distinguish "field absent" (leave unchanged) from "field null" (clear it):
+/// serde collapses both into `None` for a plain `Option`, so nullable patch
+/// fields deserialize through this into `Option<Option<T>>`.
+fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
+/// One governed roster edit. Absent fields stay unchanged; explicit `null`
+/// (or an empty string) clears a nullable field. `role`, `adapter_type`, and
+/// `adapter_config` are deliberately not editable from the desktop yet —
+/// authority and execution changes stay with Company OS' own surfaces.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PatchAgentParams {
+    agent_id: String,
+    #[serde(default, deserialize_with = "double_option")]
+    title: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    briefing: Option<Option<String>>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    budget_monthly_cents: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "double_option")]
+    reports_to: Option<Option<String>>,
+}
+
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FollowUpParams {
@@ -426,6 +457,54 @@ impl CompanySurfacesClient {
         })
     }
 
+    async fn patch_agent(
+        &self,
+        params: &PatchAgentParams,
+    ) -> Result<CompanyAgentProjection, String> {
+        let agent_id = uuid::Uuid::parse_str(params.agent_id.trim())
+            .map_err(|_| "agent id is not a Company OS agent UUID".to_owned())?;
+        let body = patch_agent_body(params)?;
+        let response = self
+            .auth(
+                self.http
+                    .patch(self.url(&format!("agents/{agent_id}")))
+                    .header("content-type", "application/json")
+                    .json(&body),
+            )
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        let text = response.text().await.map_err(|error| error.to_string())?;
+        if status.as_u16() == 403 {
+            return Err(
+                "Company OS refused the edit: active owner or admin authority required".into(),
+            );
+        }
+        if !status.is_success() {
+            let detail = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(sanitize_public_text)
+                })
+                .unwrap_or_default();
+            return Err(if detail.is_empty() {
+                format!("Company OS returned HTTP {}", status.as_u16())
+            } else {
+                format!("Company OS returned HTTP {}: {detail}", status.as_u16())
+            });
+        }
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|error| format!("invalid Company OS JSON: {error}"))?;
+        value
+            .get("agent")
+            .and_then(|row| parse_agent_row(row, &self.config.company_id))
+            .ok_or_else(|| "Company OS did not return the updated agent".to_owned())
+    }
+
     async fn activity_value(&self, chat_id: Option<&str>, limit: usize) -> Result<Value, String> {
         let mut value = self.get("governance/events").await?;
         if let Some(events) = value.get_mut("events").and_then(Value::as_array_mut) {
@@ -476,57 +555,128 @@ fn roster_limit(requested: Option<usize>) -> usize {
     requested.unwrap_or(200).clamp(1, 500)
 }
 
-/// Reduce the roster response to the summary projection. `adapter_config`,
-/// budgets, and timestamps are dropped here at the host seam so they can never
-/// reach RPC/UI state; free-text fields cross only sanitized.
+/// Reduce one roster row to the projection. `adapter_config` (which can carry
+/// credentials) and timestamps are dropped here at the host seam so they can
+/// never reach RPC/UI state; free-text fields cross only sanitized.
+fn parse_agent_row(row: &Value, company_id: &str) -> Option<CompanyAgentProjection> {
+    let agent_id = string_field(row, "id")?;
+    let name = string_field(row, "name")?;
+    let title = row
+        .get("title")
+        .and_then(Value::as_str)
+        .map(sanitize_public_text)
+        .filter(|title| !title.is_empty());
+    let briefing = row
+        .get("briefing")
+        .and_then(Value::as_str)
+        .map(sanitize_public_text)
+        .filter(|briefing| !briefing.is_empty());
+    let reports_to = row
+        .get("reports_to")
+        .or_else(|| row.get("reportsTo"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let adapter_type = row
+        .get("adapter_type")
+        .or_else(|| row.get("adapterType"))
+        .and_then(Value::as_str)
+        .map(sanitize_public_text)
+        .filter(|adapter| !adapter.is_empty());
+    let budget_monthly_cents = row
+        .get("budget_monthly_cents")
+        .or_else(|| row.get("budgetMonthlyCents"))
+        .and_then(Value::as_i64);
+    let sort_order = row
+        .get("sort_order")
+        .or_else(|| row.get("sortOrder"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0) as i32;
+    Some(CompanyAgentProjection {
+        agent_id,
+        company_id: company_id.to_owned(),
+        name: sanitize_public_text(&name),
+        role: string_field(row, "role")
+            .map(|role| sanitize_public_text(&role))
+            .unwrap_or_else(|| "member".to_owned()),
+        title,
+        briefing,
+        reports_to,
+        adapter_type,
+        budget_monthly_cents,
+        status: string_field(row, "status").unwrap_or_else(|| "active".to_owned()),
+        sort_order,
+    })
+}
+
 fn parse_agents(value: &Value, company_id: &str) -> Vec<CompanyAgentProjection> {
     rows(value, "agents")
         .iter()
-        .filter_map(|row| {
-            let agent_id = string_field(row, "id")?;
-            let name = string_field(row, "name")?;
-            let title = row
-                .get("title")
-                .and_then(Value::as_str)
-                .map(sanitize_public_text)
-                .filter(|title| !title.is_empty());
-            let briefing = row
-                .get("briefing")
-                .and_then(Value::as_str)
-                .map(sanitize_public_text)
-                .filter(|briefing| !briefing.is_empty());
-            let reports_to = row
-                .get("reports_to")
-                .or_else(|| row.get("reportsTo"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let adapter_type = row
-                .get("adapter_type")
-                .or_else(|| row.get("adapterType"))
-                .and_then(Value::as_str)
-                .map(sanitize_public_text)
-                .filter(|adapter| !adapter.is_empty());
-            let sort_order = row
-                .get("sort_order")
-                .or_else(|| row.get("sortOrder"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0) as i32;
-            Some(CompanyAgentProjection {
-                agent_id,
-                company_id: company_id.to_owned(),
-                name: sanitize_public_text(&name),
-                role: string_field(row, "role")
-                    .map(|role| sanitize_public_text(&role))
-                    .unwrap_or_else(|| "member".to_owned()),
-                title,
-                briefing,
-                reports_to,
-                adapter_type,
-                status: string_field(row, "status").unwrap_or_else(|| "active".to_owned()),
-                sort_order,
-            })
-        })
+        .filter_map(|row| parse_agent_row(row, company_id))
         .collect()
+}
+
+/// Build the governed PATCH body from the desktop's edit params. Only fields
+/// the operator actually changed are sent; an explicit JSON `null` clears a
+/// nullable field (the server's `opt_*_patch` contract). Fails closed on an
+/// empty patch and on malformed values so a bad edit never reaches the wire.
+fn patch_agent_body(params: &PatchAgentParams) -> Result<Value, String> {
+    let mut body = serde_json::Map::new();
+    if let Some(title) = &params.title {
+        body.insert(
+            "title".into(),
+            match title.as_deref().map(str::trim) {
+                None | Some("") => Value::Null,
+                Some(text) => Value::String(text.to_owned()),
+            },
+        );
+    }
+    if let Some(briefing) = &params.briefing {
+        body.insert(
+            "briefing".into(),
+            match briefing.as_deref().map(str::trim_end) {
+                None | Some("") => Value::Null,
+                Some(text) => Value::String(text.to_owned()),
+            },
+        );
+    }
+    if let Some(status) = &params.status {
+        let status = status.trim();
+        if status.is_empty() {
+            return Err("status cannot be empty".into());
+        }
+        body.insert("status".into(), Value::String(status.to_owned()));
+    }
+    if let Some(budget) = &params.budget_monthly_cents {
+        match budget {
+            None => {
+                body.insert("budget_monthly_cents".into(), Value::Null);
+            }
+            Some(cents) => {
+                if *cents < 0 {
+                    return Err("budget cannot be negative".into());
+                }
+                let cents = i32::try_from(*cents)
+                    .map_err(|_| "budget exceeds the supported range".to_owned())?;
+                body.insert("budget_monthly_cents".into(), Value::from(cents));
+            }
+        }
+    }
+    if let Some(reports_to) = &params.reports_to {
+        match reports_to.as_deref().map(str::trim) {
+            None | Some("") => {
+                body.insert("reports_to".into(), Value::Null);
+            }
+            Some(manager) => {
+                let manager = uuid::Uuid::parse_str(manager)
+                    .map_err(|_| "reports_to must be an agent id".to_owned())?;
+                body.insert("reports_to".into(), Value::String(manager.to_string()));
+            }
+        }
+    }
+    if body.is_empty() {
+        return Err("nothing to save".into());
+    }
+    Ok(Value::Object(body))
 }
 
 fn parse_goals(value: &Value, company_id: &str) -> Vec<GoalProjection> {
@@ -803,6 +953,7 @@ impl CompanySurfacesRpc {
                 | methods::WRITE_WORKSPACE_FILE
                 | methods::ACCEPT_COMPANY_FOLLOW_UP
                 | methods::READ_COMPANY_AGENTS
+                | methods::PATCH_COMPANY_AGENT
         )
     }
 }
@@ -859,6 +1010,16 @@ impl RpcService for CompanySurfacesRpc {
                 let params: AgentsParams = serde_json::from_value(params)
                     .map_err(|error| RpcError::BadParams(error.to_string()))?;
                 RpcReply::value(&client.agents(&params).await.map_err(RpcError::Failed)?)
+            }
+            methods::PATCH_COMPANY_AGENT => {
+                let params: PatchAgentParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .patch_agent(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
             }
             methods::ACCEPT_COMPANY_FOLLOW_UP => {
                 let params: FollowUpParams = serde_json::from_value(params)
@@ -944,12 +1105,62 @@ mod tests {
                 .unwrap_or("")
                 .contains("sk-or-")
         );
-        // The projection has no adapter-config or budget surface at all.
+        // The budget is an operational field the roster editor owns…
+        assert_eq!(agents[0].budget_monthly_cents, Some(120_000));
+        // …but the projection has no adapter-config surface at all.
         let serialized = serde_json::to_string(&agents).unwrap();
         assert!(!serialized.contains("adapterConfig"));
         assert!(!serialized.contains("sk-or-secret"));
-        assert!(!serialized.contains("budget"));
-        assert!(!serialized.contains("120000"));
+        assert!(!serialized.contains("endpoint"));
+    }
+
+    #[test]
+    fn patch_body_distinguishes_unchanged_cleared_and_set_fields() {
+        // Absent fields never enter the body; explicit null (and empty
+        // strings) clear; values are forwarded with edge whitespace trimmed.
+        let params: PatchAgentParams = serde_json::from_value(serde_json::json!({
+            "agentId": "00000000-0000-0000-0000-000000000009",
+            "title": null,
+            "briefing": "Persona text.  ",
+            "budgetMonthlyCents": 120000,
+            "reportsTo": ""
+        }))
+        .unwrap();
+        let body = patch_agent_body(&params).unwrap();
+        assert_eq!(body["title"], Value::Null);
+        assert_eq!(body["briefing"], "Persona text.");
+        assert_eq!(body["budget_monthly_cents"], 120000);
+        assert_eq!(body["reports_to"], Value::Null);
+        assert!(body.get("status").is_none(), "absent field must not cross");
+
+        let unchanged: PatchAgentParams = serde_json::from_value(serde_json::json!({
+            "agentId": "00000000-0000-0000-0000-000000000009"
+        }))
+        .unwrap();
+        assert_eq!(patch_agent_body(&unchanged).unwrap_err(), "nothing to save");
+    }
+
+    #[test]
+    fn patch_body_fails_closed_on_malformed_values() {
+        let agent_id = "00000000-0000-0000-0000-000000000009";
+        let bad_manager = PatchAgentParams {
+            agent_id: agent_id.into(),
+            reports_to: Some(Some("the-boss".into())),
+            ..Default::default()
+        };
+        assert!(patch_agent_body(&bad_manager).is_err());
+        let negative_budget = PatchAgentParams {
+            agent_id: agent_id.into(),
+            budget_monthly_cents: Some(Some(-5)),
+            ..Default::default()
+        };
+        assert!(patch_agent_body(&negative_budget).is_err());
+        let blank_status = PatchAgentParams {
+            agent_id: agent_id.into(),
+            status: Some("  ".into()),
+            ..Default::default()
+        };
+        assert!(patch_agent_body(&blank_status).is_err());
     }
 
     #[test]
