@@ -209,7 +209,9 @@ impl SettingsSection {
     pub fn label(self) -> &'static str {
         match self {
             SettingsSection::Devices => "Devices",
-            SettingsSection::Harnesses => "Agents",
+            // "Harnesses", not "Agents": the workforce roster (Route::Agents)
+            // owns that word now — this section only toggles coding harnesses.
+            SettingsSection::Harnesses => "Harnesses",
             SettingsSection::Extensions => "Extensions",
             SettingsSection::Agents => "Accounts",
             SettingsSection::Appearance => "Appearance",
@@ -224,6 +226,8 @@ impl SettingsSection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
     Home,
+    /// The Company OS workforce gallery (read-only roster projection).
+    Agents,
     Chat,
     Settings(SettingsSection),
 }
@@ -296,6 +300,8 @@ impl SessionPanels {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavEntry {
     Home,
+    /// The Company OS workforce gallery.
+    Agents,
     /// A chat route; the id of the selected chat ("" = the new-chat canvas).
     Chat(String),
     Settings(SettingsSection),
@@ -926,6 +932,8 @@ pub struct Shell {
     /// Native Company OS home projection; constructed lazily so local-only
     /// chat use pays no HTTP/RPC cost until the home is opened.
     company_home: Option<Entity<CompanyHomePage>>,
+    /// The workforce gallery page; rebuilt on each visit so it refetches.
+    company_agents: Option<Entity<crate::company::AgentsPage>>,
     /// Event hookup for activity rows that open evidence in the right pane.
     company_home_sub: Option<Subscription>,
     /// Evidence readers by right-pane tab id.
@@ -1133,6 +1141,7 @@ impl Shell {
         // synthetic input can't reach them on headless compositors.
         let route = match std::env::var("ZERON_OPEN_ROUTE").ok().as_deref() {
             Some("home") | Some("company") => Route::Home,
+            Some("agents") => Route::Agents,
             Some("settings") | Some("settings/devices") => {
                 Route::Settings(SettingsSection::Devices)
             }
@@ -1166,6 +1175,7 @@ impl Shell {
         };
         let nav = NavHistory::new(match route {
             Route::Home => NavEntry::Home,
+            Route::Agents => NavEntry::Agents,
             Route::Chat => NavEntry::Chat(String::new()),
             Route::Settings(section) => NavEntry::Settings(section),
         });
@@ -1192,6 +1202,7 @@ impl Shell {
             route,
             company_home: None,
             company_home_sub: None,
+            company_agents: None,
             evidence: std::collections::HashMap::new(),
             evidence_subs: std::collections::HashMap::new(),
             evidence_seq: 0,
@@ -2069,6 +2080,18 @@ impl Shell {
         cx.notify();
     }
 
+    fn open_company_agents(&mut self, cx: &mut Context<Self>) {
+        // Drop the cached page so each visit refetches the roster (same
+        // reasoning as the Harnesses/Extensions settings sections).
+        self.company_agents = None;
+        self.route = Route::Agents;
+        self.nav.push(NavEntry::Agents);
+        self.session_preview = None;
+        self.close_user_menu(cx);
+        self.close_chat_menu(cx);
+        cx.notify();
+    }
+
     fn cycle_session_preview(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.route, Route::Chat) {
             return;
@@ -2140,6 +2163,10 @@ impl Shell {
         match entry {
             NavEntry::Home => {
                 self.route = Route::Home;
+                self.session_preview = None;
+            }
+            NavEntry::Agents => {
+                self.route = Route::Agents;
                 self.session_preview = None;
             }
             NavEntry::Chat(chat_id) => {
@@ -3045,6 +3072,29 @@ impl Shell {
                 self.titlebar_drag_region("company-header-titlebar", bar, cx)
                     .into_any_element()
             }
+            Route::Agents => {
+                let inner = div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .pt(px(Theme::TITLEBAR_TOP_PAD))
+                    .pl(px(self.title_bar_content_start()))
+                    .pr(px(titlebar_right_padding(
+                        cfg!(target_os = "windows"),
+                        Theme::SPACE_LG,
+                    )))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(Theme::of(cx).text)
+                            .child("Agents"),
+                    )
+                    .child(div().flex_1());
+                let bar = div().h(px(Theme::TITLEBAR_HEIGHT)).flex_none().child(inner);
+                self.titlebar_drag_region("company-agents-titlebar", bar, cx)
+                    .into_any_element()
+            }
             Route::Chat => self.render_session_title_bar(cx),
             Route::Settings(_) => {
                 let inner = div()
@@ -3244,6 +3294,7 @@ impl Shell {
         let theme = Theme::of(cx).clone();
         let inner: AnyElement = match self.route {
             Route::Home => self.render_chat_sidebar(&theme, cx),
+            Route::Agents => self.render_chat_sidebar(&theme, cx),
             Route::Settings(section) => self.render_settings_nav(section, &theme, cx),
             Route::Chat => self.render_chat_sidebar(&theme, cx),
         };
@@ -3796,6 +3847,35 @@ impl Shell {
                     .text_color(theme.text)
                     .child("Company OS home"),
             );
+        let agents_row = div()
+            .id("company-os-agents-nav")
+            .mx(px(Theme::SPACE_SM))
+            .px(px(Theme::SPACE_SM))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .cursor_pointer()
+            .bg(if matches!(self.route, Route::Agents) {
+                crate::theme::glass_selected_bg()
+            } else {
+                gpui::transparent_black()
+            })
+            .hover(|style| style.bg(theme.glass_hover()))
+            .on_click(cx.listener(|this, _, _, cx| this.open_company_agents(cx)))
+            .child(
+                icon(icons::USERS_GROUP)
+                    .size(px(16.0))
+                    .text_color(theme.text_muted),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child("Agents"),
+            );
 
         div()
             .w(px(self.settings.sidebar_width))
@@ -3805,6 +3885,7 @@ impl Shell {
             // (No titlebar strip: the unified window titlebar spans the whole
             // window above this column.)
             .child(home_row)
+            .child(agents_row)
             .child(filter_row)
             // The (filtered) Sessions list scrolls inside an EdgeFade scope —
             // a true per-glyph gradient at active overflow edges. Glass-safe
@@ -5109,6 +5190,19 @@ impl Shell {
                 .min_w_0()
                 .h_full()
                 .child(self.company_home.clone().expect("home page created"))
+                .into_any_element();
+        }
+
+        if matches!(self.route, Route::Agents) {
+            if self.company_agents.is_none() {
+                let state = self.state.clone();
+                self.company_agents = Some(cx.new(|cx| crate::company::AgentsPage::new(state, cx)));
+            }
+            return div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(self.company_agents.clone().expect("agents page created"))
                 .into_any_element();
         }
 
@@ -6882,6 +6976,7 @@ impl Render for Shell {
             self.focus_sub = Some(cx.on_focus_lost(window, |this: &mut Shell, window, cx| {
                 match this.route {
                     Route::Home => window.blur(),
+                    Route::Agents => window.blur(),
                     Route::Chat => window.focus(&this.composer.focus_handle(cx), cx),
                     // No composer here — clear the stale handle so `focused()`
                     // reads None (the render hook below re-lands focus when the

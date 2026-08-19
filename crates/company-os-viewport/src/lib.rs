@@ -34,6 +34,7 @@ pub const WORKSPACE_FILE_SCHEMA: &str = "company_os.desktop_workspace_file.v1";
 pub const COMPANY_EVIDENCE_SCHEMA: &str = "company_os.desktop_evidence_file.v1";
 pub const WORKSPACE_EDIT_RECEIPT_SCHEMA: &str = "company_os.desktop_workspace_edit_receipt.v1";
 pub const MEMORY_HEALTH_SCHEMA: &str = "company_os.desktop_memory_health.v1";
+pub const COMPANY_AGENTS_SCHEMA: &str = "company_os.desktop_agents.v1";
 
 const MAX_PUBLIC_TEXT_CHARS: usize = 8_192;
 const REDACTED: &str = "[redacted by Company OS]";
@@ -439,6 +440,43 @@ pub struct CompanyHomeProjection {
     pub activity: Vec<ActivityProjection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemoryHealthProjection>,
+}
+
+/// One workforce agent projected from the governed `company_agents` roster.
+/// Deliberately summary-only: adapter configuration, budgets, and any other
+/// operational detail stay behind the Company OS API until a governed editor
+/// surface requests them explicitly. Mutations are out of scope here — they
+/// cross the admission-checked HTTP routes and return receipts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyAgentProjection {
+    pub agent_id: String,
+    pub company_id: String,
+    pub name: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Sanitized persona text (the roster's `briefing` column).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub briefing: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reports_to: Option<String>,
+    /// Which execution adapter runs this agent (type only — never its config).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_type: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub sort_order: i32,
+}
+
+/// The read-only workforce gallery projection for the native Agents surface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyAgentsProjection {
+    pub schema: String,
+    pub company_id: String,
+    #[serde(default)]
+    pub agents: Vec<CompanyAgentProjection>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

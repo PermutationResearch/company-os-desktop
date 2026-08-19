@@ -503,7 +503,7 @@ impl Render for HarnessesPage {
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .child(widgets::page_header(&theme, "Agents", None))
+                            .child(widgets::page_header(&theme, "Harnesses", None))
                             .child(switcher),
                     )
                     .child(

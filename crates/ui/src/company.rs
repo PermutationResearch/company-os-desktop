@@ -12,9 +12,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{Local, Utc};
 use company_os_viewport::{
-    ActivityProjection, CompanyHomeProjection, EvidenceFileProjection, FollowUpProjection,
-    MemoryHealthProjection, WorkspaceEditReceiptProjection, WorkspaceFileProjection,
-    compact_follow_up_title, project_activity,
+    ActivityProjection, CompanyAgentProjection, CompanyAgentsProjection, CompanyHomeProjection,
+    EvidenceFileProjection, FollowUpProjection, MemoryHealthProjection,
+    WorkspaceEditReceiptProjection, WorkspaceFileProjection, compact_follow_up_title,
+    project_activity,
 };
 use gpui::{
     AnyElement, Context, Entity, Render, SharedString, Subscription, Task, Window, div, prelude::*,
@@ -988,6 +989,320 @@ impl Render for CompanyHomePage {
     }
 }
 
+/// Up to two initials for the deterministic roster avatar. Roster names are
+/// `snake_case`/`kebab-case` identifiers, so split on the separator characters
+/// rather than whitespace alone.
+pub(crate) fn agent_initials(name: &str) -> String {
+    let mut initials: String = name
+        .split(['_', '-', '.', ' '])
+        .filter_map(|segment| segment.chars().find(char::is_ascii_alphanumeric))
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect();
+    if initials.is_empty() {
+        initials.push('?');
+    }
+    initials
+}
+
+/// Deterministic avatar hue in `0.0..1.0` (FNV-1a over the roster name), so an
+/// agent keeps its color across surfaces and app runs without any stored asset.
+pub(crate) fn agent_hue(name: &str) -> f32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in name.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    (hash % 360) as f32 / 360.0
+}
+
+/// The gallery card's one-line persona: the first non-empty briefing line,
+/// stripped of leading Markdown markers and bounded for a single card row.
+pub(crate) fn briefing_one_liner(briefing: &str) -> Option<String> {
+    let line = briefing
+        .lines()
+        .map(|line| {
+            // Markers and whitespace interleave ("> - text"), so strip them
+            // as one class rather than one leading run of each.
+            line.trim_start_matches(|c: char| {
+                matches!(c, '#' | '>' | '-' | '*') || c.is_whitespace()
+            })
+            .trim_end()
+        })
+        .find(|line| !line.is_empty())?;
+    let mut compact = String::with_capacity(line.len().min(121));
+    for (count, character) in line.chars().enumerate() {
+        if count == 120 {
+            compact.push('…');
+            break;
+        }
+        compact.push(character);
+    }
+    Some(compact)
+}
+
+/// The read-only workforce gallery: one card per `company_agents` row. Purely
+/// a projection — creating or adjusting an agent stays behind the governed
+/// Company OS routes and lands in a later slice.
+pub struct AgentsPage {
+    state: Entity<AppState>,
+    agents: Option<CompanyAgentsProjection>,
+    error: Option<SharedString>,
+    load_task: Option<Task<()>>,
+}
+
+impl AgentsPage {
+    pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let mut page = Self {
+            state,
+            agents: None,
+            error: None,
+            load_task: None,
+        };
+        page.load(cx);
+        page
+    }
+
+    fn load(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.error = Some("Company OS engine is not connected".into());
+            cx.notify();
+            return;
+        };
+        self.error = None;
+        self.load_task = Some(cx.spawn(async move |this, cx| {
+            let agents = engine
+                .client()
+                .call(methods::READ_COMPANY_AGENTS, serde_json::json!({}))
+                .await;
+            this.update(cx, |page, cx| {
+                match agents {
+                    Ok(value) => {
+                        page.agents = serde_json::from_value::<CompanyAgentsProjection>(value).ok();
+                        if page.agents.is_none() {
+                            page.error =
+                                Some("Company OS returned an unreadable roster projection".into());
+                        }
+                    }
+                    Err(error) => {
+                        page.error = Some(
+                            format!("Company OS workforce roster is unavailable: {error}").into(),
+                        );
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn render_card(agent: &CompanyAgentProjection, theme: &Theme) -> AnyElement {
+        let solid = gpui::hsla(agent_hue(&agent.name), 0.5, 0.55, 1.0);
+        let is_authority = matches!(agent.role.to_ascii_lowercase().as_str(), "owner" | "admin");
+        let inactive = agent.status != "active";
+        let subtitle = agent.title.clone().unwrap_or_else(|| agent.role.clone());
+        let persona = agent
+            .briefing
+            .as_deref()
+            .and_then(briefing_one_liner)
+            .unwrap_or_else(|| "No briefing yet".to_owned());
+        div()
+            .id(SharedString::from(format!(
+                "company-agent-{}",
+                agent.agent_id
+            )))
+            .w(px(208.0))
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(8.0))
+            .when(inactive, |el| el.opacity(0.6))
+            .child(
+                div()
+                    .size(px(56.0))
+                    .rounded_full()
+                    .bg(solid.opacity(0.2))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_size(px(18.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(solid)
+                            .child(SharedString::from(agent_initials(&agent.name))),
+                    ),
+            )
+            .child(
+                div()
+                    .max_w_full()
+                    .truncate()
+                    .text_size(px(13.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child(SharedString::from(agent.name.clone())),
+            )
+            .child(
+                div()
+                    .max_w_full()
+                    .truncate()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(subtitle)),
+            )
+            .child(
+                div()
+                    .max_w_full()
+                    .truncate()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_faint)
+                    .child(SharedString::from(persona)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .when(is_authority, |el| {
+                        el.child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .bg(theme.accent.opacity(0.18))
+                                .text_size(px(10.0))
+                                .text_color(theme.accent)
+                                .child(SharedString::from(agent.role.clone())),
+                        )
+                    })
+                    .when(inactive, |el| {
+                        el.child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .bg(theme.warning.opacity(0.18))
+                                .text_size(px(10.0))
+                                .text_color(theme.warning)
+                                .child(SharedString::from(agent.status.clone())),
+                        )
+                    })
+                    .when_some(agent.adapter_type.clone(), |el, adapter| {
+                        el.child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .bg(crate::theme::wash(0.06))
+                                .text_size(px(10.0))
+                                .text_color(theme.text_muted)
+                                .child(SharedString::from(adapter)),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for AgentsPage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx).clone();
+        let refresh = cx.listener(|this, _, _, cx| this.load(cx));
+        let body: AnyElement = match (&self.agents, &self.error) {
+            (Some(roster), _) if roster.agents.is_empty() => div()
+                .text_size(px(12.0))
+                .text_color(theme.text_faint)
+                .child("The Company OS roster is empty — agents created through Company OS will appear here.")
+                .into_any_element(),
+            (Some(roster), _) => div()
+                .flex()
+                .flex_wrap()
+                .gap(px(14.0))
+                .children(
+                    roster
+                        .agents
+                        .iter()
+                        .map(|agent| Self::render_card(agent, &theme)),
+                )
+                .into_any_element(),
+            (None, Some(error)) => div()
+                .text_size(px(12.0))
+                .text_color(theme.danger)
+                .child(error.clone())
+                .into_any_element(),
+            (None, None) => div()
+                .text_size(px(12.0))
+                .text_color(theme.text_faint)
+                .child("Loading the workforce roster…")
+                .into_any_element(),
+        };
+        let count = self
+            .agents
+            .as_ref()
+            .map(|roster| roster.agents.len())
+            .unwrap_or(0);
+        div()
+            .id("company-os-agents")
+            .size_full()
+            .overflow_y_scroll()
+            .pt(px(Theme::TITLEBAR_HEIGHT + 18.0))
+            .pb(px(40.0))
+            .px(px(48.0))
+            .child(
+                div()
+                    .max_w(px(980.0))
+                    .mx_auto()
+                    .flex()
+                    .flex_col()
+                    .gap(px(18.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div().flex_1().child(
+                                    div()
+                                        .text_size(px(22.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text)
+                                        .child(SharedString::from(if count > 0 {
+                                            format!("Agents · {count}")
+                                        } else {
+                                            "Agents".to_owned()
+                                        })),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .id("company-agents-refresh")
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.glass_hover())
+                                    .cursor_pointer()
+                                    .on_click(refresh)
+                                    .text_size(px(11.0))
+                                    .child("Refresh"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child(
+                                "Read-only projection of the governed Company OS workforce roster. \
+                                 Adjusting an agent crosses the admission-checked Company OS routes.",
+                            ),
+                    )
+                    .child(body),
+            )
+    }
+}
+
 #[derive(Clone)]
 struct EvidenceDocument {
     path: Option<String>,
@@ -1553,10 +1868,46 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        EvidenceDocument, format_bytes, is_external_url, markdown_source, native_file_url,
-        read_local_workspace_document, read_local_workspace_document_after_error,
-        resolve_workspace_link, source_location,
+        EvidenceDocument, agent_hue, agent_initials, briefing_one_liner, format_bytes,
+        is_external_url, markdown_source, native_file_url, read_local_workspace_document,
+        read_local_workspace_document_after_error, resolve_workspace_link, source_location,
     };
+
+    #[test]
+    fn agent_initials_cover_roster_name_shapes() {
+        assert_eq!(agent_initials("builder"), "B");
+        assert_eq!(agent_initials("agt_builder"), "AB");
+        assert_eq!(agent_initials("push-back"), "PB");
+        assert_eq!(agent_initials("Ada Lovelace 2"), "AL");
+        assert_eq!(agent_initials("---"), "?");
+        assert_eq!(agent_initials(""), "?");
+    }
+
+    #[test]
+    fn agent_hue_is_deterministic_and_normalized() {
+        assert_eq!(agent_hue("builder"), agent_hue("builder"));
+        assert_ne!(agent_hue("builder"), agent_hue("berdy"));
+        for name in ["builder", "berdy", "choosey", "copycat", "?"] {
+            let hue = agent_hue(name);
+            assert!((0.0..1.0).contains(&hue), "hue {hue} for {name}");
+        }
+    }
+
+    #[test]
+    fn briefing_one_liner_takes_first_real_line_and_bounds_it() {
+        assert_eq!(
+            briefing_one_liner("# Persona\n\nHelps you work in Beri.\nMore detail."),
+            Some("Persona".to_owned())
+        );
+        assert_eq!(
+            briefing_one_liner("\n\n> - Practical partner for product work"),
+            Some("Practical partner for product work".to_owned())
+        );
+        assert_eq!(briefing_one_liner("   \n\n"), None);
+        let long = briefing_one_liner(&"x".repeat(400)).unwrap();
+        assert_eq!(long.chars().count(), 121);
+        assert!(long.ends_with('…'));
+    }
 
     #[test]
     fn memory_bytes_are_compact() {

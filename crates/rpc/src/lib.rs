@@ -78,6 +78,9 @@ pub mod methods {
     pub const WRITE_WORKSPACE_FILE: &str = "WriteWorkspaceFile";
     /// Accept an advisory follow-up through Company OS' task/action route.
     pub const ACCEPT_COMPANY_FOLLOW_UP: &str = "AcceptCompanyFollowUp";
+    /// Read the sanitized Company OS workforce roster (`company_agents`).
+    /// Read-only projection: adapter configs and budgets never cross.
+    pub const READ_COMPANY_AGENTS: &str = "ReadCompanyAgents";
     /// Read the bounded native memory watchdog projection.
     pub const READ_MEMORY_HEALTH: &str = "ReadMemoryHealth";
     pub const LIST_HARNESSES: &str = "ListHarnesses";

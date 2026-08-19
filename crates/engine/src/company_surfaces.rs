@@ -11,10 +11,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use company_os_viewport::{
-    ActivityProjection, COMPANY_EVIDENCE_SCHEMA, COMPANY_HOME_SCHEMA, CompanyHomeProjection,
-    EvidenceFileProjection, FollowUpProjection, GoalProjection, TaskSessionProjection,
-    WORKSPACE_EDIT_RECEIPT_SCHEMA, WORKSPACE_FILE_SCHEMA, WorkspaceEditReceiptProjection,
-    WorkspaceFileProjection, project_activity, project_follow_up, sanitize_public_text,
+    ActivityProjection, COMPANY_AGENTS_SCHEMA, COMPANY_EVIDENCE_SCHEMA, COMPANY_HOME_SCHEMA,
+    CompanyAgentProjection, CompanyAgentsProjection, CompanyHomeProjection, EvidenceFileProjection,
+    FollowUpProjection, GoalProjection, TaskSessionProjection, WORKSPACE_EDIT_RECEIPT_SCHEMA,
+    WORKSPACE_FILE_SCHEMA, WorkspaceEditReceiptProjection, WorkspaceFileProjection,
+    project_activity, project_follow_up, sanitize_public_text,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -106,6 +107,13 @@ struct HomeParams {
     /// by transcript follow-ups so activity does not cross session boundaries.
     #[serde(default)]
     chat_id: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AgentsParams {
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -408,6 +416,16 @@ impl CompanySurfacesClient {
         })
     }
 
+    async fn agents(&self, params: &AgentsParams) -> Result<CompanyAgentsProjection, String> {
+        let limit = roster_limit(params.limit);
+        let value = self.get(&format!("agents?limit={limit}")).await?;
+        Ok(CompanyAgentsProjection {
+            schema: COMPANY_AGENTS_SCHEMA.into(),
+            company_id: self.config.company_id.clone(),
+            agents: parse_agents(&value, &self.config.company_id),
+        })
+    }
+
     async fn activity_value(&self, chat_id: Option<&str>, limit: usize) -> Result<Value, String> {
         let mut value = self.get("governance/events").await?;
         if let Some(events) = value.get_mut("events").and_then(Value::as_array_mut) {
@@ -450,6 +468,65 @@ fn rows<'a>(value: &'a Value, key: &str) -> &'a [Value] {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[])
+}
+
+/// The roster request must stay inside the server's 1..=500 clamp so an
+/// oversized UI request cannot turn into a 4xx surprise.
+fn roster_limit(requested: Option<usize>) -> usize {
+    requested.unwrap_or(200).clamp(1, 500)
+}
+
+/// Reduce the roster response to the summary projection. `adapter_config`,
+/// budgets, and timestamps are dropped here at the host seam so they can never
+/// reach RPC/UI state; free-text fields cross only sanitized.
+fn parse_agents(value: &Value, company_id: &str) -> Vec<CompanyAgentProjection> {
+    rows(value, "agents")
+        .iter()
+        .filter_map(|row| {
+            let agent_id = string_field(row, "id")?;
+            let name = string_field(row, "name")?;
+            let title = row
+                .get("title")
+                .and_then(Value::as_str)
+                .map(sanitize_public_text)
+                .filter(|title| !title.is_empty());
+            let briefing = row
+                .get("briefing")
+                .and_then(Value::as_str)
+                .map(sanitize_public_text)
+                .filter(|briefing| !briefing.is_empty());
+            let reports_to = row
+                .get("reports_to")
+                .or_else(|| row.get("reportsTo"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let adapter_type = row
+                .get("adapter_type")
+                .or_else(|| row.get("adapterType"))
+                .and_then(Value::as_str)
+                .map(sanitize_public_text)
+                .filter(|adapter| !adapter.is_empty());
+            let sort_order = row
+                .get("sort_order")
+                .or_else(|| row.get("sortOrder"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0) as i32;
+            Some(CompanyAgentProjection {
+                agent_id,
+                company_id: company_id.to_owned(),
+                name: sanitize_public_text(&name),
+                role: string_field(row, "role")
+                    .map(|role| sanitize_public_text(&role))
+                    .unwrap_or_else(|| "member".to_owned()),
+                title,
+                briefing,
+                reports_to,
+                adapter_type,
+                status: string_field(row, "status").unwrap_or_else(|| "active".to_owned()),
+                sort_order,
+            })
+        })
+        .collect()
 }
 
 fn parse_goals(value: &Value, company_id: &str) -> Vec<GoalProjection> {
@@ -725,6 +802,7 @@ impl CompanySurfacesRpc {
                 | methods::READ_COMPANY_EVIDENCE
                 | methods::WRITE_WORKSPACE_FILE
                 | methods::ACCEPT_COMPANY_FOLLOW_UP
+                | methods::READ_COMPANY_AGENTS
         )
     }
 }
@@ -777,6 +855,11 @@ impl RpcService for CompanySurfacesRpc {
                         .map_err(RpcError::Failed)?,
                 )
             }
+            methods::READ_COMPANY_AGENTS => {
+                let params: AgentsParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(&client.agents(&params).await.map_err(RpcError::Failed)?)
+            }
             methods::ACCEPT_COMPANY_FOLLOW_UP => {
                 let params: FollowUpParams = serde_json::from_value(params)
                     .map_err(|error| RpcError::BadParams(error.to_string()))?;
@@ -819,6 +902,61 @@ mod tests {
         assert_eq!(body["meta"]["kind"], "company_os_desktop_follow_up");
         assert_eq!(body["meta"]["follow_up_id"], "follow-up-1");
         assert!(body.get("note").is_none());
+    }
+
+    #[test]
+    fn agents_projection_is_summary_only_and_sanitized() {
+        let company_id = "00000000-0000-0000-0000-000000000001";
+        let agents = parse_agents(
+            &serde_json::json!({
+                "agents": [
+                    {
+                        "id": "a-1", "name": "builder", "role": "admin",
+                        "title": "Practical partner", "status": "active", "sort_order": 2,
+                        "briefing": "Implements product work directly.",
+                        "adapter_type": "claude-code",
+                        "adapter_config": {"api_key": "sk-or-secret", "endpoint": "http://x"},
+                        "budget_monthly_cents": 120000,
+                        "reports_to": "a-0"
+                    },
+                    {
+                        "id": "a-2", "name": "berdy", "role": "member",
+                        "status": "paused", "sort_order": 1,
+                        "briefing": "Authorization: Bearer sk-or-v1-leaked"
+                    },
+                    {"name": "no-id-row", "role": "member"}
+                ]
+            }),
+            company_id,
+        );
+        assert_eq!(agents.len(), 2, "a row without an id must be dropped");
+        assert_eq!(agents[0].agent_id, "a-1");
+        assert_eq!(agents[0].company_id, company_id);
+        assert_eq!(agents[0].adapter_type.as_deref(), Some("claude-code"));
+        assert_eq!(agents[0].reports_to.as_deref(), Some("a-0"));
+        assert_eq!(agents[0].sort_order, 2);
+        assert_eq!(agents[1].status, "paused");
+        // The briefing that contained credential-shaped text crosses redacted.
+        assert!(
+            !agents[1]
+                .briefing
+                .as_deref()
+                .unwrap_or("")
+                .contains("sk-or-")
+        );
+        // The projection has no adapter-config or budget surface at all.
+        let serialized = serde_json::to_string(&agents).unwrap();
+        assert!(!serialized.contains("adapterConfig"));
+        assert!(!serialized.contains("sk-or-secret"));
+        assert!(!serialized.contains("budget"));
+        assert!(!serialized.contains("120000"));
+    }
+
+    #[test]
+    fn agents_request_clamps_the_roster_limit() {
+        assert_eq!(roster_limit(None), 200);
+        assert_eq!(roster_limit(Some(0)), 1);
+        assert_eq!(roster_limit(Some(2_000)), 500);
     }
 
     #[test]
