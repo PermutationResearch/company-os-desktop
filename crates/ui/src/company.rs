@@ -1765,6 +1765,20 @@ impl AgentsPage {
             .into_any_element()
     }
 
+    /// A visible field boundary around a composer input — bare inputs read as
+    /// loose text on the glass background (user report from the first spin).
+    fn input_well(theme: &Theme, height: f32, input: Entity<ComposerInput>) -> AnyElement {
+        div()
+            .h(px(height))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(crate::theme::wash(0.03))
+            .px(px(6.0))
+            .child(input)
+            .into_any_element()
+    }
+
     fn render_editor(
         &mut self,
         agent: &CompanyAgentProjection,
@@ -1873,6 +1887,7 @@ impl AgentsPage {
             .flex()
             .flex_col()
             .gap(px(14.0))
+            .max_w(px(640.0))
             .child(
                 div()
                     .id("company-agents-back")
@@ -1920,26 +1935,18 @@ impl AgentsPage {
                     ),
             )
             .child(Self::field_label(&theme, "Title"))
-            .child(div().h(px(36.0)).child(self.title_input.clone()))
+            .child(Self::input_well(&theme, 36.0, self.title_input.clone()))
             .child(Self::field_label(&theme, "Persona briefing"))
-            .child(
-                div()
-                    .h(px(180.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(self.briefing_input.clone()),
-            )
+            .child(Self::input_well(&theme, 180.0, self.briefing_input.clone()))
             .child(Self::field_label(
                 &theme,
                 "Monthly budget (USD, empty = none)",
             ))
-            .child(
-                div()
-                    .h(px(36.0))
-                    .w(px(220.0))
-                    .child(self.budget_input.clone()),
-            )
+            .child(div().w(px(220.0)).child(Self::input_well(
+                &theme,
+                36.0,
+                self.budget_input.clone(),
+            )))
             .child(Self::field_label(&theme, "Status"))
             .child(
                 div()
@@ -2057,6 +2064,7 @@ impl AgentsPage {
             .flex()
             .flex_col()
             .gap(px(14.0))
+            .max_w(px(640.0))
             .child(
                 div()
                     .id("company-agents-create-back")
@@ -2087,38 +2095,49 @@ impl AgentsPage {
                             let solid = gpui::hsla(agent_hue(name), 0.5, 0.55, 1.0);
                             div()
                                 .id(SharedString::from(format!("agent-preset-{name}")))
-                                .px(px(9.0))
-                                .py(px(5.0))
-                                .rounded(px(7.0))
+                                .pl(px(5.0))
+                                .pr(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(9.0))
                                 .bg(solid.opacity(0.15))
                                 .text_color(solid)
                                 .cursor_pointer()
                                 .text_size(px(11.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
                                 .on_click(
                                     cx.listener(move |this, _, _, cx| this.apply_preset(index, cx)),
                                 )
+                                .when_some(preset_avatar(name), |el, image| {
+                                    el.child(
+                                        div()
+                                            .size(px(22.0))
+                                            .flex_none()
+                                            .rounded(px(5.0))
+                                            .overflow_hidden()
+                                            .bg(gpui::hsla(0.0, 0.0, 1.0, 1.0))
+                                            .child(
+                                                img(image)
+                                                    .size_full()
+                                                    .object_fit(gpui::ObjectFit::Cover),
+                                            ),
+                                    )
+                                })
                                 .child(SharedString::from((*name).to_owned()))
                         }),
                 ),
             )
             .child(Self::field_label(&theme, "Name (immutable identifier)"))
-            .child(
-                div()
-                    .h(px(36.0))
-                    .w(px(320.0))
-                    .child(self.name_input.clone()),
-            )
+            .child(div().w(px(320.0)).child(Self::input_well(
+                &theme,
+                36.0,
+                self.name_input.clone(),
+            )))
             .child(Self::field_label(&theme, "Title"))
-            .child(div().h(px(36.0)).child(self.title_input.clone()))
+            .child(Self::input_well(&theme, 36.0, self.title_input.clone()))
             .child(Self::field_label(&theme, "Persona briefing"))
-            .child(
-                div()
-                    .h(px(180.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(self.briefing_input.clone()),
-            )
+            .child(Self::input_well(&theme, 180.0, self.briefing_input.clone()))
             .child(
                 div()
                     .flex()
@@ -2258,6 +2277,10 @@ impl Render for AgentsPage {
             .as_ref()
             .map(|roster| roster.agents.len())
             .unwrap_or(0);
+        // The gallery chrome (count header, refresh, subtitle) belongs to the
+        // gallery only; the create/editor views carry their own back row and
+        // heading, so stacking both read as a duplicated page (user report).
+        let gallery_chrome = !self.creating && editing.is_none();
         div()
             .id("company-os-agents")
             .size_full()
@@ -2272,45 +2295,47 @@ impl Render for AgentsPage {
                     .flex()
                     .flex_col()
                     .gap(px(18.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .child(
-                                div().flex_1().child(
+                    .when(gallery_chrome, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div().flex_1().child(
+                                        div()
+                                            .text_size(px(22.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.text)
+                                            .child(SharedString::from(if count > 0 {
+                                                format!("Agents · {count}")
+                                            } else {
+                                                "Agents".to_owned()
+                                            })),
+                                    ),
+                                )
+                                .child(
                                     div()
-                                        .text_size(px(22.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme.text)
-                                        .child(SharedString::from(if count > 0 {
-                                            format!("Agents · {count}")
-                                        } else {
-                                            "Agents".to_owned()
-                                        })),
+                                        .id("company-agents-refresh")
+                                        .px(px(10.0))
+                                        .py(px(7.0))
+                                        .rounded(px(7.0))
+                                        .bg(theme.glass_hover())
+                                        .cursor_pointer()
+                                        .on_click(refresh)
+                                        .text_size(px(11.0))
+                                        .child("Refresh"),
                                 ),
-                            )
-                            .child(
-                                div()
-                                    .id("company-agents-refresh")
-                                    .px(px(10.0))
-                                    .py(px(7.0))
-                                    .rounded(px(7.0))
-                                    .bg(theme.glass_hover())
-                                    .cursor_pointer()
-                                    .on_click(refresh)
-                                    .text_size(px(11.0))
-                                    .child("Refresh"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(theme.text_muted)
-                            .child(
-                                "Projection of the governed Company OS workforce roster. Edits \
-                                 cross the admission-checked Company OS routes and record receipts.",
-                            ),
-                    )
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child(
+                                    "Projection of the governed Company OS workforce roster. Edits \
+                                     cross the admission-checked Company OS routes and record receipts.",
+                                ),
+                        )
+                    })
                     .child(body),
             )
     }
