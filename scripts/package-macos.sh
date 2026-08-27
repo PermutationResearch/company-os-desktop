@@ -16,7 +16,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 command -v cargo >/dev/null 2>&1 || PATH="$HOME/.cargo/bin:$PATH"
 VERSION="$(grep -m1 '^version' "$ROOT/Cargo.toml" | sed 's/.*"\(.*\)".*/\1/')"
 ARCH="$(uname -m)" # arm64 on Apple silicon runners
-OUT_DIR="$ROOT/target/package"
+TARGET_DIR="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+OUT_DIR="$TARGET_DIR/package"
 APP="$OUT_DIR/Company OS.app"
 DMG="$OUT_DIR/company-os-desktop-$VERSION-macos-$ARCH.dmg"
 APP_TARBALL="$OUT_DIR/company-os-desktop-$VERSION-macos-$ARCH-app.tar.gz"
@@ -26,7 +27,7 @@ cargo build --release -p company-os-desktop
 
 rm -rf "$APP" "$DMG" "$APP_TARBALL"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-install -m 755 "$ROOT/target/release/company-os-desktop" "$APP/Contents/MacOS/company-os-desktop"
+install -m 755 "$TARGET_DIR/release/company-os-desktop" "$APP/Contents/MacOS/company-os-desktop"
 printf '%s\n' "$ROOT/../.." >"$APP/Contents/Resources/hsmii-home"
 sed "s/__VERSION__/$VERSION/" "$ROOT/dist/macos/Info.plist" >"$APP/Contents/Info.plist"
 

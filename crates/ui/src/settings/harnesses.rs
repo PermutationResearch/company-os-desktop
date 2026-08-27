@@ -47,13 +47,13 @@ pub fn blurb(harness: HarnessId) -> &'static str {
         HarnessId::Grok => "xAI's Grok Build agent (grok CLI).",
         HarnessId::Hermes => "Nous Research's Hermes Agent (hermes CLI).",
         HarnessId::Pi => {
-            "The pi coding agent; the default Company OS lane admits it through the broker."
+            "Pi with governed OpenRouter, Codex-subscription, or Claude-subscription models."
         }
         HarnessId::Omp => {
-            "Oh My Pi's native ACP agent; the default Company OS lane admits it through the broker."
+            "Oh My Pi with governed Codex, Claude, and configured local model providers."
         }
         HarnessId::OpenRouter => {
-            "Free OpenRouter models over a text-only OpenAI-compatible connection; set OPENROUTER_API_KEY."
+            "Free OpenRouter models with Company OS tools, approvals, and correlated receipts."
         }
         HarnessId::Local => {
             "Local OpenAI-compatible models (Ollama, LM Studio or vLLM); set ZERON_LOCAL_BASE_URL."
@@ -66,7 +66,7 @@ pub fn blurb(harness: HarnessId) -> &'static str {
 /// providers use [`availability_hint`] instead.
 pub fn cli_name(harness: HarnessId) -> &'static str {
     match harness {
-        HarnessId::CompanyOs => "company-os-acp",
+        HarnessId::CompanyOs => "Company OS provider broker",
         HarnessId::ClaudeCode => "claude",
         HarnessId::Codex => "codex",
         HarnessId::Cursor => "cursor-agent",
@@ -85,7 +85,7 @@ pub fn cli_name(harness: HarnessId) -> &'static str {
 /// CLIs.
 pub fn availability_hint(harness: HarnessId) -> &'static str {
     match harness {
-        HarnessId::OpenRouter => "Set OPENROUTER_API_KEY to enable",
+        HarnessId::OpenRouter => "Install or configure the Company OS provider broker",
         HarnessId::Local => "Set ZERON_LOCAL_BASE_URL (or OLLAMA_HOST) to enable",
         _ => "",
     }
@@ -534,7 +534,7 @@ mod tests {
 
     #[test]
     fn compatible_harnesses_show_environment_hints() {
-        assert!(availability_hint(HarnessId::OpenRouter).contains("OPENROUTER_API_KEY"));
+        assert!(availability_hint(HarnessId::OpenRouter).contains("Company OS provider broker"));
         assert!(availability_hint(HarnessId::Local).contains("ZERON_LOCAL_BASE_URL"));
     }
 }

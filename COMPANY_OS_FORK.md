@@ -25,23 +25,27 @@ web console or HSM-II's Ratatui client used over SSH and on low-resource hosts.
 
 ## Runtime wiring
 
-The default harness is `company-os`. It launches HSM-II's
 The default harness is `company-os`. When the headed app opens, it also starts
 or reuses the repository's canonical `scripts/company-os --no-open` launcher;
 the app retains and gracefully stops that launcher only when it owns it.
 Set `COMPANY_OS_DESKTOP_AUTOSTART=0` for an explicit local-only launch. It launches HSM-II's
-`scripts/company-os-acp` boundary through `COMPANY_OS_ACP_EXECUTABLE` or an
-`HSMII_HOME` installation. Codex, Claude Code, Pi, and Oh My Pi are separate
+Company OS provider broker with the Zeron-selected `stealth/ox-alpha` model.
+The default picker entry and the explicit `OpenRouter (Company OS)` entry share
+this exact governed route, including scoped MCP tools and run receipts. The
+lower-level `scripts/company-os-acp` boundary remains available for standalone
+authenticated ACP integrations, but is not a second desktop execution path.
+Codex, Claude Code, Pi, and Oh My Pi are separate
 picker choices. In the default lane each is admitted as its own Company OS
 provider run (`Company OS → Codex`, `Company OS → OMP`, and so on), with
 identity, policy, scoped tools, approvals, memory/context, and receipts kept
 outside the provider runtime. `COMPANY_OS_DESKTOP_RUNTIME=direct` is the
 explicit local/development escape hatch and is not Company OS business truth.
 
-Provider selection is one runtime per turn. The desktop does not infer a
-second governed provider from an agent's model configuration, so
-`Codex-inside-OMP` is rejected as an unsupported nested stack until a reviewed
-adapter contract exists. The governed provider lane requires the installed
+Provider selection is one harness runtime per turn. Pi and OMP may select an
+explicit provider-qualified Codex or Claude subscription model, but that does
+not launch a second ACP runtime inside them: the receipt records the Pi/OMP
+harness plus the exact model identity. An implicit nested runtime remains
+unsupported. The governed provider lane requires the installed
 `company-os-provider-broker` (or `COMPANY_OS_PROVIDER_BROKER_EXECUTABLE`). This
 fork ships the broker at `<HSMII_HOME>/scripts/company-os-provider-broker`; it
 validates the server-issued provider/company/principal/scope/run grant, loads
@@ -59,7 +63,17 @@ Company OS receipts, or the desktop transcript. If the local Codex login is
 missing or malformed, OMP remains selectable but reports its normal provider
 authentication error instead of falling back to an ungoverned runtime.
 
-The picker also supports two explicit, text-only OpenAI-compatible adapters:
+Pi exposes explicit OpenRouter-free, Codex-subscription, and
+Claude-subscription model rows. Its broker creates a mode-0700 private HOME,
+agent directory, session, launch directory, and MCP configuration for every
+turn. Only the selected provider's short-lived access credential is written to
+that temporary runtime; refresh tokens, unrelated Pi credentials, ambient MCP
+configuration, and provider defaults are excluded. The admitted model is also
+passed on Pi's command line, so a different default cannot silently run.
+
+In `COMPANY_OS_DESKTOP_RUNTIME=direct`, the picker also supports two explicit,
+text-only OpenAI-compatible adapters. These are development lanes, not the
+default governed OpenRouter row:
 
 - `OpenRouter` reads `OPENROUTER_API_KEY` (or the Zeron-prefixed equivalent),
   discovers `/v1/models`, and only offers models with a `:free` id or zero

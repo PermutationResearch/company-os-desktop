@@ -22,7 +22,8 @@ use gpui::{
 
 use zeron_engine::registry::HarnessDescriptor;
 use zeron_proto::{
-    ChatConfig, FolderListing, HarnessId, Model, ReasoningLevel, RepoRef, SandboxLevel, Space,
+    ChatConfig, FolderListing, HarnessId, Model, ModelReadiness, ReasoningLevel, RepoRef,
+    SandboxLevel, Space,
 };
 use zeron_rpc::methods;
 
@@ -139,7 +140,69 @@ impl ResolvedRunConfig {
 /// lead with the flagship — zeron's `pickDefaultModel` Opus preference maps to
 /// the same row here).
 pub fn default_model(models: &[Model]) -> Option<&Model> {
-    models.first()
+    models.iter().find(|model| model.readiness.selectable())
+}
+
+fn model_catalog_needs_load(slot: Option<&Loadable<Vec<Model>>>, force: bool) -> bool {
+    match slot {
+        None | Some(Loadable::Idle) => true,
+        Some(Loadable::Loading) => false,
+        Some(Loadable::Ready(_)) | Some(Loadable::Error(_)) => force,
+    }
+}
+
+/// Enter a model-catalog load without hiding a usable catalog during an
+/// explicit refresh. The traits trigger and its anchored menu are derived
+/// from the selected loaded model, so replacing `Ready` with `Loading` on the
+/// trigger press unmounts the trigger before its popup can paint.
+fn begin_model_catalog_load(slot: &mut Loadable<Vec<Model>>, force: bool) {
+    let keep_loaded = force && matches!(slot, Loadable::Ready(_));
+    if !keep_loaded {
+        *slot = Loadable::Loading;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadinessTone {
+    Success,
+    Danger,
+    Warning,
+}
+
+fn model_readiness_presentation(
+    readiness: &ModelReadiness,
+) -> (&'static str, ReadinessTone, Option<String>) {
+    match readiness {
+        ModelReadiness::Ready => ("Ready", ReadinessTone::Success, None),
+        ModelReadiness::LoginRequired { message } => {
+            ("Login", ReadinessTone::Danger, Some(message.clone()))
+        }
+        ModelReadiness::QuotaExhausted { message, retry_at } => (
+            "Quota",
+            ReadinessTone::Danger,
+            Some(match retry_at {
+                Some(retry_at) => format!("{message} · resets {retry_at}"),
+                None => message.clone(),
+            }),
+        ),
+        ModelReadiness::Unknown { message } => {
+            ("Check", ReadinessTone::Warning, Some(message.clone()))
+        }
+    }
+}
+
+fn model_search_sort_key(
+    rank: usize,
+    model: &Model,
+    favorite: bool,
+    input_ix: usize,
+) -> (usize, usize, usize, usize) {
+    (
+        rank,
+        (!model.readiness.selectable()) as usize,
+        (!favorite) as usize,
+        input_ix,
+    )
 }
 
 /// A model's default reasoning: X-High when the ladder offers it (zeron
@@ -871,6 +934,9 @@ impl Pickers {
                 // possibly from another viewer) — every open revalidates,
                 // keeping current rows visible until the fresh catalog lands.
                 self.ensure_harnesses(true, cx);
+                if let Some(harness) = self.effective_harness(cx) {
+                    self.ensure_models(harness, true, cx);
+                }
                 self.prefetch_models(cx);
             }
             // Projects and devices are already synced state — nothing to load.
@@ -950,25 +1016,23 @@ impl Pickers {
             targets.push(effective);
         }
         for harness in targets {
-            self.ensure_models(harness, cx);
+            self.ensure_models(harness, false, cx);
         }
     }
 
-    fn ensure_models(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
-        // Absent or Idle only — same render-loop hazard as `ensure_harnesses`;
-        // the retry row clears the map to re-arm.
-        if self
-            .models
-            .get(&harness)
-            .is_some_and(|slot| !matches!(slot, Loadable::Idle))
-        {
+    fn ensure_models(&mut self, harness: HarnessId, force: bool, cx: &mut Context<Self>) {
+        // Render-loop prefetches load only an idle slot. A deliberate picker
+        // open may refresh Ready/Error so a transient Company OS startup
+        // failure cannot remain latched as "Login" for the whole app session.
+        if !model_catalog_needs_load(self.models.get(&harness), force) {
             return;
         }
         let Some(engine) = self.engine(cx) else {
             return;
         };
         let target = self.space_target(cx);
-        self.models.insert(harness, Loadable::Loading);
+        let slot = self.models.entry(harness).or_insert(Loadable::Idle);
+        begin_model_catalog_load(slot, force);
         cx.spawn(async move |this, cx| {
             let mut params = serde_json::json!({ "harness": harness });
             if let (Some(target), Some(object)) = (&target, params.as_object_mut()) {
@@ -1211,7 +1275,7 @@ impl Pickers {
             self.save_defaults();
         }
         self.model_scroll.set_offset(gpui::Point::default());
-        self.ensure_models(harness, cx);
+        self.ensure_models(harness, false, cx);
         // Re-anchor the keyboard highlight onto the new harness's selected row.
         self.active = self.selected_model_index(cx);
         cx.notify();
@@ -1406,7 +1470,7 @@ impl Pickers {
             // Rank: label prefix < label substring < harness-name hit;
             // stars, then input order, break ties (t3 modelPickerSearch's
             // field ladder + favorite boost, collapsed to our ranks).
-            let mut ranked: Vec<(usize, usize, usize, ModelRowData)> = Vec::new();
+            let mut ranked: Vec<(usize, usize, usize, usize, ModelRowData)> = Vec::new();
             let mut input_ix = 0usize;
             for descriptor in &descriptors {
                 let Some(models) = self.models.get(&descriptor.id).and_then(|l| l.ready()) else {
@@ -1420,14 +1484,24 @@ impl Pickers {
                     )
                     .map(|rank| rank + 2);
                     if let Some(rank) = by_label.into_iter().chain(by_harness).min() {
-                        let starred = !self.defaults.is_favorite(descriptor.id, &model.id);
-                        ranked.push((rank, starred as usize, input_ix, row(descriptor, model)));
+                        let favorite = self.defaults.is_favorite(descriptor.id, &model.id);
+                        let (rank, unavailable, unstarred, input_ix) =
+                            model_search_sort_key(rank, model, favorite, input_ix);
+                        ranked.push((
+                            rank,
+                            unavailable,
+                            unstarred,
+                            input_ix,
+                            row(descriptor, model),
+                        ));
                     }
                     input_ix += 1;
                 }
             }
-            ranked.sort_by_key(|(rank, unstarred, ix, _)| (*rank, *unstarred, *ix));
-            return ranked.into_iter().map(|(_, _, _, row)| row).collect();
+            ranked.sort_by_key(|(rank, unavailable, unstarred, ix, _)| {
+                (*rank, *unavailable, *unstarred, *ix)
+            });
+            return ranked.into_iter().map(|(_, _, _, _, row)| row).collect();
         }
         match self.model_rail {
             ModelRail::Favorites => {
@@ -1495,6 +1569,9 @@ impl Pickers {
         let Some(row) = self.visible_model_rows(cx).into_iter().nth(ix) else {
             return;
         };
+        if !row.model.readiness.selectable() {
+            return;
+        }
         if self.effective_harness(cx) != Some(row.harness) {
             if self.harness_locked(cx) {
                 return;
@@ -2885,6 +2962,14 @@ impl Pickers {
                     let harness_name = row.harness_name.clone();
                     let harness = row.harness;
                     let star_model = row.model.id.clone();
+                    let is_selectable = row.model.readiness.selectable();
+                    let (readiness_badge, readiness_tone, readiness_detail) =
+                        model_readiness_presentation(&row.model.readiness);
+                    let readiness_color = match readiness_tone {
+                        ReadinessTone::Success => theme.success,
+                        ReadinessTone::Danger => theme.danger,
+                        ReadinessTone::Warning => theme.warning,
+                    };
                     let mut el = div()
                         .id(("model-row", ix))
                         .px(px(8.0))
@@ -2894,7 +2979,8 @@ impl Pickers {
                         .flex_row()
                         .items_center()
                         .gap(px(10.0))
-                        .cursor_pointer();
+                        .when(is_selectable, |el| el.cursor_pointer())
+                        .when(!is_selectable, |el| el.opacity(0.58));
                     // ONE moving highlight (t3/Base-UI combobox): hovering
                     // moves the keyboard cursor instead of painting its own
                     // wash, so hover + arrow cursor can never wear two
@@ -2927,11 +3013,32 @@ impl Pickers {
                                 .child(
                                     div()
                                         .w_full()
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.text)
-                                        .child(label),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(12.5))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.text)
+                                                .child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(readiness_color.opacity(0.11))
+                                                .text_size(px(9.5))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(readiness_color)
+                                                .child(readiness_badge),
+                                        ),
                                 )
                                 .child(
                                     // Harness identity subline (t3
@@ -2958,9 +3065,18 @@ impl Pickers {
                                                 .text_color(theme.text_muted.opacity(0.7))
                                                 .child(harness_name),
                                         ),
-                                ),
+                                )
+                                .when_some(readiness_detail, |column, detail| {
+                                    column.child(
+                                        div()
+                                            .w_full()
+                                            .text_size(px(10.5))
+                                            .text_color(readiness_color)
+                                            .child(detail),
+                                    )
+                                }),
                         );
-                    if ix < 9 {
+                    if is_selectable && ix < 9 {
                         el = el.child(popover::kbd_hint(&theme, &format!("⌘{}", ix + 1)));
                     }
                     el = el.child(
@@ -3686,6 +3802,7 @@ mod tests {
             description: None,
             reasoning_levels: Vec::new(),
             options: Vec::new(),
+            readiness: ModelReadiness::Ready,
         }
     }
 
@@ -3806,6 +3923,7 @@ mod tests {
                     default_choice: "normal".into(),
                 },
             ],
+            readiness: ModelReadiness::Ready,
         };
         let mut selections = serde_json::Map::new();
         selections.insert("context".into(), serde_json::Value::String("1m".into()));
@@ -3967,25 +4085,105 @@ mod tests {
     }
 
     #[test]
-    fn default_model_is_first_catalog_row() {
-        let models = vec![
-            Model {
-                id: "flagship".into(),
-                label: "Flagship".into(),
-                description: None,
-                reasoning_levels: vec![],
-                options: vec![],
-            },
-            Model {
-                id: "fast".into(),
-                label: "Fast".into(),
-                description: None,
-                reasoning_levels: vec![],
-                options: vec![],
-            },
-        ];
-        assert_eq!(default_model(&models).map(|m| &*m.id), Some("flagship"));
+    fn default_model_skips_authoritatively_unavailable_rows() {
+        let mut blocked = bare_model("codex", "Codex subscription");
+        blocked.readiness = ModelReadiness::QuotaExhausted {
+            message: "Codex subscription usage is exhausted".into(),
+            retry_at: Some("2026-08-23T03:48:54+00:00".into()),
+        };
+        let ready = bare_model("claude", "Claude subscription");
+        let models = vec![blocked.clone(), ready];
+        assert_eq!(default_model(&models).map(|m| &*m.id), Some("claude"));
+        assert!(default_model(&[blocked]).is_none());
         assert!(default_model(&[]).is_none());
+    }
+
+    #[test]
+    fn opening_the_picker_refreshes_a_latched_model_catalog() {
+        let models = vec![bare_model("openrouter/stealth/ox-alpha", "Ox Alpha")];
+        assert!(!model_catalog_needs_load(
+            Some(&Loadable::Ready(models.clone())),
+            false
+        ));
+        assert!(model_catalog_needs_load(
+            Some(&Loadable::Ready(models)),
+            true
+        ));
+        assert!(model_catalog_needs_load(
+            Some(&Loadable::Error("startup transport failure".into())),
+            true
+        ));
+        assert!(!model_catalog_needs_load(
+            Some(&Loadable::<Vec<Model>>::Loading),
+            true
+        ));
+    }
+
+    #[test]
+    fn forced_model_refresh_keeps_loaded_traits_visible() {
+        let models = vec![bare_model("gpt-5.6-luna", "GPT-5.6-Luna")];
+        let mut loaded = Loadable::Ready(models.clone());
+
+        begin_model_catalog_load(&mut loaded, true);
+
+        assert!(matches!(loaded, Loadable::Ready(current) if current == models));
+
+        let mut failed = Loadable::<Vec<Model>>::Error("startup unavailable".into());
+        begin_model_catalog_load(&mut failed, true);
+        assert!(matches!(failed, Loadable::Loading));
+    }
+
+    #[test]
+    fn readiness_presentation_preserves_login_and_exact_quota_reset() {
+        let login = ModelReadiness::LoginRequired {
+            message: "Sign in to Claude for Pi".into(),
+        };
+        assert_eq!(
+            model_readiness_presentation(&login),
+            (
+                "Login",
+                ReadinessTone::Danger,
+                Some("Sign in to Claude for Pi".into())
+            )
+        );
+
+        let quota = ModelReadiness::QuotaExhausted {
+            message: "Codex subscription usage is exhausted".into(),
+            retry_at: Some("2026-08-23T03:48:54+00:00".into()),
+        };
+        assert_eq!(
+            model_readiness_presentation(&quota),
+            (
+                "Quota",
+                ReadinessTone::Danger,
+                Some(
+                    "Codex subscription usage is exhausted · resets 2026-08-23T03:48:54+00:00"
+                        .into()
+                )
+            )
+        );
+        assert!(!login.selectable());
+        assert!(!quota.selectable());
+        assert!(
+            ModelReadiness::Unknown {
+                message: "Probe unavailable".into()
+            }
+            .selectable()
+        );
+    }
+
+    #[test]
+    fn search_ranking_prefers_ready_composition_over_blocked_composition() {
+        let ready_omp_claude = bare_model("anthropic/claude-opus-4-7", "Claude subscription");
+        let mut blocked_pi_claude = ready_omp_claude.clone();
+        blocked_pi_claude.readiness = ModelReadiness::LoginRequired {
+            message: "Pi provider login required".into(),
+        };
+
+        assert!(
+            model_search_sort_key(0, &ready_omp_claude, false, 1)
+                < model_search_sort_key(0, &blocked_pi_claude, false, 0)
+        );
     }
 
     #[test]

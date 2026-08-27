@@ -680,6 +680,12 @@ impl WorkspaceHost {
         }
     }
 
+    /// Remove a torn-down child from the registry-backed WatchSessions
+    /// projection without touching its chat row or transcript document.
+    pub fn delete_session(&self, chat_id: &str) {
+        self.mutate(|doc| doc.delete_session(chat_id));
+    }
+
     // ── Mutate surface (LWW writes accepted from any device) ────────────────
 
     /// Create a chat, usually *in a project*: the project fixes the host device

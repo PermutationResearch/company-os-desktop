@@ -322,11 +322,8 @@ async fn queued_run_command_executes_end_to_end() {
     }
     assert_eq!(broadcast_count, mock_script().len());
 
-    // Final session status: Idle.
-    assert_eq!(
-        core.sessions.session_status(CHAT).map(|s| s.status),
-        Some(SessionStatus::Idle)
-    );
+    // The finite mock child has exited, so its session projection is gone.
+    assert!(core.sessions.session_status(CHAT).is_none());
 }
 
 #[tokio::test]
@@ -361,16 +358,21 @@ async fn session_status_transitions_idle_working_idle() {
             .expect("status change before timeout")
             .map(|_| watch.borrow().first().map(|s| s.status))
             .expect("watch alive");
-        if let Some(status) = status {
-            if seen.last() != Some(&status) {
-                seen.push(status);
-            }
-            if status == SessionStatus::Idle {
-                break;
-            }
+        if seen.last() != Some(&status) {
+            seen.push(status);
+        }
+        if status.is_none() && seen.contains(&Some(SessionStatus::Idle)) {
+            break;
         }
     }
-    assert_eq!(seen, vec![SessionStatus::Working, SessionStatus::Idle]);
+    assert_eq!(
+        seen,
+        vec![
+            Some(SessionStatus::Working),
+            Some(SessionStatus::Idle),
+            None,
+        ]
+    );
 }
 
 #[tokio::test]
@@ -440,10 +442,7 @@ async fn interrupt_stamps_streaming_entry_aborted() {
     // Journal closed with a Done — nothing left to recover.
     let journal = RunJournal::open(dir.path().join("orgs/dev-org/dev-user/journals")).unwrap();
     assert!(journal.stale_sessions().unwrap().is_empty());
-    assert_eq!(
-        core.sessions.session_status(CHAT).map(|s| s.status),
-        Some(SessionStatus::Idle)
-    );
+    assert!(core.sessions.session_status(CHAT).is_none());
 }
 
 #[tokio::test]
@@ -476,8 +475,8 @@ async fn steer_with_no_live_run_falls_back_to_new_turn() {
     )
     .await;
     wait_for(
-        || core.sessions.session_status(CHAT).map(|s| s.status) == Some(SessionStatus::Idle),
-        "first run settled",
+        || core.sessions.session_status(CHAT).is_none(),
+        "first child to tear down",
     )
     .await;
 
@@ -661,10 +660,7 @@ async fn recover_stale_journal_stamps_aborted_on_boot() {
             ..
         }
     ));
-    assert_eq!(
-        core.sessions.session_status(CHAT).map(|s| s.status),
-        Some(SessionStatus::Idle)
-    );
+    assert!(core.sessions.session_status(CHAT).is_none());
 }
 
 #[tokio::test]
@@ -756,15 +752,17 @@ async fn rpc_surface_over_in_memory_transport() {
         other => panic!("unexpected part {other:?}"),
     }
 
-    // WatchSessions eventually reports the settled Idle session.
+    // WatchSessions eventually removes the finite child after teardown.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut saw_session = false;
     loop {
         let item = tokio::time::timeout_at(deadline, sessions_stream.recv())
             .await
             .expect("session update before timeout")
             .expect("stream alive");
         let list: Vec<serde_json::Value> = serde_json::from_value(item).unwrap();
-        if list.first().and_then(|s| s["status"].as_str()) == Some("idle") {
+        saw_session |= !list.is_empty();
+        if saw_session && list.is_empty() {
             break;
         }
     }
@@ -911,11 +909,11 @@ async fn respond_input_resolves_pending_question() {
             .iter()
             .any(|p| matches!(p, MessagePart::Input { resolved: true, .. }))
     }));
-    // The run task writes the Complete entry BEFORE settling the status row —
-    // wait for the transition instead of asserting the instant in between.
+    // The finite child exits after writing the Complete entry; teardown then
+    // removes its session projection.
     wait_for(
-        || core.sessions.session_status(CHAT).map(|s| s.status) == Some(SessionStatus::Idle),
-        "session to settle idle",
+        || core.sessions.session_status(CHAT).is_none(),
+        "session projection cleanup",
     )
     .await;
 }
@@ -1089,10 +1087,7 @@ async fn wrong_id_respond_is_rejected_and_correct_answer_still_resumes() {
         "answered turn to complete",
     )
     .await;
-    assert_eq!(
-        core.sessions.session_status(CHAT).map(|s| s.status),
-        Some(SessionStatus::Idle)
-    );
+    assert!(core.sessions.session_status(CHAT).is_none());
 }
 
 /// Resilience: interrupting a run that is BLOCKED on a question unparks the
@@ -1428,11 +1423,11 @@ async fn harness_emitted_input_twin_is_dropped_and_answer_resumes() {
             .iter()
             .any(|p| matches!(p, MessagePart::Input { resolved: true, .. }))
     }));
-    // The run task writes the Complete entry BEFORE settling the status row —
-    // wait for the transition instead of asserting the instant in between.
+    // The finite child exits after writing the Complete entry; teardown then
+    // removes its session projection.
     wait_for(
-        || core.sessions.session_status(CHAT).map(|s| s.status) == Some(SessionStatus::Idle),
-        "session to settle idle",
+        || core.sessions.session_status(CHAT).is_none(),
+        "session projection cleanup",
     )
     .await;
 }
@@ -1817,8 +1812,8 @@ async fn parked_session_ignores_trailing_frames_and_stays_idle() {
     );
 
     wait_for(
-        || core.sessions.session_status(CHAT).map(|s| s.status) == Some(SessionStatus::Idle),
-        "session to complete",
+        || entries_now(&core).len() == 2 && core.sessions.session_status(CHAT).is_none(),
+        "session to complete and child to tear down",
     )
     .await;
     // The trailing frames land right after the park; hold the assertion open
@@ -1826,10 +1821,10 @@ async fn parked_session_ignores_trailing_frames_and_stays_idle() {
     // re-arm (both are what the old code did).
     let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
     while tokio::time::Instant::now() < deadline {
-        assert_eq!(
+        assert_ne!(
             core.sessions.session_status(CHAT).map(|s| s.status),
-            Some(SessionStatus::Idle),
-            "trailing frames must not re-arm Working"
+            Some(SessionStatus::Working),
+            "trailing frames must not re-arm Working or recreate a projection"
         );
         let all = entries_now(&core);
         assert!(
@@ -1904,11 +1899,8 @@ async fn stale_tool_echo_after_steer_boundary_does_not_split_text() {
     );
 
     wait_for(
-        || {
-            entries_now(&core).len() == 3
-                && core.sessions.session_status(CHAT).map(|s| s.status) == Some(SessionStatus::Idle)
-        },
-        "both segments to land",
+        || entries_now(&core).len() == 3 && core.sessions.session_status(CHAT).is_none(),
+        "both segments to land and child to tear down",
     )
     .await;
     let all = entries(&core);
@@ -1984,6 +1976,9 @@ async fn parked_steer_restamps_started_at_and_idle_clears_it() {
                     // (the transition is otherwise sub-millisecond).
                     tokio::time::sleep(Duration::from_millis(400)).await;
                     let _ = tx.send(Ok(done(DoneStatus::Completed))).await;
+                    // Keep the child genuinely warm after turn two so Idle
+                    // remains projected until explicit process teardown.
+                    controls.interrupt.cancelled().await;
                 }
             });
             Ok(futures::stream::unfold(rx, |mut rx| async move {
@@ -2042,4 +2037,5 @@ async fn parked_steer_restamps_started_at_and_idle_clears_it() {
     )
     .await;
     assert_eq!(core.sessions.session_status(CHAT).unwrap().started_at, None);
+    core.shutdown().await;
 }

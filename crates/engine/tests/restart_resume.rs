@@ -566,6 +566,69 @@ async fn persistent_session_serves_multiple_turns_on_one_child() {
 }
 
 #[tokio::test]
+async fn warm_idle_session_projection_is_removed_only_after_child_teardown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(PersistentHarness {
+        runs_started: Arc::new(Mutex::new(0)),
+    }));
+    let core = EngineCore::assemble(&dir, Arc::new(registry), HarnessId::Mock, None)
+        .expect("engine core assembles");
+    pre_title(&core);
+    let local_sessions = core.sessions.watch_sessions();
+    let registry_sessions = core.workspace.watch_session_rows();
+
+    queue_run(&core, "first", "/tmp", "msg-user-1");
+    wait_for(
+        || {
+            local_sessions
+                .borrow()
+                .first()
+                .is_some_and(|session| session.status == zeron_proto::SessionStatus::Idle)
+                && registry_sessions
+                    .borrow()
+                    .first()
+                    .is_some_and(|session| session.status == zeron_proto::SessionStatus::Idle)
+        },
+        "warm child to retain its idle session projection",
+    )
+    .await;
+
+    assert!(
+        core.sessions
+            .interrupt(CHAT)
+            .await
+            .expect("interrupt child")
+    );
+    wait_for(
+        || local_sessions.borrow().is_empty() && registry_sessions.borrow().is_empty(),
+        "torn-down child session projection to disappear",
+    )
+    .await;
+
+    let chat = core
+        .workspace
+        .chat(CHAT)
+        .expect("read chat row")
+        .expect("chat identity survives session projection cleanup");
+    assert_eq!(chat.title.as_deref(), Some("Pre-titled"));
+    assert_eq!(
+        stored_harness_session(&core),
+        Some(("hs-persist".into(), Some("/tmp".into())))
+    );
+    let entries = entries_now(&core);
+    assert_eq!(entries.len(), 2, "user and assistant transcript survive");
+    assert_eq!(entries[0].role, MessageRole::User);
+    assert_eq!(entries[1].role, MessageRole::Assistant);
+    assert_eq!(entries[1].status, Some(MessageStatus::Complete));
+
+    core.shutdown().await;
+}
+
+#[tokio::test]
 async fn fresh_crash_auto_resumes_and_notes_the_interruption() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("data");

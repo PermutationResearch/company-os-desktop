@@ -272,6 +272,7 @@ mod tests {
             description: None,
             reasoning_levels: vec![],
             options: vec![],
+            readiness: Default::default(),
         }
     }
 

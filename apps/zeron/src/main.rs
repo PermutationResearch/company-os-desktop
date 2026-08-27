@@ -181,25 +181,32 @@ fn main() -> anyhow::Result<()> {
             DaemonCommand::Status => daemon::status(),
         },
         None => {
-            let _company_os_stack = CompanyOsStack::start();
+            let company_os_stack = CompanyOsStack::start().map(std::sync::Arc::new);
+            let company_os_quit_hook = company_os_stack.as_ref().map(|stack| {
+                let stack = std::sync::Arc::clone(stack);
+                std::sync::Arc::new(move || stack.shutdown()) as zeron_ui::AppQuitHook
+            });
             let edge_token = std::env::var("ZERON_EDGE_TOKEN").ok();
             // Headed: the UI probes ZERON_IPC_PORT and connects to a running
             // daemon, or embeds the engine in-process (ARCHITECTURE §1).
-            zeron_ui::run_app(zeron_ui::UiConfig {
-                data_dir: std::env::var_os("COMPANY_OS_DESKTOP_DATA_DIR")
-                    .or_else(|| std::env::var_os("ZERON_DATA_DIR"))
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(dirs_data_dir),
-                ipc_port: std::env::var("ZERON_IPC_PORT")
-                    .ok()
-                    .and_then(|p| p.parse().ok())
-                    .unwrap_or(27654),
-                edge_url: edge_url_from_env(),
-                workos_client_id: workos_client_id_from_env(&edge_token),
-                edge_token,
-                org_id: std::env::var("ZERON_ORG_ID").ok(),
-                default_harness: harness_from_env(),
-            });
+            zeron_ui::run_app(
+                zeron_ui::UiConfig {
+                    data_dir: std::env::var_os("COMPANY_OS_DESKTOP_DATA_DIR")
+                        .or_else(|| std::env::var_os("ZERON_DATA_DIR"))
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(dirs_data_dir),
+                    ipc_port: std::env::var("ZERON_IPC_PORT")
+                        .ok()
+                        .and_then(|p| p.parse().ok())
+                        .unwrap_or(27654),
+                    edge_url: edge_url_from_env(),
+                    workos_client_id: workos_client_id_from_env(&edge_token),
+                    edge_token,
+                    org_id: std::env::var("ZERON_ORG_ID").ok(),
+                    default_harness: harness_from_env(),
+                },
+                company_os_quit_hook,
+            );
             Ok(())
         }
     }
@@ -256,13 +263,14 @@ const COMPANY_OS_AUTOSTART_ENV: &str = "COMPANY_OS_DESKTOP_AUTOSTART";
 const COMPANY_OS_LAUNCHER: &str = "scripts/company-os";
 const COMPANY_OS_ALLOW_DEGRADED_ENV: &str = "HSM_COMPANY_OS_ALLOW_DEGRADED";
 const COMPANY_OS_AUTO_MIGRATE_ENV: &str = "HSM_COMPANY_OS_AUTO_MIGRATE";
+const COMPANY_OS_SKIP_BUILD_ENV: &str = "HSM_COMPANY_OS_SKIP_BUILD";
 const COMPANY_OS_WAIT_SECS_ENV: &str = "HSM_AGENTCHAT_WAIT_SECS";
 
 /// Owns the friendly Company OS launcher only when this desktop instance
 /// started it. A healthy stack makes the launcher exit without ownership, so
 /// opening the app never takes down a stack started elsewhere.
 struct CompanyOsStack {
-    child: std::process::Child,
+    child: std::sync::Mutex<Option<std::process::Child>>,
 }
 
 impl CompanyOsStack {
@@ -292,14 +300,9 @@ impl CompanyOsStack {
         let log_path = company_os_stack_log_path();
         let (stdout, stderr) = launcher_stdio(&log_path);
         let mut command = std::process::Command::new("/bin/bash");
-        command
-            .current_dir(&root)
-            .arg(&launcher)
-            .arg("--no-open");
+        command.current_dir(&root).arg(&launcher).arg("--no-open");
         apply_company_os_launcher_environment(&mut command, &root, &log_path);
-        command
-            .stdout(stdout)
-            .stderr(stderr);
+        command.stdout(stdout).stderr(stderr);
 
         match command.spawn() {
             Ok(child) => {
@@ -309,7 +312,9 @@ impl CompanyOsStack {
                     log = %log_path.display(),
                     "Company OS launcher started"
                 );
-                Some(Self { child })
+                Some(Self {
+                    child: std::sync::Mutex::new(Some(child)),
+                })
             }
             Err(error) => {
                 tracing::warn!(
@@ -321,11 +326,53 @@ impl CompanyOsStack {
             }
         }
     }
+
+    fn shutdown(&self) {
+        let mut slot = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(mut child) = slot.take() else {
+            return;
+        };
+        drop(slot);
+
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+
+        #[cfg(unix)]
+        let pid = child.id();
+        // SAFETY: the pid came from the launcher child created above.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = child.kill();
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) if std::time::Instant::now() >= deadline => break,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(test)]
+    fn from_child_for_test(child: std::process::Child) -> Self {
+        Self {
+            child: std::sync::Mutex::new(Some(child)),
+        }
+    }
 }
 
-fn company_os_allow_degraded_value(
-    existing: Option<std::ffi::OsString>,
-) -> std::ffi::OsString {
+fn company_os_allow_degraded_value(existing: Option<std::ffi::OsString>) -> std::ffi::OsString {
     existing.unwrap_or_else(|| std::ffi::OsString::from("1"))
 }
 
@@ -349,6 +396,10 @@ fn apply_company_os_launcher_environment(
         .env(
             COMPANY_OS_ALLOW_DEGRADED_ENV,
             company_os_allow_degraded_value(std::env::var_os(COMPANY_OS_ALLOW_DEGRADED_ENV)),
+        )
+        .env(
+            COMPANY_OS_SKIP_BUILD_ENV,
+            company_os_skip_build_value(std::env::var_os(COMPANY_OS_SKIP_BUILD_ENV)),
         );
     command.env(
         COMPANY_OS_AUTO_MIGRATE_ENV,
@@ -358,10 +409,40 @@ fn apply_company_os_launcher_environment(
         COMPANY_OS_WAIT_SECS_ENV,
         company_os_wait_secs_value(std::env::var_os(COMPANY_OS_WAIT_SECS_ENV)),
     );
+    if let Some(target_dir) = company_os_runtime_target_value(
+        std::env::var_os("CARGO_TARGET_DIR"),
+        &dirs_data_dir(),
+        bundled_company_os_root().is_some(),
+    ) {
+        command.env("CARGO_TARGET_DIR", target_dir);
+    }
 }
 
 fn company_os_auto_migrate_value(existing: Option<std::ffi::OsString>) -> std::ffi::OsString {
     existing.unwrap_or_else(|| std::ffi::OsString::from("0"))
+}
+
+fn company_os_skip_build_value(existing: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    // Installation is the build boundary. Finder launches must reuse the
+    // verified runtime instead of compiling a large Rust workspace on every
+    // open; developers can explicitly set 0 when they want rebuild behavior.
+    existing.unwrap_or_else(|| std::ffi::OsString::from("1"))
+}
+
+fn company_os_runtime_target_value(
+    existing: Option<std::ffi::OsString>,
+    data_dir: &std::path::Path,
+    installed_bundle: bool,
+) -> Option<std::ffi::OsString> {
+    if existing.is_some() {
+        return existing;
+    }
+    if !installed_bundle {
+        return None;
+    }
+    let target_dir = data_dir.join("runtime-target");
+    let console = target_dir.join("debug/hsm_console");
+    console.is_file().then(|| target_dir.into_os_string())
 }
 
 fn company_os_wait_secs_value(existing: Option<std::ffi::OsString>) -> std::ffi::OsString {
@@ -375,31 +456,7 @@ fn company_os_wait_secs_value(existing: Option<std::ffi::OsString>) -> std::ffi:
 
 impl Drop for CompanyOsStack {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-
-        #[cfg(unix)]
-        let pid = self.child.id();
-        // SAFETY: the pid came from the launcher child created above.
-        unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGTERM);
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = self.child.kill();
-        }
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) | Err(_) => return,
-                Ok(None) if std::time::Instant::now() >= deadline => break,
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.shutdown();
     }
 }
 
@@ -681,9 +738,10 @@ mod log_file_tests {
 #[cfg(test)]
 mod company_os_launcher_tests {
     use super::{
-        apply_company_os_launcher_environment, company_os_allow_degraded_value,
-        company_os_auto_migrate_value, company_os_wait_secs_value, compiled_company_os_root,
-        root_has_launcher,
+        CompanyOsStack, apply_company_os_launcher_environment, company_os_allow_degraded_value,
+        company_os_auto_migrate_value, company_os_runtime_target_value,
+        company_os_skip_build_value,
+        company_os_wait_secs_value, compiled_company_os_root, root_has_launcher,
     };
 
     #[test]
@@ -711,6 +769,45 @@ mod company_os_launcher_tests {
             .find(|(name, _)| *name == std::ffi::OsStr::new("RUSTC_WRAPPER"))
             .and_then(|(_, value)| value);
         assert_eq!(wrapper, Some(std::ffi::OsStr::new("")));
+    }
+
+    #[test]
+    fn desktop_launcher_reuses_the_verified_console_binary() {
+        let mut command = std::process::Command::new("/bin/true");
+        apply_company_os_launcher_environment(
+            &mut command,
+            std::path::Path::new("/tmp/company-os-root"),
+            std::path::Path::new("/tmp/company-os-stack.log"),
+        );
+        let skip_build = command
+            .get_envs()
+            .find(|(name, _)| *name == std::ffi::OsStr::new("HSM_COMPANY_OS_SKIP_BUILD"))
+            .and_then(|(_, value)| value);
+        assert_eq!(skip_build, Some(std::ffi::OsStr::new("1")));
+        assert_eq!(
+            company_os_skip_build_value(Some(std::ffi::OsString::from("0"))),
+            std::ffi::OsString::from("0")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_launcher_prefers_a_durable_managed_runtime() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let data_dir = tempfile::tempdir().expect("desktop data dir");
+        let target_dir = data_dir.path().join("runtime-target");
+        let console = target_dir.join("debug/hsm_console");
+        std::fs::create_dir_all(console.parent().expect("runtime parent"))
+            .expect("runtime directory");
+        std::fs::write(&console, b"verified runtime fixture").expect("runtime fixture");
+        std::fs::set_permissions(&console, std::fs::Permissions::from_mode(0o755))
+            .expect("runtime permissions");
+
+        assert_eq!(
+            company_os_runtime_target_value(None, data_dir.path(), true),
+            Some(target_dir.into_os_string())
+        );
     }
 
     #[test]
@@ -747,6 +844,23 @@ mod company_os_launcher_tests {
     fn launcher_probe_rejects_an_unrelated_directory() {
         let root = tempfile::tempdir().expect("temporary root");
         assert!(!root_has_launcher(root.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_app_quit_stops_the_managed_launcher_child() {
+        let child = std::process::Command::new("/bin/bash")
+            .arg("-c")
+            .arg("trap 'exit 0' TERM; while :; do sleep 1; done")
+            .spawn()
+            .expect("managed launcher fixture");
+        let pid = child.id();
+        let stack = CompanyOsStack::from_child_for_test(child);
+
+        stack.shutdown();
+
+        let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+        assert!(!alive, "managed launcher survived explicit app quit");
     }
 }
 

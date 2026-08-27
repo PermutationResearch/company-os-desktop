@@ -8,8 +8,8 @@ publish.workspace = true
 [dependencies]
 zeron-proto.workspace = true
 company-os-viewport.workspace = true
+company-os-run-capability = { path = "../../../../crates/company-os-run-capability" }
 reqwest.workspace = true
-base64 = "0.22"
 tokio.workspace = true
 tokio-util.workspace = true
 uuid.workspace = true

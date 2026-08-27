@@ -81,11 +81,27 @@ pub mod methods {
     /// Read the sanitized Company OS workforce roster (`company_agents`).
     /// Read-only projection: adapter configs never cross.
     pub const READ_COMPANY_AGENTS: &str = "ReadCompanyAgents";
+    /// Read the imported, secret-free Company OS skill catalog.
+    pub const READ_COMPANY_SKILLS: &str = "ReadCompanySkills";
+    /// Read connector templates and redacted linked-account identities.
+    pub const READ_COMPANY_CONNECTORS: &str = "ReadCompanyConnectors";
+    /// Read the bounded provider-neutral workflow catalog and one selected
+    /// server-authoritative run story for the native graph/replay surface.
+    pub const READ_COMPANY_WORKFLOWS: &str = "ReadCompanyWorkflows";
+    /// Push revisioned workflow replacements. Each item carries `revision`
+    /// and `baseRevision`; consumers replace from snapshot after any gap.
+    pub const WATCH_COMPANY_WORKFLOWS: &str = "WatchCompanyWorkflows";
+    /// Submit an approve/reject decision to the exact Company OS workflow
+    /// approval route, then return a freshly projected workflow dashboard.
+    pub const DECIDE_COMPANY_WORKFLOW_APPROVAL: &str = "DecideCompanyWorkflowApproval";
     /// Adjust one workforce agent through the governed Company OS PATCH route
     /// (owner/admin authority enforced server-side; a `company_agent_updated`
     /// receipt is recorded in the same transaction). Returns the fresh
     /// roster projection for that agent.
     pub const PATCH_COMPANY_AGENT: &str = "PatchCompanyAgent";
+    /// Replace one agent's governed skill refs without exposing or replacing
+    /// the rest of its adapter configuration.
+    pub const PATCH_COMPANY_AGENT_SKILLS: &str = "PatchCompanyAgentSkills";
     /// Create one workforce agent through the governed Company OS POST route
     /// (owner/admin enforced server-side; `company_agent_created` receipt in
     /// the same transaction). Returns the new agent's roster projection.
@@ -283,6 +299,19 @@ mod tests {
     use futures::StreamExt;
 
     struct TestService;
+
+    #[test]
+    fn company_surface_rpc_method_names_are_stable() {
+        assert_eq!(methods::READ_COMPANY_AGENTS, "ReadCompanyAgents");
+        assert_eq!(methods::READ_COMPANY_SKILLS, "ReadCompanySkills");
+        assert_eq!(methods::READ_COMPANY_CONNECTORS, "ReadCompanyConnectors");
+        assert_eq!(methods::READ_COMPANY_WORKFLOWS, "ReadCompanyWorkflows");
+        assert_eq!(methods::WATCH_COMPANY_WORKFLOWS, "WatchCompanyWorkflows");
+        assert_eq!(
+            methods::DECIDE_COMPANY_WORKFLOW_APPROVAL,
+            "DecideCompanyWorkflowApproval"
+        );
+    }
 
     #[test]
     fn company_extension_rpc_method_names_are_stable() {

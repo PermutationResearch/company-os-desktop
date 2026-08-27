@@ -38,9 +38,11 @@ pub mod syntax_cache;
 pub mod terminal;
 pub mod theme;
 pub mod transcript;
+pub mod workflow_story;
 
 use std::borrow::Cow;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui::{App, AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 
@@ -76,6 +78,12 @@ fn register_fonts(cx: &App) {
 
 pub use state::EngineBootConfig;
 pub use zeron_proto::HarnessId;
+
+/// Synchronous process-lifecycle cleanup that must run before GPUI allows the
+/// headed application to terminate. The callback is intentionally separate
+/// from viewport/engine shutdown so app-owned service trees cannot depend on
+/// Rust stack unwinding after the native event loop exits.
+pub type AppQuitHook = Arc<dyn Fn() + Send + Sync + 'static>;
 
 /// Everything the headed binary passes in (config/env resolution lives in
 /// `apps/zeron`, not here).
@@ -124,7 +132,7 @@ impl gpui::Global for ReopenState {}
 /// Run the headed app: tokio bridge up, engine bootstrap kicked off (probe →
 /// connect-or-embed), 1320×880 window (min 900×600) with [`shell::Shell`] as the
 /// root view, boot splash overlaid until the engine reports ready.
-pub fn run_app(config: UiConfig) {
+pub fn run_app(config: UiConfig, app_quit_hook: Option<AppQuitHook>) {
     let app = gpui_platform::application().with_assets(icons::Assets);
     // Dock-icon click with no window (⌘W closed it): rebuild the main window
     // around the still-running engine — zed does the same via `on_reopen`
@@ -160,7 +168,11 @@ pub fn run_app(config: UiConfig) {
         // Graceful teardown: an in-process engine drains live runs and flushes
         // doc snapshots before the process exits (remote engines outlive us).
         let quit_state = state.clone();
+        let process_quit_hook = app_quit_hook.clone();
         cx.on_app_quit(move |cx| {
+            if let Some(hook) = process_quit_hook.as_ref() {
+                hook();
+            }
             let shutdown =
                 quit_state.read(cx).engine().cloned().map(|handle| {
                     gpui_tokio::Tokio::spawn(cx, async move { handle.shutdown().await })

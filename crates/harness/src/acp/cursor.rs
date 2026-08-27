@@ -494,6 +494,7 @@ fn enrich_exploded(models: Vec<Model>, mode_current: Option<&str>) -> Vec<Model>
                 description: Some("Effort variants".into()),
                 reasoning_levels: ladder,
                 options: vec![mode.clone()],
+                readiness: Default::default(),
             });
             continue;
         }
@@ -613,6 +614,7 @@ mod tests {
                     description: None,
                     reasoning_levels: vec![],
                     options: vec![],
+                    readiness: Default::default(),
                 },
                 Model {
                     id: "example-low[]".into(),
@@ -620,6 +622,7 @@ mod tests {
                     description: None,
                     reasoning_levels: vec![],
                     options: vec![],
+                    readiness: Default::default(),
                 },
                 Model {
                     id: "example-medium[]".into(),
@@ -627,6 +630,7 @@ mod tests {
                     description: None,
                     reasoning_levels: vec![],
                     options: vec![],
+                    readiness: Default::default(),
                 },
                 Model {
                     id: "composer-2.5[fast=true]".into(),
@@ -634,6 +638,7 @@ mod tests {
                     description: None,
                     reasoning_levels: vec![],
                     options: vec![],
+                    readiness: Default::default(),
                 },
             ],
             &json!({ "configOptions": [{ "id": "mode", "currentValue": "agent" }] }),
@@ -665,6 +670,7 @@ mod tests {
                     description: None,
                     reasoning_levels: vec![ReasoningLevel::High],
                     options: vec![],
+                    readiness: Default::default(),
                 },
                 Model {
                     id: "composer-2.5".into(),
@@ -672,6 +678,7 @@ mod tests {
                     description: None,
                     reasoning_levels: vec![ReasoningLevel::High],
                     options: vec![],
+                    readiness: Default::default(),
                 },
                 Model {
                     id: "claude-opus-5".into(),
@@ -679,6 +686,7 @@ mod tests {
                     description: None,
                     reasoning_levels: vec![],
                     options: vec![],
+                    readiness: Default::default(),
                 },
             ],
             &json!({

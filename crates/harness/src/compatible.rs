@@ -393,6 +393,20 @@ impl OpenAiCompatibleHarness {
     }
 }
 
+/// Credential-free OpenRouter catalog discovery for the governed picker.
+/// This returns model metadata only; execution remains in the Company OS ACP
+/// broker and never crosses into this text-only compatible harness.
+pub(crate) async fn discover_openrouter_free_models() -> Result<Vec<Model>, HarnessError> {
+    let harness = OpenAiCompatibleHarness::new(
+        HarnessId::OpenRouter,
+        "OpenRouter",
+        OPENROUTER_BASE.into(),
+        None,
+        true,
+    )?;
+    harness.models().await
+}
+
 #[async_trait]
 impl Harness for OpenAiCompatibleHarness {
     fn id(&self) -> HarnessId {
@@ -445,6 +459,7 @@ impl Harness for OpenAiCompatibleHarness {
                     description,
                     reasoning_levels: Vec::new(),
                     options: Vec::new(),
+                    readiness: Default::default(),
                 }
             })
             .collect())

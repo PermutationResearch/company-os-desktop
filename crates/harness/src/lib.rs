@@ -64,6 +64,7 @@ impl HarnessError {
             "payment required",
             "insufficient credit",
             "quota exceeded",
+            "subscription usage is exhausted",
             "402",
         ]) {
             return ProviderErrorClass::Billing;
@@ -170,6 +171,7 @@ pub mod claude;
 pub mod codex;
 pub mod company_auth;
 pub mod compatible;
+pub(crate) mod governed_catalog;
 pub(crate) mod jsonrpc;
 pub mod mock;
 pub(crate) mod omp_catalog;
@@ -400,6 +402,7 @@ mod provider_error_class_tests {
             "session/prompt: HTTP 402 Payment Required",
             "session/prompt: billing_error: subscription inactive",
             "session/prompt: quota exceeded for this organization",
+            "Company OS provider broker: Codex subscription usage is exhausted until 2026-08-23T03:48:54+00:00; no governed provider turn or Company OS MCP call was started",
         ] {
             assert_eq!(
                 provider(message).provider_error_class(),

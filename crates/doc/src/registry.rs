@@ -1093,6 +1093,13 @@ impl RegistryDoc {
         Ok(())
     }
 
+    /// Tombstone only the ephemeral session-status projection. The chat row
+    /// remains the durable home of sidebar identity and harness resume data,
+    /// while the per-chat document keeps the transcript.
+    pub fn delete_session(&mut self, chat_id: &str) {
+        self.delete_row_ops(&[(KIND_SESSIONS, chat_id)]);
+    }
+
     pub fn read_sessions(&self) -> Result<Vec<Session>, DocError> {
         let mut sessions: Vec<Session> = self
             .read_kind::<crate::workspace::RawSession>(KIND_SESSIONS)

@@ -11,12 +11,16 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use company_os_viewport::{
-    ActivityProjection, COMPANY_AGENTS_SCHEMA, COMPANY_EVIDENCE_SCHEMA, COMPANY_HOME_SCHEMA,
-    CompanyAgentProjection, CompanyAgentsProjection, CompanyHomeProjection, EvidenceFileProjection,
-    FollowUpProjection, GoalProjection, TaskSessionProjection, WORKSPACE_EDIT_RECEIPT_SCHEMA,
-    WORKSPACE_FILE_SCHEMA, WorkspaceEditReceiptProjection, WorkspaceFileProjection,
-    project_activity, project_follow_up, sanitize_public_text,
+    ActivityProjection, COMPANY_AGENTS_SCHEMA, COMPANY_CONNECTORS_SCHEMA, COMPANY_EVIDENCE_SCHEMA,
+    COMPANY_HOME_SCHEMA, COMPANY_SKILLS_SCHEMA, COMPANY_WORKFLOW_DASHBOARD_SCHEMA,
+    CompanyAgentProjection, CompanyAgentsProjection, CompanyConnectorAccountProjection,
+    CompanyConnectorProjection, CompanyConnectorsProjection, CompanyHomeProjection,
+    CompanySkillProjection, CompanySkillsProjection, CompanyWorkflowDashboardProjection,
+    EvidenceFileProjection, FollowUpProjection, GoalProjection, TaskSessionProjection,
+    WORKSPACE_EDIT_RECEIPT_SCHEMA, WORKSPACE_FILE_SCHEMA, WorkspaceEditReceiptProjection,
+    WorkspaceFileProjection, project_activity, project_follow_up, sanitize_public_text,
 };
+use futures::{StreamExt, stream::BoxStream};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use zeron_harness::company_auth::CompanyOsBinding;
@@ -116,6 +120,36 @@ struct AgentsParams {
     limit: Option<usize>,
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkflowDashboardParams {
+    #[serde(default)]
+    selected_run_id: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkflowApprovalDecisionParams {
+    approval_id: String,
+    decision: String,
+    #[serde(default)]
+    selected_run_id: Option<String>,
+    #[serde(default)]
+    request_digest: String,
+    #[serde(default)]
+    presentation_digest: String,
+    #[serde(default)]
+    subject_digest: String,
+    #[serde(default)]
+    presentation_revision: i64,
+    #[serde(default)]
+    source_channel: String,
+    #[serde(default)]
+    idempotency_key: String,
+}
+
 /// Distinguish "field absent" (leave unchanged) from "field null" (clear it):
 /// serde collapses both into `None` for a plain `Option`, so nullable patch
 /// fields deserialize through this into `Option<Option<T>>`.
@@ -166,6 +200,14 @@ struct CreateAgentParams {
 #[serde(rename_all = "camelCase")]
 struct DeleteAgentParams {
     agent_id: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PatchAgentSkillsParams {
+    agent_id: String,
+    #[serde(default)]
+    skill_refs: Vec<String>,
 }
 
 /// Mirror of the server's `valid_agent_name` so a bad name fails in the app
@@ -516,6 +558,154 @@ impl CompanySurfacesClient {
         })
     }
 
+    async fn skills(&self) -> Result<CompanySkillsProjection, String> {
+        let value = self.get("skills").await?;
+        Ok(CompanySkillsProjection {
+            schema: COMPANY_SKILLS_SCHEMA.into(),
+            company_id: self.config.company_id.clone(),
+            skills: parse_skills(&value, &self.config.company_id),
+        })
+    }
+
+    async fn connectors(&self) -> Result<CompanyConnectorsProjection, String> {
+        let catalog = self.get("connectors/catalog").await?;
+        let accounts = self.get("connector-accounts").await?;
+        let summary = catalog.get("summary").unwrap_or(&Value::Null);
+        Ok(CompanyConnectorsProjection {
+            schema: COMPANY_CONNECTORS_SCHEMA.into(),
+            company_id: self.config.company_id.clone(),
+            connectors: parse_connectors(&catalog),
+            accounts: parse_connector_accounts(&accounts),
+            active_sessions: summary
+                .get("active_sessions")
+                .and_then(Value::as_i64)
+                .unwrap_or_default(),
+            active_triggers: summary
+                .get("active_triggers")
+                .and_then(Value::as_i64)
+                .unwrap_or_default(),
+            mcp_gateway_configured: summary
+                .get("mcp_gateway_url")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty()),
+        })
+    }
+
+    async fn workflows(
+        &self,
+        params: &WorkflowDashboardParams,
+    ) -> Result<CompanyWorkflowDashboardProjection, String> {
+        let limit = params.limit.unwrap_or(50).clamp(1, 100);
+        let runs = self.get(&format!("agent-runs?limit={limit}")).await?;
+        let requested = params
+            .selected_run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let Some(run_id) = requested {
+            uuid::Uuid::parse_str(run_id)
+                .map_err(|_| "selected run id is not a Company OS run UUID".to_owned())?;
+        }
+        let selected_run_id = requested.map(str::to_owned).or_else(|| {
+            rows(&runs, "runs")
+                .first()
+                .and_then(|run| string_field(run, "id"))
+        });
+        let story = match selected_run_id.as_deref() {
+            Some(run_id) => Some(self.get(&format!("agent-runs/{run_id}/story")).await?),
+            None => None,
+        };
+        crate::company_workflow_story::project_dashboard(
+            &self.config.company_id,
+            &runs,
+            story.as_ref(),
+            selected_run_id.as_deref(),
+        )
+    }
+
+    async fn decide_workflow_approval(
+        &self,
+        params: &WorkflowApprovalDecisionParams,
+    ) -> Result<CompanyWorkflowDashboardProjection, String> {
+        // Validate the entire mutation locally before constructing or sending
+        // a request. Company OS remains the authority and repeats all policy
+        // checks server-side.
+        let (approval_id, decision) = validate_workflow_decision(params)?;
+        let response = self
+            .auth(
+                self.http
+                    .post(self.url(&format!("workflow-approvals/{approval_id}/decision")))
+                    .header("content-type", "application/json")
+                    .json(&serde_json::json!({
+                        "decision": decision,
+                        "request_digest": params.request_digest,
+                        "presentation_digest": params.presentation_digest,
+                        "subject_digest": params.subject_digest,
+                        "presentation_revision": params.presentation_revision,
+                        "source_channel": params.source_channel,
+                        "idempotency_key": params.idempotency_key,
+                    })),
+            )
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        let text = response.text().await.map_err(|error| error.to_string())?;
+        if let Some(failure) = mutation_failure(status, &text) {
+            return Err(failure);
+        }
+        self.workflows(&WorkflowDashboardParams {
+            selected_run_id: params.selected_run_id.clone(),
+            limit: Some(50),
+        })
+        .await
+    }
+
+    async fn patch_agent_skills(
+        &self,
+        params: &PatchAgentSkillsParams,
+    ) -> Result<CompanyAgentProjection, String> {
+        let agent_id = uuid::Uuid::parse_str(params.agent_id.trim())
+            .map_err(|_| "agent id is not a Company OS agent UUID".to_owned())?;
+        let mut seen = std::collections::HashSet::new();
+        let skill_refs: Vec<String> = params
+            .skill_refs
+            .iter()
+            .map(|skill_ref| skill_ref.trim())
+            .filter(|skill_ref| !skill_ref.is_empty())
+            .filter(|skill_ref| seen.insert(skill_ref.to_ascii_lowercase()))
+            .map(str::to_owned)
+            .collect();
+        if skill_refs.len() > 256
+            || skill_refs
+                .iter()
+                .any(|skill_ref| skill_ref.len() > 192 || skill_ref.chars().any(char::is_control))
+        {
+            return Err("skill refs exceed the Company OS assignment limits".to_owned());
+        }
+        let response = self
+            .auth(
+                self.http
+                    .patch(self.url(&format!("agents/{agent_id}")))
+                    .header("content-type", "application/json")
+                    .json(&serde_json::json!({ "skill_refs": skill_refs })),
+            )
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        let text = response.text().await.map_err(|error| error.to_string())?;
+        if let Some(failure) = mutation_failure(status, &text) {
+            return Err(failure);
+        }
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|error| format!("invalid Company OS JSON: {error}"))?;
+        value
+            .get("agent")
+            .and_then(|row| parse_agent_row(row, &self.config.company_id))
+            .ok_or_else(|| "Company OS did not return the updated agent".to_owned())
+    }
+
     async fn patch_agent(
         &self,
         params: &PatchAgentParams,
@@ -637,6 +827,18 @@ impl CompanySurfacesClient {
     }
 }
 
+fn validate_workflow_decision(
+    params: &WorkflowApprovalDecisionParams,
+) -> Result<(uuid::Uuid, String), String> {
+    let approval_id = uuid::Uuid::parse_str(params.approval_id.trim())
+        .map_err(|_| "approval id is not a Company OS approval UUID".to_owned())?;
+    let decision = params.decision.trim().to_ascii_lowercase();
+    if !matches!(decision.as_str(), "approved" | "rejected") {
+        return Err("decision must be approved or rejected".to_owned());
+    }
+    Ok((approval_id, decision))
+}
+
 fn urlencoding(value: &str) -> String {
     value
         .bytes()
@@ -669,6 +871,33 @@ fn rows<'a>(value: &'a Value, key: &str) -> &'a [Value] {
 /// oversized UI request cannot turn into a 4xx surprise.
 fn roster_limit(requested: Option<usize>) -> usize {
     requested.unwrap_or(200).clamp(1, 500)
+}
+
+fn agent_skill_refs(row: &Value) -> Vec<String> {
+    let configured = row
+        .get("adapter_config")
+        .or_else(|| row.get("adapterConfig"))
+        .and_then(|config| config.get("paperclip"))
+        .and_then(|paperclip| paperclip.get("skills"))
+        .and_then(Value::as_array)
+        .map(|skills| skills.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let refs: Vec<&str> = if configured.is_empty() {
+        row.get("capabilities")
+            .and_then(Value::as_str)
+            .map(|capabilities| capabilities.split(['\n', ',', ';', '|']).collect())
+            .unwrap_or_default()
+    } else {
+        configured
+    };
+    let mut seen = std::collections::HashSet::new();
+    refs.into_iter()
+        .map(str::trim)
+        .filter(|skill_ref| !skill_ref.is_empty())
+        .filter(|skill_ref| seen.insert(skill_ref.to_ascii_lowercase()))
+        .take(256)
+        .map(sanitize_public_text)
+        .collect()
 }
 
 /// Reduce one roster row to the projection. `adapter_config` (which can carry
@@ -721,6 +950,7 @@ fn parse_agent_row(row: &Value, company_id: &str) -> Option<CompanyAgentProjecti
         budget_monthly_cents,
         status: string_field(row, "status").unwrap_or_else(|| "active".to_owned()),
         sort_order,
+        skill_refs: agent_skill_refs(row),
     })
 }
 
@@ -728,6 +958,147 @@ fn parse_agents(value: &Value, company_id: &str) -> Vec<CompanyAgentProjection> 
     rows(value, "agents")
         .iter()
         .filter_map(|row| parse_agent_row(row, company_id))
+        .collect()
+}
+
+fn parse_skills(value: &Value, company_id: &str) -> Vec<CompanySkillProjection> {
+    rows(value, "skills")
+        .iter()
+        .filter_map(|row| {
+            Some(CompanySkillProjection {
+                skill_id: string_field(row, "id")?,
+                company_id: company_id.to_owned(),
+                slug: sanitize_public_text(&string_field(row, "slug")?),
+                name: sanitize_public_text(&string_field(row, "name")?),
+                description: row
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(sanitize_public_text)
+                    .unwrap_or_default(),
+                skill_path: string_field(row, "skill_path")
+                    .map(|value| sanitize_public_text(&value))
+                    .unwrap_or_default(),
+                source: string_field(row, "source")
+                    .map(|value| sanitize_public_text(&value))
+                    .unwrap_or_default(),
+                updated_at: string_field(row, "updated_at")
+                    .map(|value| sanitize_public_text(&value))
+                    .unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+fn public_string_list(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(sanitize_public_text)
+        .filter(|value| !value.is_empty())
+        .take(128)
+        .collect()
+}
+
+fn parse_connectors(value: &Value) -> Vec<CompanyConnectorProjection> {
+    rows(value, "templates")
+        .iter()
+        .filter_map(|row| {
+            Some(CompanyConnectorProjection {
+                key: sanitize_public_text(&string_field(row, "key")?),
+                label: sanitize_public_text(&string_field(row, "label")?),
+                category: string_field(row, "category")
+                    .map(|value| sanitize_public_text(&value))
+                    .unwrap_or_else(|| "other".into()),
+                provider_key: row
+                    .get("provider_key")
+                    .and_then(Value::as_str)
+                    .map(sanitize_public_text)
+                    .unwrap_or_default(),
+                auth_mode: row
+                    .get("auth_mode")
+                    .and_then(Value::as_str)
+                    .map(sanitize_public_text)
+                    .unwrap_or_else(|| "external".into()),
+                native_runtime: row
+                    .get("native_runtime")
+                    .and_then(Value::as_str)
+                    .map(sanitize_public_text)
+                    .unwrap_or_default(),
+                notes: row
+                    .get("notes")
+                    .and_then(Value::as_str)
+                    .map(sanitize_public_text)
+                    .unwrap_or_default(),
+                trigger_kinds: public_string_list(row.get("trigger_kinds")),
+                configured_connectors: row
+                    .get("configured_connectors")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default(),
+                linked_accounts: row
+                    .get("linked_accounts")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default(),
+                catalog_tools: row
+                    .get("catalog_tools")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+fn parse_connector_accounts(value: &Value) -> Vec<CompanyConnectorAccountProjection> {
+    rows(value, "accounts")
+        .iter()
+        .filter_map(|row| {
+            Some(CompanyConnectorAccountProjection {
+                account_id: sanitize_public_text(&string_field(row, "id")?),
+                provider: sanitize_public_text(&string_field(row, "provider")?),
+                account_ref: row
+                    .get("account_ref")
+                    .and_then(Value::as_str)
+                    .map(sanitize_public_text)
+                    .unwrap_or_default(),
+                account_label: row
+                    .get("account_label")
+                    .and_then(Value::as_str)
+                    .map(sanitize_public_text)
+                    .filter(|value| !value.is_empty()),
+                connector_key: row
+                    .get("connector_key")
+                    .and_then(Value::as_str)
+                    .map(sanitize_public_text)
+                    .filter(|value| !value.is_empty()),
+                status: string_field(row, "status")
+                    .map(|value| sanitize_public_text(&value))
+                    .unwrap_or_else(|| "unknown".into()),
+                scopes: public_string_list(row.get("scopes")),
+                has_auth_state: row
+                    .get("has_auth_state")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                token_refresh_status: row
+                    .get("token_refresh_status")
+                    .and_then(Value::as_str)
+                    .map(sanitize_public_text)
+                    .filter(|value| !value.is_empty()),
+                last_success_at: row
+                    .get("last_success_at")
+                    .and_then(Value::as_str)
+                    .map(sanitize_public_text),
+                last_failure_at: row
+                    .get("last_failure_at")
+                    .and_then(Value::as_str)
+                    .map(sanitize_public_text),
+                last_error: row
+                    .get("last_error")
+                    .and_then(Value::as_str)
+                    .map(sanitize_public_text)
+                    .filter(|value| !value.is_empty()),
+            })
+        })
         .collect()
 }
 
@@ -1041,6 +1412,63 @@ fn accepted_follow_up_payload(follow_up_id: &str, title: &str) -> Value {
     })
 }
 
+fn workflow_watch_stream(
+    client: CompanySurfacesClient,
+    params: WorkflowDashboardParams,
+) -> BoxStream<'static, Value> {
+    futures::stream::unfold(
+        (client, params, None, false, true),
+        |(client, params, mut last, mut stale, first)| async move {
+            let mut first_attempt = first;
+            loop {
+                if !first_attempt {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                first_attempt = false;
+                match client.workflows(&params).await {
+                    Ok(mut dashboard) => {
+                        let changed = last.as_ref().is_none_or(
+                            |previous: &CompanyWorkflowDashboardProjection| {
+                                previous.revision != dashboard.revision
+                                    || previous.runs != dashboard.runs
+                            },
+                        );
+                        if changed || stale {
+                            dashboard.base_revision = last.as_ref().map(|value| value.revision);
+                            dashboard.stale = false;
+                            last = Some(dashboard.clone());
+                            stale = false;
+                            let item = serde_json::to_value(dashboard).ok()?;
+                            return Some((item, (client, params, last, stale, first_attempt)));
+                        }
+                    }
+                    Err(_) if !stale => {
+                        let mut cached =
+                            last.clone()
+                                .unwrap_or_else(|| CompanyWorkflowDashboardProjection {
+                                    schema: COMPANY_WORKFLOW_DASHBOARD_SCHEMA.into(),
+                                    company_id: client.config.company_id.clone(),
+                                    revision: 0,
+                                    base_revision: None,
+                                    stale: true,
+                                    runs: Vec::new(),
+                                    selected_story: None,
+                                });
+                        cached.base_revision = last.as_ref().map(|value| value.revision);
+                        cached.stale = true;
+                        last = Some(cached.clone());
+                        stale = true;
+                        let item = serde_json::to_value(cached).ok()?;
+                        return Some((item, (client, params, last, stale, first_attempt)));
+                    }
+                    Err(_) => {}
+                }
+            }
+        },
+    )
+    .boxed()
+}
+
 pub struct CompanySurfacesRpc {
     client: Result<CompanySurfacesClient, String>,
 }
@@ -1069,7 +1497,13 @@ impl CompanySurfacesRpc {
                 | methods::WRITE_WORKSPACE_FILE
                 | methods::ACCEPT_COMPANY_FOLLOW_UP
                 | methods::READ_COMPANY_AGENTS
+                | methods::READ_COMPANY_SKILLS
+                | methods::READ_COMPANY_CONNECTORS
+                | methods::READ_COMPANY_WORKFLOWS
+                | methods::WATCH_COMPANY_WORKFLOWS
+                | methods::DECIDE_COMPANY_WORKFLOW_APPROVAL
                 | methods::PATCH_COMPANY_AGENT
+                | methods::PATCH_COMPANY_AGENT_SKILLS
                 | methods::CREATE_COMPANY_AGENT
                 | methods::DELETE_COMPANY_AGENT
         )
@@ -1129,12 +1563,51 @@ impl RpcService for CompanySurfacesRpc {
                     .map_err(|error| RpcError::BadParams(error.to_string()))?;
                 RpcReply::value(&client.agents(&params).await.map_err(RpcError::Failed)?)
             }
+            methods::READ_COMPANY_SKILLS => {
+                RpcReply::value(&client.skills().await.map_err(RpcError::Failed)?)
+            }
+            methods::READ_COMPANY_CONNECTORS => {
+                RpcReply::value(&client.connectors().await.map_err(RpcError::Failed)?)
+            }
+            methods::READ_COMPANY_WORKFLOWS => {
+                let params: WorkflowDashboardParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(&client.workflows(&params).await.map_err(RpcError::Failed)?)
+            }
+            methods::WATCH_COMPANY_WORKFLOWS => {
+                let params: WorkflowDashboardParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                Ok(RpcReply::Stream(workflow_watch_stream(
+                    client.clone(),
+                    params,
+                )))
+            }
+            methods::DECIDE_COMPANY_WORKFLOW_APPROVAL => {
+                let params: WorkflowApprovalDecisionParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .decide_workflow_approval(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
             methods::PATCH_COMPANY_AGENT => {
                 let params: PatchAgentParams = serde_json::from_value(params)
                     .map_err(|error| RpcError::BadParams(error.to_string()))?;
                 RpcReply::value(
                     &client
                         .patch_agent(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::PATCH_COMPANY_AGENT_SKILLS => {
+                let params: PatchAgentSkillsParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .patch_agent_skills(&params)
                         .await
                         .map_err(RpcError::Failed)?,
                 )
@@ -1185,6 +1658,51 @@ mod tests {
             api_bearer_token: None,
             principal_token: None,
         })
+    }
+
+    #[test]
+    fn workflow_methods_are_registered() {
+        assert!(CompanySurfacesRpc::handles(methods::READ_COMPANY_WORKFLOWS));
+        assert!(CompanySurfacesRpc::handles(
+            methods::WATCH_COMPANY_WORKFLOWS
+        ));
+        assert!(CompanySurfacesRpc::handles(
+            methods::DECIDE_COMPANY_WORKFLOW_APPROVAL
+        ));
+    }
+
+    #[test]
+    fn workflow_decision_validation_fails_before_network_io() {
+        let invalid_id = WorkflowApprovalDecisionParams {
+            approval_id: "not-an-approval".into(),
+            decision: "approved".into(),
+            selected_run_id: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_workflow_decision(&invalid_id).unwrap_err(),
+            "approval id is not a Company OS approval UUID"
+        );
+
+        let invalid_decision = WorkflowApprovalDecisionParams {
+            approval_id: "33333333-3333-3333-3333-333333333333".into(),
+            decision: "bypass".into(),
+            selected_run_id: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_workflow_decision(&invalid_decision).unwrap_err(),
+            "decision must be approved or rejected"
+        );
+
+        let valid = WorkflowApprovalDecisionParams {
+            approval_id: "33333333-3333-3333-3333-333333333333".into(),
+            decision: " APPROVED ".into(),
+            selected_run_id: None,
+            ..Default::default()
+        };
+        let (_, decision) = validate_workflow_decision(&valid).unwrap();
+        assert_eq!(decision, "approved");
     }
 
     #[test]
@@ -1340,6 +1858,81 @@ mod tests {
         assert_eq!(roster_limit(None), 200);
         assert_eq!(roster_limit(Some(0)), 1);
         assert_eq!(roster_limit(Some(2_000)), 500);
+    }
+
+    #[test]
+    fn roster_projection_extracts_only_skill_refs_from_adapter_config() {
+        let row = serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000009",
+            "name": "builder",
+            "role": "worker",
+            "status": "active",
+            "adapter_config": {
+                "token": "must-not-cross",
+                "paperclip": {"skills": ["research", "writing", "Research"]}
+            }
+        });
+        let agent = parse_agent_row(&row, "00000000-0000-0000-0000-000000000001").unwrap();
+        assert_eq!(agent.skill_refs, vec!["research", "writing"]);
+        let serialized = serde_json::to_string(&agent).unwrap();
+        assert!(!serialized.contains("must-not-cross"));
+        assert!(!serialized.contains("adapter_config"));
+    }
+
+    #[test]
+    fn company_skill_catalog_is_reduced_to_public_metadata() {
+        let skills = parse_skills(
+            &serde_json::json!({"skills": [{
+                "id": "00000000-0000-0000-0000-000000000010",
+                "slug": "research",
+                "name": "Research",
+                "description": "Find and verify evidence.",
+                "body": "private lazy instructions",
+                "skill_path": "skills/research/SKILL.md",
+                "source": "agentskills",
+                "updated_at": "2026-08-20T00:00:00Z"
+            }]}),
+            "00000000-0000-0000-0000-000000000001",
+        );
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].slug, "research");
+        assert!(
+            !serde_json::to_string(&skills)
+                .unwrap()
+                .contains("private lazy instructions")
+        );
+    }
+
+    #[test]
+    fn connector_projection_keeps_identity_facts_and_drops_credentials() {
+        let connectors = parse_connectors(&serde_json::json!({
+            "templates": [{
+                "key": "github", "label": "GitHub", "category": "dev",
+                "provider_key": "github", "auth_mode": "bearer",
+                "native_runtime": "native_or_mcp", "notes": "Code hosting.",
+                "trigger_kinds": ["webhook", "poll"],
+                "configured_connectors": 1, "linked_accounts": 1, "catalog_tools": 12,
+                "token": "must-not-cross"
+            }]
+        }));
+        let accounts = parse_connector_accounts(&serde_json::json!({
+            "accounts": [{
+                "id": "account-1", "provider": "github", "account_ref": "octo",
+                "account_label": "Work", "connector_key": "github", "status": "active",
+                "scopes": ["repo", "issues"], "has_auth_state": true,
+                "token_refresh_status": "healthy", "last_success_at": "2026-08-20T00:00:00Z",
+                "auth_state": {"access_token": "secret"}, "access_token_hint": "[redacted]"
+            }]
+        }));
+        assert_eq!(connectors.len(), 1);
+        assert_eq!(connectors[0].catalog_tools, 12);
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].account_ref, "octo");
+        assert!(accounts[0].has_auth_state);
+        let serialized = serde_json::to_string(&(connectors, accounts)).unwrap();
+        assert!(!serialized.contains("must-not-cross"));
+        assert!(!serialized.contains("access_token"));
+        assert!(!serialized.contains("secret"));
     }
 
     #[test]

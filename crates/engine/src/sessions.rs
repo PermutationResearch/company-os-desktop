@@ -261,6 +261,21 @@ impl SessionsEngine {
         removed
     }
 
+    /// Break resume continuity when a persisted chat switches to another
+    /// harness. Harness-native session ids are opaque to every other harness;
+    /// replaying an OpenRouter ACP id into OMP (or vice versa) can revive the
+    /// pre-switch route or fail before the new provider sees the prompt.
+    ///
+    /// Keep the transcript, live hub, status, and last request intact. The
+    /// empty durable id is an explicit tombstone, so `resume_for` must not fall
+    /// through to an older journal entry after an app restart.
+    pub fn reset_harness_session(&self, chat_id: &str) {
+        lock(&self.inner.harness_sessions).remove(chat_id);
+        if let Some(workspace) = self.inner.workspace() {
+            workspace.set_chat_harness_session(chat_id, "", "");
+        }
+    }
+
     /// Subscribe to a chat's live event stream: returns the journal replay after
     /// `after_seq` plus a live receiver. Subscribe-then-replay ordering means overlap
     /// (dedupe by seq) rather than gaps.
@@ -682,7 +697,7 @@ impl SessionsEngine {
             };
             self.inner.publish(&chat_id, &done);
             let stamped = handle.mark_abandoned_streams(note)?.len();
-            self.set_status(&chat_id, SessionStatus::Idle, false);
+            self.inner.delete_session_projection(&chat_id);
             tracing::info!(chat = %chat_id, stamped, will_resume, attempts, "recovered stale session journal");
             recovered += 1;
 
@@ -994,10 +1009,27 @@ impl Inner {
         found
     }
 
+    fn delete_session_projection(&self, chat_id: &str) {
+        let mut statuses = lock(&self.statuses);
+        statuses.remove(chat_id);
+        let mut list: Vec<Session> = statuses.values().cloned().collect();
+        list.sort_by(|a, b| a.chat_id.cmp(&b.chat_id));
+        self.sessions_tx.send_replace(list);
+        drop(statuses);
+        if let Some(workspace) = self.workspace() {
+            workspace.delete_session(chat_id);
+        }
+    }
+
     fn remove_run(&self, chat_id: &str, run_id: &str) {
         let mut runs = lock(&self.runs);
         if runs.get(chat_id).is_some_and(|h| h.run_id == run_id) {
             runs.remove(chat_id);
+            // Keep the run lock through both projection removals. A new
+            // dispatch cannot publish Working until the old child's delete
+            // tombstone is ordered first, so teardown cannot erase a
+            // replacement run in this race window.
+            self.delete_session_projection(chat_id);
         }
         drop(runs);
         // With no live subscriber, the journal is sufficient for replay and
@@ -1160,6 +1192,25 @@ async fn drive_run(
             // credential surfacing as a spawn failure is still rotatable.
             let error_class = Some(err.provider_error_class());
             let message = err.to_string();
+            // A pre-stream failure has no event-loop fold to persist it. The
+            // session hub and run journal are transient projections; without
+            // this assistant entry, admission/spawn failures disappear from
+            // the chat as soon as the live subscription settles.
+            let parts = vec![MessagePart::Error {
+                id: "e0".into(),
+                message: message.clone(),
+            }];
+            if let Err(error) = finish_segment(
+                doc.as_ref(),
+                None,
+                &new_id(),
+                &device_id,
+                now_ms(),
+                &parts,
+                MessageStatus::Complete,
+            ) {
+                tracing::warn!(chat = %chat_id, %error, "pre-stream failure persistence failed");
+            }
             inner.publish(
                 &chat_id,
                 &AgentEvent::Error {
@@ -1177,7 +1228,6 @@ async fn drive_run(
                 },
             );
             inner.remove_run(&chat_id, &run_id);
-            inner.set_status(&chat_id, SessionStatus::Errored, false);
             return;
         }
     };
@@ -1267,7 +1317,7 @@ async fn drive_run(
         };
     let mut self_continued_turn = false;
 
-    let final_status = loop {
+    loop {
         let event: AgentEvent = tokio::select! {
             biased;
             changed = cancel_rx.changed(), if !interrupted => {
@@ -1305,7 +1355,7 @@ async fn drive_run(
                 {
                     token.cancel();
                 }
-                break SessionStatus::Idle;
+                break;
             }
             Some(event) = engine_rx.recv() => event,
             next = stream.next() => match next {
@@ -1315,7 +1365,7 @@ async fn drive_run(
                 // instead of stamping a completed session Errored.
                 Some(Err(err)) if idle_since.is_some() => {
                     tracing::warn!(chat = %chat_id, error = %err, "parked session child died; ending clean");
-                    break SessionStatus::Idle;
+                    break;
                 }
                 Some(Err(err)) => AgentEvent::Done {
                     status: DoneStatus::Errored,
@@ -1339,7 +1389,7 @@ async fn drive_run(
                 // after its final Done — a clean end, not a crash (the turn
                 // was already finalized). Persistent adapters keep the
                 // stream open and never hit this.
-                None if idle_since.is_some() => break SessionStatus::Idle,
+                None if idle_since.is_some() => break,
                 None => AgentEvent::Done {
                     status: DoneStatus::Errored,
                     result: None,
@@ -1619,11 +1669,8 @@ async fn drive_run(
                     .await
                 {
                     tracing::error!(chat = %chat, error = %err, "startup-crash retry dispatch failed");
-                    // No run is coming: leaving the row Working would spin
-                    // the session forever with nothing behind it.
-                    engine
-                        .inner
-                        .set_status(&chat, SessionStatus::Errored, false);
+                    // No run is coming; the old child's teardown already
+                    // removed its WatchSessions projection.
                 }
             });
             return;
@@ -1785,10 +1832,7 @@ async fn drive_run(
                 inner.set_status(&chat_id, SessionStatus::Idle, false);
                 continue;
             }
-            break match status {
-                DoneStatus::Errored => SessionStatus::Errored,
-                _ => SessionStatus::Idle,
-            };
+            break;
         }
 
         if !folded.is_empty() && !dirty {
@@ -1796,7 +1840,7 @@ async fn drive_run(
             flush_at =
                 tokio::time::Instant::now() + std::time::Duration::from_millis(STREAM_COMMIT_MS);
         }
-    };
+    }
 
     // Claim any accepted-but-unconfirmed steers BEFORE the handle goes away:
     // a routed send that raced this exit either finds its entry gone (we own
@@ -1807,7 +1851,6 @@ async fn drive_run(
         .map(|h| std::mem::take(&mut *lock(&h.routed_steers)).into())
         .unwrap_or_default();
     inner.remove_run(&chat_id, &run_id);
-    inner.set_status(&chat_id, final_status, false);
     if !interrupted && !orphans.is_empty() {
         // The dying run accepted these into its mailbox but never confirmed a
         // Steered boundary (idle-reaper race, a mid-turn error discarding
@@ -1834,9 +1877,6 @@ async fn drive_run(
                     .await
                 {
                     tracing::warn!(chat = %chat, error = %err, "orphaned steer re-dispatch failed");
-                    engine
-                        .inner
-                        .set_status(&chat, SessionStatus::Errored, false);
                     break;
                 }
             }
@@ -1912,5 +1952,54 @@ mod tests {
         assert!(!lock(&sessions.inner.harness_sessions).contains_key(chat_id));
         assert!(journal.replay(chat_id, 0).unwrap().len() == 1);
         assert!(sessions.watch_sessions().borrow().is_empty());
+    }
+
+    #[test]
+    fn resetting_harness_session_preserves_chat_state_and_forgets_only_resume_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Arc::new(RunJournal::open(dir.path()).unwrap());
+        let sessions = SessionsEngine::new(
+            "device-a".into(),
+            journal.clone(),
+            Arc::new(HarnessRegistry::new()),
+        );
+        let chat_id = "switched-harness-chat";
+
+        journal
+            .append(
+                chat_id,
+                &AgentEvent::TextDelta {
+                    text: "kept transcript".into(),
+                },
+            )
+            .unwrap();
+        lock(&sessions.inner.last_requests).insert(
+            chat_id.into(),
+            RunRequest {
+                prompt: "kept request".into(),
+                harness: Some(HarnessId::OpenRouter),
+                model: Some("stealth/ox-alpha".into()),
+                reasoning: None,
+                model_options: serde_json::Map::new(),
+                cwd: "/tmp".into(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                auto_approve: false,
+                resume: None,
+                attachments: Vec::new(),
+            },
+        );
+        lock(&sessions.inner.harness_sessions).insert(
+            chat_id.into(),
+            HarnessSessionRef {
+                session_id: "old-provider-session".into(),
+                cwd: "/tmp".into(),
+            },
+        );
+
+        sessions.reset_harness_session(chat_id);
+
+        assert!(!lock(&sessions.inner.harness_sessions).contains_key(chat_id));
+        assert!(lock(&sessions.inner.last_requests).contains_key(chat_id));
+        assert_eq!(journal.replay(chat_id, 0).unwrap().len(), 1);
     }
 }

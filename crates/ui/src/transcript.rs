@@ -939,8 +939,7 @@ pub fn rows_for_entry(
                             version: message.len() as u64,
                             turn_start: false,
                             kind: RowKind::ErrorChip {
-                                // Harness-generated; the chip is one line.
-                                message: single_line(message).into(),
+                                message: actionable_error_message(message).into(),
                             },
                             entry_id: entry_id.clone(),
                             timestamp: None,
@@ -1178,6 +1177,18 @@ pub fn live_subagent_activity(rows: &[Row]) -> zeron_proto::view::SubagentActivi
 // literal newline breaks gpui's ellipsis logic and would be a cursor move in a
 // cell grid).
 pub use zeron_proto::view::{single_line, tool_chip_content};
+
+/// Strip the nested ACP/process preamble when a governed broker has already
+/// supplied the operator-facing cause. Other errors remain unchanged.
+fn actionable_error_message(message: &str) -> String {
+    const BROKER_MARKER: &str = "Company OS provider broker:";
+    let message = message
+        .rsplit_once(BROKER_MARKER)
+        .map(|(_, cause)| cause)
+        .filter(|cause| !cause.trim().is_empty())
+        .unwrap_or(message);
+    single_line(message)
+}
 
 /// Analytic expanded-chips height — no measurement needed for the fold tween.
 pub fn chips_height(count: usize) -> f32 {
@@ -4497,12 +4508,12 @@ fn user_bubble_text(
         .into_any_element()
 }
 
-/// The transcript ErrorChip — an exact port of zeron chat-view.tsx
-/// `ErrorChip`: a 34px row (`rounded-[10px] border border-red-400/[0.16]
+/// The transcript ErrorChip — the compact zeron chip, allowed to grow when
+/// the provider supplied an actionable recovery/reset message. It keeps the
+/// 34px minimum row (`rounded-[10px] border border-red-400/[0.16]
 /// bg-red-400/[0.05] px-2 text-[12px]`) with a 20px red-washed tile holding a
 /// 12px DangerTriangle (`bg-red-400/[0.12] text-red-300/80`), a medium
-/// "Error" label, then the human message truncating at `text-foreground/80` —
-/// a subtle red-tinted wash, never a bare red-stroke box.
+/// "Error" label, then the full human message at `text-foreground/80`.
 fn error_chip(message: SharedString, theme: &Theme) -> AnyElement {
     let red_300 = theme.danger_muted; // tailwind red-300
     let danger = theme.danger; // red-400
@@ -4511,10 +4522,10 @@ fn error_chip(message: SharedString, theme: &Theme) -> AnyElement {
         .w_full()
         .child(
             div()
-                .h(px(34.0))
+                .min_h(px(34.0))
                 .w_full()
                 .flex()
-                .items_center()
+                .items_start()
                 .gap(px(8.0))
                 .overflow_hidden()
                 .rounded(px(10.0))
@@ -4522,6 +4533,7 @@ fn error_chip(message: SharedString, theme: &Theme) -> AnyElement {
                 .border_color(danger.opacity(0.16))
                 .bg(danger.opacity(0.05))
                 .px(px(8.0))
+                .py(px(7.0))
                 .text_size(px(12.0))
                 .child(
                     div()
@@ -4549,7 +4561,6 @@ fn error_chip(message: SharedString, theme: &Theme) -> AnyElement {
                     div()
                         .min_w_0()
                         .flex_1()
-                        .truncate()
                         .text_color(theme.text.opacity(0.8))
                         .child(message),
                 ),
@@ -5351,6 +5362,13 @@ mod tests {
         }
     }
 
+    fn error_part(id: &str, message: &str) -> MessagePart {
+        MessagePart::Error {
+            id: id.into(),
+            message: message.into(),
+        }
+    }
+
     fn tool_part(id: &str, command: &str) -> MessagePart {
         MessagePart::Tool {
             id: id.into(),
@@ -6147,6 +6165,26 @@ mod tests {
         assert_eq!(single_line("plain"), "plain");
         assert_eq!(single_line(""), "");
         assert_eq!(single_line("\n\n"), "");
+    }
+
+    #[test]
+    fn governed_broker_error_row_leads_with_the_actionable_cause() {
+        let entry = assistant(
+            "a1",
+            MessageStatus::Aborted,
+            vec![error_part(
+                "e1",
+                "harness protocol error: initialize: app-server exited before responding; Oh My Pi exited unexpectedly (exit code 78): Company OS provider broker: Codex subscription usage is exhausted until 2026-08-23T03:48:54+00:00; no governed provider turn or Company OS MCP call was started",
+            )],
+        );
+        let rows = rows_for_entry(&entry, false, &mut parse);
+        let RowKind::ErrorChip { message } = &rows[0].kind else {
+            panic!("expected error chip");
+        };
+        assert_eq!(
+            message.as_ref(),
+            "Codex subscription usage is exhausted until 2026-08-23T03:48:54+00:00; no governed provider turn or Company OS MCP call was started"
+        );
     }
 
     #[test]

@@ -9,12 +9,189 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Deserialize;
+use company_os_run_capability::{
+    SignedGrant as SignedRunCapabilityGrant, VerificationTime, decode_base64_key_material,
+    verify_signed,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
 const DEFAULT_API_BASE: &str = "http://127.0.0.1:3847";
 const TASK_SCOPE: &str = "company_os:tasks";
+const ACTIVE_COMPANY_SCHEMA_V1: &str = "hsm.company_os.active_company.v1";
+const HOST_MODEL_BINDING_SCHEMA_V1: &str = "hsm.company_os.host_model_binding.v1";
+const HOST_MODEL_BINDING_SOURCE: &str = "zeron_selected";
+const LOCAL_API_STARTUP_ATTEMPTS: usize = 41;
+const LOCAL_API_STARTUP_RETRY_DELAY: Duration = Duration::from_millis(250);
+const TURN_RECEIPT_SUMMARY_MAX_BYTES: usize = 16 * 1024;
+
+fn admitted_zeron_provider(provider: &str) -> bool {
+    matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "anthropic"
+            | "google"
+            | "gemini"
+            | "ollama"
+            | "openai"
+            | "openrouter"
+            | "claude"
+            | "claude-code"
+            | "codex"
+            | "pi"
+            | "omp"
+            | "subs"
+            | "subscription"
+            | "local"
+    )
+}
+
+/// Non-secret model authority captured at Zeron run admission. The broker is
+/// only allowed to consume this immutable snapshot; it may not infer a model
+/// from its ambient environment after launch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostModelBinding {
+    pub schema: String,
+    pub provider: String,
+    pub model: String,
+    pub source: String,
+    pub attestation: HostModelAttestation,
+    pub fallback_policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
+    pub effective_model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostModelAttestation {
+    pub authority: String,
+    pub reference: String,
+}
+
+impl HostModelBinding {
+    /// Construct the only binding permitted when Company OS supplies the
+    /// model for a direct policy launch.  This is the attended desktop
+    /// equivalent of the server's company-adopted fallback: the model comes
+    /// from the parity-gated `company_active_model` projection, while the
+    /// provider is inferred from the model's canonical prefix.
+    pub(crate) fn company_adopted_fallback(model: &str) -> Result<Self, String> {
+        let model = bounded_token("model", model)?;
+        let lower_model = model.to_ascii_lowercase();
+        let provider = model
+            .split_once('/')
+            .map(|(provider, _)| provider)
+            .filter(|provider| !provider.is_empty())
+            .or_else(|| {
+                (lower_model.ends_with(":free")
+                    || lower_model.contains(":cloud")
+                    || lower_model.contains("-cloud"))
+                .then_some("openrouter")
+            })
+            .or_else(|| {
+                if lower_model.starts_with("gpt-")
+                    || lower_model.starts_with("o1")
+                    || lower_model.starts_with("o3")
+                {
+                    Some("openai")
+                } else if lower_model.starts_with("claude-") {
+                    Some("anthropic")
+                } else if lower_model.starts_with("gemini-") {
+                    Some("google")
+                } else {
+                    None
+                }
+            })
+            .unwrap_or("ollama")
+            .to_ascii_lowercase();
+        Ok(Self {
+            schema: HOST_MODEL_BINDING_SCHEMA_V1.to_owned(),
+            provider,
+            model: model.clone(),
+            source: "company_adopted_fallback".to_owned(),
+            attestation: HostModelAttestation {
+                authority: "company_os".to_owned(),
+                reference: format!("company_active_model:{model}"),
+            },
+            fallback_policy: "company_adopted".to_owned(),
+            fallback_reason: Some(
+                "no attended host authority; parity-gated company fallback".to_owned(),
+            ),
+            requested_model: None,
+            effective_model: model,
+        })
+    }
+
+    pub(crate) fn zeron_selected(
+        provider: &str,
+        model: &str,
+        reference: &str,
+    ) -> Result<Self, String> {
+        let provider = bounded_token("provider", provider)?;
+        if !admitted_zeron_provider(&provider) {
+            return Err(
+                "Zeron host model binding provider is not an admitted Zeron lane".to_owned(),
+            );
+        }
+        let model = bounded_token("model", model)?;
+        let reference = bounded_token("attestation reference", reference)?;
+        Ok(Self {
+            schema: HOST_MODEL_BINDING_SCHEMA_V1.to_owned(),
+            provider,
+            model: model.clone(),
+            source: HOST_MODEL_BINDING_SOURCE.to_owned(),
+            attestation: HostModelAttestation {
+                authority: "zeron".to_owned(),
+                reference,
+            },
+            fallback_policy: "deny".to_owned(),
+            fallback_reason: None,
+            requested_model: Some(model.clone()),
+            effective_model: model,
+        })
+    }
+
+    pub(crate) fn validate(&self, expected_provider: &str) -> Result<(), String> {
+        if self.schema != HOST_MODEL_BINDING_SCHEMA_V1
+            || self.source != HOST_MODEL_BINDING_SOURCE
+            || self.attestation.authority != "zeron"
+            || self.fallback_policy != "deny"
+        {
+            return Err(
+                "Zeron host model binding has an unsupported authority or fallback policy"
+                    .to_owned(),
+            );
+        }
+        if self.provider != expected_provider {
+            return Err(
+                "Zeron host model binding provider contradicts the runtime grant".to_owned(),
+            );
+        }
+        bounded_token("provider", &self.provider)?;
+        bounded_token("model", &self.model)?;
+        bounded_token("effective_model", &self.effective_model)?;
+        bounded_token("attestation authority", &self.attestation.authority)?;
+        bounded_token("attestation reference", &self.attestation.reference)?;
+        if self.model != self.effective_model
+            || self.requested_model.as_deref() != Some(self.model.as_str())
+        {
+            return Err("Zeron host model binding model fields contradict one another".to_owned());
+        }
+        Ok(())
+    }
+}
+
+fn bounded_token(field: &str, value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty()
+        || value.len() > 256
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("Zeron host model binding {field} is invalid"));
+    }
+    Ok(value.to_owned())
+}
 
 /// The verified, non-secret handoff accepted by `hsm_acp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,14 +205,105 @@ pub struct VerifiedCompanyAuthorization {
 /// Non-secret, server-owned authority for one governed provider run. The
 /// desktop may pass this identity to a broker, but it never passes the
 /// principal/API tokens that were used to obtain it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CompanyOsRuntimeGrant {
     pub company_id: String,
     pub principal: String,
     pub scopes: String,
     pub provider: String,
+    pub host_model_binding: HostModelBinding,
     pub run_id: String,
     pub policy_version: Option<String>,
+    pub signed_payload: String,
+    pub signature: String,
+    pub mcp_tools: Vec<String>,
+    pub workspace_roots: Vec<String>,
+    pub command_prefixes: Vec<String>,
+    pub egress_domains: Vec<String>,
+    pub allow_subagents: bool,
+    pub risk_ceiling: f64,
+    pub expires_at_unix: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct NativeActionIntent {
+    pub schema: &'static str,
+    pub action_id: Uuid,
+    pub grant_payload: String,
+    pub grant_signature: String,
+    pub kind: String,
+    pub tool_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub egress_domain: Option<String>,
+    pub risk_score: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<NativeActionApproval>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct NativeActionApproval {
+    pub binding_digest: String,
+    pub decision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub option_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub(crate) struct NativeActionDecision {
+    pub action_id: Uuid,
+    pub decision: String,
+    pub binding_digest: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub(crate) struct NativeActionStatus {
+    pub schema: String,
+    pub company_id: String,
+    pub run_id: String,
+    pub action_id: Uuid,
+    pub decision: String,
+    pub binding_digest: String,
+    pub receipt_event_id: Uuid,
+    pub kind: String,
+    pub tool_name: String,
+    pub command_digest: Option<String>,
+}
+
+fn verify_signed_run_capability_grant(
+    signed: SignedRunCapabilityGrant,
+    verifying_key: &[u8],
+    authorization: &VerifiedCompanyAuthorization,
+    expected_provider: &str,
+    expected_model: &str,
+    expected_run_id: &str,
+    expected_workspace_root: &str,
+) -> Result<SignedRunCapabilityGrant, String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "local clock cannot validate the Company OS run capability".to_owned())?
+        .as_secs() as i64;
+    let claims = verify_signed(verifying_key, &signed, VerificationTime::ActiveAt(now))
+        .map_err(|error| format!("Company OS rejected the run capability grant: {error}"))?;
+    if claims.company_id.to_string() != authorization.company_id
+        || claims.principal != authorization.principal
+        || claims.provider != expected_provider
+        || claims.model != expected_model
+        || claims.run_id.to_string() != expected_run_id
+        || claims.workspace_roots != [expected_workspace_root]
+        || !claims
+            .scopes
+            .iter()
+            .any(|scope| scope == "company_os:tasks")
+        || claims.mcp_tools.is_empty()
+    {
+        return Err("Company OS run capability contradicts the admitted run".into());
+    }
+    Ok(signed)
 }
 
 /// The local material used to perform the one host-side validation request.
@@ -46,6 +314,7 @@ pub struct CompanyOsBinding {
     pub company_id: String,
     pub principal_token: String,
     pub api_bearer_token: String,
+    pub(crate) run_capability_verifying_key: Vec<u8>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,25 +395,61 @@ fn evaluate_provider_runtime_policy(
 fn provider_run_admission_body(
     external_run_id: &str,
     provider: &str,
-    model: Option<&str>,
+    binding: &HostModelBinding,
     authorization: &VerifiedCompanyAuthorization,
     policy_version: Option<&str>,
+    workspace_root: &str,
+    task_id: Option<&str>,
+    request_allow_subagents: bool,
 ) -> Value {
     serde_json::json!({
         "external_run_id": external_run_id,
         "external_system": "zeron-desktop",
+        "task_id": task_id,
         "summary": format!("Governed {provider} desktop run"),
         "meta": {
             "execution_mode": "worker",
             "execution_backend": "company_os_provider_broker",
             "runtime_surface": "zeron_desktop",
             "provider": provider,
-            "model": model,
+            "model": binding.effective_model,
+            "host_model_binding": binding,
             "principal": authorization.principal,
             "scope": authorization.scopes,
             "policy_version": policy_version,
+            "requested_workspace_roots": [workspace_root],
+            "request_allow_subagents": request_allow_subagents,
         }
     })
+}
+
+fn run_admission_error_detail(body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let error = value
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let message = value
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let detail = match (error, message) {
+        (Some(error), Some(message)) if error != message => format!("{error}: {message}"),
+        (Some(error), _) => error.to_owned(),
+        (None, Some(message)) => message.to_owned(),
+        (None, None) => return None,
+    };
+    Some(
+        detail
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(512)
+            .collect(),
+    )
 }
 
 impl CompanyOsBinding {
@@ -153,28 +458,42 @@ impl CompanyOsBinding {
     /// material is an ordinary unauthenticated state; the caller can still
     /// launch the deny-all ACP adapter and render its authorization panel.
     pub fn from_environment() -> Result<Self, String> {
-        let binding_file = binding_file();
+        let (binding_file, prefer_binding_file) = resolved_binding_file()?;
         let file_values = binding_file
             .as_deref()
             .map(read_protected_binding)
             .transpose()?;
-        let company_id = env_value("HSM_COMPANY_ID")
-            .or_else(|| {
+        let company_id = if prefer_binding_file {
+            file_values
+                .as_ref()
+                .and_then(|v| v.get("HSM_COMPANY_ID").cloned())
+                .or_else(|| env_value("HSM_COMPANY_ID"))
+        } else {
+            env_value("HSM_COMPANY_ID").or_else(|| {
                 file_values
                     .as_ref()
                     .and_then(|v| v.get("HSM_COMPANY_ID").cloned())
             })
-            .ok_or_else(|| "HSM_COMPANY_ID is not configured".to_owned())?;
+        }
+        .ok_or_else(|| "HSM_COMPANY_ID is not configured".to_owned())?;
         uuid::Uuid::parse_str(&company_id)
             .map_err(|_| "HSM_COMPANY_ID must be a UUID".to_owned())?;
-        let principal_token = env_value("HSM_COMPANY_PRINCIPAL_TOKEN")
-            .or_else(|| env_value("HSM_PRINCIPAL_TOKEN"))
-            .or_else(|| {
+        let environment_principal = || {
+            env_value("HSM_COMPANY_PRINCIPAL_TOKEN").or_else(|| env_value("HSM_PRINCIPAL_TOKEN"))
+        };
+        let principal_token = if prefer_binding_file {
+            file_values
+                .as_ref()
+                .and_then(|v| v.get("HSM_PRINCIPAL_TOKEN").cloned())
+                .or_else(environment_principal)
+        } else {
+            environment_principal().or_else(|| {
                 file_values
                     .as_ref()
                     .and_then(|v| v.get("HSM_PRINCIPAL_TOKEN").cloned())
             })
-            .ok_or_else(|| "HSM_PRINCIPAL_TOKEN is not configured".to_owned())?;
+        }
+        .ok_or_else(|| "HSM_PRINCIPAL_TOKEN is not configured".to_owned())?;
         let api_bearer_token = env_value("HSM_COMPANY_API_BEARER_TOKEN")
             .or_else(|| env_value("HSM_COMPANY_API_BEARER"))
             .or_else(read_bearer_file)
@@ -187,6 +506,7 @@ impl CompanyOsBinding {
             company_id,
             principal_token,
             api_bearer_token,
+            run_capability_verifying_key: read_run_capability_verifying_key()?,
         })
     }
 
@@ -202,13 +522,33 @@ impl CompanyOsBinding {
             .timeout(Duration::from_secs(8))
             .build()
             .map_err(|error| format!("Company OS authorization client unavailable: {error}"))?;
-        let response = client
-            .get(url)
-            .bearer_auth(&self.api_bearer_token)
-            .header("x-hsm-principal-token", &self.principal_token)
-            .send()
-            .await
-            .map_err(|error| format!("Company OS authorization check failed: {error}"))?;
+        // The headed app starts the managed Company OS stack immediately
+        // before the picker asks for its model catalog. A localhost connect
+        // refusal in that narrow window means "still starting", not "log in".
+        // Retry only connection establishment failures; HTTP authorization
+        // denials and malformed responses remain immediate fail-closed
+        // outcomes.
+        let response = {
+            let mut attempt = 0;
+            loop {
+                attempt += 1;
+                match client
+                    .get(&url)
+                    .bearer_auth(&self.api_bearer_token)
+                    .header("x-hsm-principal-token", &self.principal_token)
+                    .send()
+                    .await
+                {
+                    Ok(response) => break response,
+                    Err(error) if error.is_connect() && attempt < LOCAL_API_STARTUP_ATTEMPTS => {
+                        tokio::time::sleep(LOCAL_API_STARTUP_RETRY_DELAY).await;
+                    }
+                    Err(error) => {
+                        return Err(format!("Company OS authorization check failed: {error}"));
+                    }
+                }
+            }
+        };
         let status = response.status();
         if !status.is_success() {
             return Err(if matches!(status.as_u16(), 401 | 403) {
@@ -244,6 +584,55 @@ impl CompanyOsBinding {
             scopes: TASK_SCOPE.to_owned(),
             role: session.role.unwrap_or_default(),
         })
+    }
+
+    /// Resolve the human-facing company name only after the same company-bound
+    /// principal validation used by run admission succeeds. Picker UI may show
+    /// this value, but the UUID in the verified grant remains the authority.
+    pub async fn verified_company_context(
+        &self,
+    ) -> Result<(VerifiedCompanyAuthorization, String), String> {
+        let authorization = self.verify().await?;
+        let url = format!(
+            "{}/api/company/companies/{}",
+            self.api_base, self.company_id
+        );
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .map_err(|error| format!("Company OS company-context client unavailable: {error}"))?;
+        let response = client
+            .get(url)
+            .bearer_auth(&self.api_bearer_token)
+            .header("x-hsm-principal-token", &self.principal_token)
+            .send()
+            .await
+            .map_err(|error| format!("Company OS company-context check failed: {error}"))?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "Company OS company-context check returned HTTP {}",
+                response.status().as_u16()
+            ));
+        }
+        let body = response.json::<Value>().await.map_err(|error| {
+            format!("Company OS returned invalid company-context metadata: {error}")
+        })?;
+        let returned_company_id = body
+            .pointer("/company/id")
+            .or_else(|| body.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let display_name = body
+            .pointer("/company/display_name")
+            .or_else(|| body.get("display_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && value.len() <= 200)
+            .ok_or_else(|| "Company OS company context has no display name".to_owned())?;
+        if returned_company_id != self.company_id {
+            return Err("Company OS company context contradicts the active tenant".to_owned());
+        }
+        Ok((authorization, display_name.to_owned()))
     }
 
     async fn active_runtime_policy(&self) -> Result<Option<(Option<String>, Value)>, String> {
@@ -339,7 +728,10 @@ impl CompanyOsBinding {
         &self,
         provider: &str,
     ) -> Result<CompanyOsRuntimeGrant, String> {
-        self.admit_provider_runtime_with_model(provider, None).await
+        let workspace = std::env::current_dir()
+            .map_err(|error| format!("governed workspace is unavailable: {error}"))?;
+        self.admit_provider_runtime_with_model(provider, None, workspace.to_string_lossy().as_ref())
+            .await
     }
 
     /// Admit a provider runtime and record its non-secret model selection.
@@ -353,9 +745,25 @@ impl CompanyOsBinding {
         &self,
         provider: &str,
         model: Option<&str>,
+        workspace_root: &str,
+    ) -> Result<CompanyOsRuntimeGrant, String> {
+        self.admit_provider_runtime_with_options(provider, model, workspace_root, None, false)
+            .await
+    }
+
+    pub async fn admit_provider_runtime_with_options(
+        &self,
+        provider: &str,
+        model: Option<&str>,
+        workspace_root: &str,
+        task_id: Option<&str>,
+        request_allow_subagents: bool,
     ) -> Result<CompanyOsRuntimeGrant, String> {
         let provider = provider.trim().to_ascii_lowercase();
-        if !matches!(provider.as_str(), "claude-code" | "codex" | "pi" | "omp") {
+        if !matches!(
+            provider.as_str(),
+            "claude-code" | "codex" | "pi" | "omp" | "openrouter"
+        ) {
             return Err(format!(
                 "Company OS broker does not support provider {provider}"
             ));
@@ -364,12 +772,32 @@ impl CompanyOsBinding {
             .map(str::trim)
             .filter(|model| !model.is_empty())
             .map(str::to_owned);
-        if model
-            .as_deref()
-            .is_some_and(|model| model.len() > 256 || model.chars().any(char::is_control))
-        {
-            return Err("Company OS provider model selection is invalid".to_owned());
+        let model = model.ok_or_else(|| {
+            "Company OS governed provider requires the model selected in Zeron".to_owned()
+        })?;
+        bounded_token("model", &model)
+            .map_err(|error| format!("model selection is invalid: {error}"))?;
+        let workspace_root = Path::new(workspace_root);
+        if !workspace_root.is_absolute() {
+            return Err("Company OS governed provider requires an absolute workspace root".into());
         }
+        let workspace_root = workspace_root
+            .to_str()
+            .filter(|root| !root.is_empty() && root.len() <= 4096)
+            .ok_or_else(|| "Company OS governed workspace root is invalid".to_owned())?
+            .to_owned();
+        let task_id = task_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| {
+                Uuid::parse_str(value)
+                    .map(|_| value.to_owned())
+                    .map_err(|_| "Company OS governed task id must be a UUID".to_owned())
+            })
+            .transpose()?;
+        // When no existing task is selected, the server atomically creates a
+        // visible parent task in the same admission transaction. The desktop
+        // never invents a task id or mutates the run after issuance.
         let authorization = self.verify().await?;
         let (policy_version, policy) = match self.active_runtime_policy().await? {
             Some((version, policy)) => (version, Some(policy)),
@@ -379,6 +807,8 @@ impl CompanyOsBinding {
             evaluate_provider_runtime_policy(policy, &provider, &authorization.role)?;
         }
         let external_run_id = format!("zeron-desktop:{}", Uuid::new_v4());
+        let host_model_binding =
+            HostModelBinding::zeron_selected(&provider, &model, &external_run_id)?;
         let url = format!(
             "{}/api/company/companies/{}/agent-runs",
             self.api_base, self.company_id
@@ -395,18 +825,30 @@ impl CompanyOsBinding {
             .json(&provider_run_admission_body(
                 &external_run_id,
                 &provider,
-                model.as_deref(),
+                &host_model_binding,
                 &authorization,
                 policy_version.as_deref(),
+                &workspace_root,
+                task_id.as_deref(),
+                request_allow_subagents,
             ))
             .send()
             .await
             .map_err(|error| format!("Company OS run admission failed: {error}"))?;
-        if !response.status().is_success() {
-            return Err(format!(
-                "Company OS run admission returned HTTP {}",
-                response.status().as_u16()
-            ));
+        let status = response.status();
+        if !status.is_success() {
+            let detail = response
+                .text()
+                .await
+                .ok()
+                .and_then(|body| run_admission_error_detail(&body));
+            return Err(match detail {
+                Some(detail) => format!(
+                    "Company OS run admission returned HTTP {}: {detail}",
+                    status.as_u16()
+                ),
+                None => format!("Company OS run admission returned HTTP {}", status.as_u16()),
+            });
         }
         let body = response.json::<Value>().await.map_err(|error| {
             format!("Company OS returned invalid run admission metadata: {error}")
@@ -416,14 +858,208 @@ impl CompanyOsBinding {
             .and_then(Value::as_str)
             .filter(|id| Uuid::parse_str(id).is_ok())
             .ok_or_else(|| "Company OS did not return a server-owned run id".to_owned())?;
+        let signed: SignedRunCapabilityGrant = serde_json::from_value(
+            body.get("run_capability_grant")
+                .cloned()
+                .filter(|value| !value.is_null())
+                .ok_or_else(|| {
+                    "Company OS did not return a signed run capability grant".to_owned()
+                })?,
+        )
+        .map_err(|error| format!("Company OS returned invalid run capability metadata: {error}"))?;
+        let signed = verify_signed_run_capability_grant(
+            signed,
+            &self.run_capability_verifying_key,
+            &authorization,
+            &provider,
+            &model,
+            run_id,
+            &workspace_root,
+        )?;
+        let claims = signed.claims.clone();
         Ok(CompanyOsRuntimeGrant {
-            company_id: authorization.company_id,
-            principal: authorization.principal,
-            scopes: authorization.scopes,
-            provider,
-            run_id: run_id.to_owned(),
-            policy_version,
+            company_id: claims.company_id.to_string(),
+            principal: claims.principal,
+            scopes: claims.scopes.join(","),
+            provider: claims.provider,
+            host_model_binding,
+            run_id: claims.run_id.to_string(),
+            policy_version: claims.policy_version,
+            signed_payload: signed.payload,
+            signature: signed.signature,
+            mcp_tools: claims.mcp_tools,
+            workspace_roots: claims.workspace_roots,
+            command_prefixes: claims.command_prefixes,
+            egress_domains: claims.egress_domains,
+            allow_subagents: claims.allow_subagents,
+            risk_ceiling: claims.risk_ceiling,
+            expires_at_unix: claims.expires_at_unix,
         })
+    }
+
+    pub(crate) async fn authorize_runtime_action(
+        &self,
+        grant: &CompanyOsRuntimeGrant,
+        mut intent: NativeActionIntent,
+    ) -> Result<NativeActionDecision, String> {
+        if grant.company_id != self.company_id
+            || Uuid::parse_str(&grant.run_id).is_err()
+            || intent.schema != "hsm.company_os.run_capability_action.v1"
+            || intent.action_id.is_nil()
+        {
+            return Err("invalid Company OS native action authorization".to_owned());
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "local clock cannot validate the Company OS run capability".to_owned())?
+            .as_secs() as i64;
+        if grant.expires_at_unix <= now {
+            return Err("Company OS run capability expired before native action".to_owned());
+        }
+        intent.grant_payload.clone_from(&grant.signed_payload);
+        intent.grant_signature.clone_from(&grant.signature);
+        let url = format!(
+            "{}/api/company/companies/{}/agent-runs/{}/capability-actions/authorize",
+            self.api_base, self.company_id, grant.run_id
+        );
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .map_err(|error| {
+                format!("Company OS native authorization client unavailable: {error}")
+            })?;
+        let response = client
+            .post(url)
+            .bearer_auth(&self.api_bearer_token)
+            .header("x-hsm-principal-token", &self.principal_token)
+            .header("x-hsm-principal-company-id", &self.company_id)
+            .json(&intent)
+            .send()
+            .await
+            .map_err(|error| format!("Company OS native action authorization failed: {error}"))?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "Company OS native action authorization returned HTTP {}",
+                response.status().as_u16()
+            ));
+        }
+        let decision = response
+            .json::<NativeActionDecision>()
+            .await
+            .map_err(|error| {
+                format!("Company OS returned invalid native authorization: {error}")
+            })?;
+        if decision.action_id != intent.action_id
+            || !matches!(
+                decision.decision.as_str(),
+                "allow" | "deny" | "require_approval"
+            )
+            || !decision.binding_digest.starts_with("sha256:")
+            || decision.binding_digest.len() != 71
+        {
+            return Err("Company OS native authorization contradicted the action".to_owned());
+        }
+        Ok(decision)
+    }
+
+    pub(crate) async fn settle_runtime_action(
+        &self,
+        grant: &CompanyOsRuntimeGrant,
+        action_id: Uuid,
+        binding_digest: &str,
+        outcome: &str,
+        result_digest: Option<&str>,
+    ) -> Result<(), String> {
+        if grant.company_id != self.company_id
+            || action_id.is_nil()
+            || !matches!(outcome, "success" | "error" | "cancelled")
+            || !binding_digest.starts_with("sha256:")
+            || binding_digest.len() != 71
+        {
+            return Err("invalid Company OS native action settlement".to_owned());
+        }
+        let url = format!(
+            "{}/api/company/companies/{}/agent-runs/{}/capability-actions/{}/settle",
+            self.api_base, self.company_id, grant.run_id, action_id
+        );
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .map_err(|error| format!("Company OS native settlement client unavailable: {error}"))?;
+        let response = client
+            .post(url)
+            .bearer_auth(&self.api_bearer_token)
+            .header("x-hsm-principal-token", &self.principal_token)
+            .header("x-hsm-principal-company-id", &self.company_id)
+            .json(&serde_json::json!({
+                "schema": "hsm.company_os.run_capability_action.v1",
+                "grant_payload": grant.signed_payload,
+                "grant_signature": grant.signature,
+                "binding_digest": binding_digest,
+                "outcome": outcome,
+                "result_digest": result_digest,
+            }))
+            .send()
+            .await
+            .map_err(|error| format!("Company OS native action settlement failed: {error}"))?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "Company OS native action settlement returned HTTP {}",
+                response.status().as_u16()
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn runtime_action_status(
+        &self,
+        grant: &CompanyOsRuntimeGrant,
+        action_id: Uuid,
+    ) -> Result<NativeActionStatus, String> {
+        if grant.company_id != self.company_id || action_id.is_nil() {
+            return Err("invalid Company OS native action status lookup".to_owned());
+        }
+        let url = format!(
+            "{}/api/company/companies/{}/agent-runs/{}/capability-actions/{}/status",
+            self.api_base, self.company_id, grant.run_id, action_id
+        );
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .map_err(|error| format!("Company OS native status client unavailable: {error}"))?;
+        let response = client
+            .get(url)
+            .bearer_auth(&self.api_bearer_token)
+            .header("x-hsm-principal-token", &self.principal_token)
+            .header("x-hsm-principal-company-id", &self.company_id)
+            .header("x-hsm-run-capability-grant", &grant.signed_payload)
+            .header("x-hsm-run-capability-signature", &grant.signature)
+            .send()
+            .await
+            .map_err(|error| format!("Company OS native action status failed: {error}"))?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "Company OS native action status returned HTTP {}",
+                response.status().as_u16()
+            ));
+        }
+        let status = response
+            .json::<NativeActionStatus>()
+            .await
+            .map_err(|error| {
+                format!("Company OS returned invalid native action status: {error}")
+            })?;
+        if status.schema != "hsm.company_os.native_action_status.v1"
+            || status.company_id != grant.company_id
+            || status.run_id != grant.run_id
+            || status.action_id != action_id
+            || status.decision != "deny"
+            || !status.binding_digest.starts_with("sha256:")
+            || status.binding_digest.len() != 71
+        {
+            return Err("Company OS native action status contradicted the signed run".to_owned());
+        }
+        Ok(status)
     }
 
     /// Record a completed ACP turn while the persistent desktop session stays
@@ -434,10 +1070,34 @@ impl CompanyOsBinding {
         grant: &CompanyOsRuntimeGrant,
         summary: Option<&str>,
     ) -> Result<(), String> {
+        self.record_runtime_turn_outcome(grant, 0, "completed", summary, None)
+            .await
+    }
+
+    /// Append one immutable, retry-safe ACP turn outcome. Failed and
+    /// cancelled turns are events too; only completed turns refresh the
+    /// mutable running projection.
+    pub async fn record_runtime_turn_outcome(
+        &self,
+        grant: &CompanyOsRuntimeGrant,
+        turn_sequence: u64,
+        outcome: &str,
+        summary: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<(), String> {
         if grant.company_id != self.company_id || grant.provider.trim().is_empty() {
             return Err("invalid Company OS runtime turn receipt".to_owned());
         }
-        let url = format!(
+        if !matches!(outcome, "completed" | "failed" | "cancelled") {
+            return Err("invalid Company OS runtime turn outcome".to_owned());
+        }
+        grant.host_model_binding.validate(&grant.provider)?;
+        if summary.is_some_and(|value| value.len() > TURN_RECEIPT_SUMMARY_MAX_BYTES)
+            || error.is_some_and(|value| value.len() > TURN_RECEIPT_SUMMARY_MAX_BYTES)
+        {
+            return Err("Company OS runtime turn receipt summary is too large".to_owned());
+        }
+        let run_url = format!(
             "{}/api/company/companies/{}/agent-runs/{}",
             self.api_base, self.company_id, grant.run_id
         );
@@ -445,8 +1105,58 @@ impl CompanyOsBinding {
             .timeout(Duration::from_secs(8))
             .build()
             .map_err(|error| format!("Company OS turn receipt client unavailable: {error}"))?;
+        let (event_type, error_code) = match outcome {
+            "completed" => ("runtime_turn_completed", None),
+            "failed" => ("runtime_turn_failed", Some("desktop_turn_failed")),
+            "cancelled" => ("runtime_turn_cancelled", Some("desktop_turn_cancelled")),
+            _ => unreachable!("validated above"),
+        };
+        let idempotency_key = format!("zeron-desktop-turn:{}:{turn_sequence}", grant.run_id);
+        let event_response = client
+            .post(format!("{run_url}/execution-events"))
+            .bearer_auth(&self.api_bearer_token)
+            .header("x-hsm-principal-token", &self.principal_token)
+            .header("x-hsm-principal-company-id", &self.company_id)
+            .json(&serde_json::json!({
+                "event_type": event_type,
+                "phase": outcome,
+                "lane": "zeron_desktop",
+                "backend": "company_os_provider_broker",
+                "model": grant.host_model_binding.effective_model,
+                "error_code": error_code,
+                "payload": {
+                    "schema": "hsm.company_os.turn_receipt.v1",
+                    "receipt_kind": "turn_nonterminal",
+                    "run_id": grant.run_id,
+                    "turn_sequence": turn_sequence,
+                    "outcome": outcome,
+                    "idempotency_key": idempotency_key,
+                    "summary": summary,
+                    "error": error,
+                    "receipt": {
+                        "provider": grant.provider,
+                        "requested_model": grant.host_model_binding.requested_model,
+                        "effective_model": grant.host_model_binding.effective_model,
+                        "model_source": grant.host_model_binding.source,
+                        "fallback_reason": grant.host_model_binding.fallback_reason,
+                        "host_model_binding": grant.host_model_binding,
+                    }
+                }
+            }))
+            .send()
+            .await
+            .map_err(|error| format!("Company OS runtime turn event failed: {error}"))?;
+        if !event_response.status().is_success() {
+            return Err(format!(
+                "Company OS runtime turn event returned HTTP {}",
+                event_response.status().as_u16()
+            ));
+        }
+        if outcome != "completed" {
+            return Ok(());
+        }
         let response = client
-            .patch(url)
+            .patch(run_url)
             .bearer_auth(&self.api_bearer_token)
             .header("x-hsm-principal-token", &self.principal_token)
             .header("x-hsm-principal-company-id", &self.company_id)
@@ -458,6 +1168,8 @@ impl CompanyOsBinding {
                 "meta": {
                     "runtime_surface": "zeron_desktop",
                     "provider": grant.provider,
+                    "model": grant.host_model_binding.effective_model,
+                    "host_model_binding": grant.host_model_binding,
                     "run_id": grant.run_id,
                     "receipt": "turn_nonterminal",
                 }
@@ -487,6 +1199,7 @@ impl CompanyOsBinding {
         {
             return Err("invalid Company OS runtime settlement".to_owned());
         }
+        grant.host_model_binding.validate(&grant.provider)?;
         let url = format!(
             "{}/api/company/companies/{}/agent-runs/{}",
             self.api_base, self.company_id, grant.run_id
@@ -508,6 +1221,8 @@ impl CompanyOsBinding {
                 "meta": {
                     "runtime_surface": "zeron_desktop",
                     "provider": grant.provider,
+                    "model": grant.host_model_binding.effective_model,
+                    "host_model_binding": grant.host_model_binding,
                     "run_id": grant.run_id,
                     "settlement": "host_verified",
                 }
@@ -532,26 +1247,102 @@ fn env_value(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn binding_file() -> Option<PathBuf> {
-    if let Some(path) =
-        env_value("HSM_COMPANY_OS_BINDING_FILE").or_else(|| env_value("HSM_BR_BV_BINDING_FILE"))
-    {
-        return Some(PathBuf::from(path));
+fn resolved_binding_file() -> Result<(Option<PathBuf>, bool), String> {
+    if let Some(path) = env_value("HSM_COMPANY_OS_BINDING_FILE") {
+        return Ok((Some(PathBuf::from(path)), true));
+    }
+    if let Some(path) = active_company_binding_file()? {
+        return Ok((Some(path), true));
+    }
+    if let Some(path) = env_value("HSM_BR_BV_BINDING_FILE") {
+        return Ok((Some(PathBuf::from(path)), true));
     }
     if let Some(root) = env_value("HSMII_HOME") {
         let path = PathBuf::from(root).join(".env.br-bv.local");
         if path.exists() {
-            return Some(path);
+            return Ok((Some(path), false));
         }
     }
     // Development builds live at repo/external/company-os-desktop; use the
     // compile-time repository root as a convenience without making the app
     // depend on the caller's working directory.
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(4)
-        .map(|root| root.join(".env.br-bv.local"))
-        .filter(|path| path.exists())
+    Ok((
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(4)
+            .map(|root| root.join(".env.br-bv.local"))
+            .filter(|path| path.exists()),
+        false,
+    ))
+}
+
+fn active_company_binding_file() -> Result<Option<PathBuf>, String> {
+    let auth_home = env_value("HSM_COMPANY_OS_AUTH_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .map(|home| home.join(".hsmii"))
+        });
+    auth_home
+        .as_deref()
+        .map(active_company_binding_file_in)
+        .transpose()
+        .map(Option::flatten)
+}
+
+fn active_company_binding_file_in(auth_home: &Path) -> Result<Option<PathBuf>, String> {
+    let active_path = auth_home.join("company-os-active-company.env");
+    let metadata = match std::fs::symlink_metadata(&active_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "active Company OS selection cannot be inspected: {error}"
+            ));
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("active Company OS selection must be a regular non-symlink file".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o777 != 0o600 {
+            return Err("active Company OS selection must have mode 600".to_owned());
+        }
+    }
+    let raw = std::fs::read_to_string(&active_path)
+        .map_err(|error| format!("active Company OS selection cannot be read: {error}"))?;
+    let mut schema = None;
+    let mut company_id = None;
+    for line in raw.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "HSM_ACTIVE_COMPANY_SCHEMA" => schema = Some(value.trim()),
+            "HSM_COMPANY_ID" => company_id = Some(value.trim()),
+            _ => {}
+        }
+    }
+    if schema != Some(ACTIVE_COMPANY_SCHEMA_V1) {
+        return Err("active Company OS selection has an unsupported schema".to_owned());
+    }
+    let company_id =
+        company_id.ok_or_else(|| "active Company OS selection has no company id".to_owned())?;
+    uuid::Uuid::parse_str(company_id)
+        .map_err(|_| "active Company OS selection company id must be a UUID".to_owned())?;
+    let binding_path = auth_home
+        .join("company-os-tenants")
+        .join(format!("{}.env", company_id.to_ascii_lowercase()));
+    let values = read_protected_binding(&binding_path)?;
+    if values.get("HSM_COMPANY_ID").map(String::as_str) != Some(company_id) {
+        return Err(
+            "active Company OS selection contradicts its tenant principal binding".to_owned(),
+        );
+    }
+    Ok(Some(binding_path))
 }
 
 fn bearer_file_path(
@@ -582,6 +1373,36 @@ fn read_bearer_file() -> Option<String> {
         home.as_deref(),
     )?;
     read_private_value(&path)
+}
+
+fn read_run_capability_verifying_key() -> Result<Vec<u8>, String> {
+    let value = if let Some(value) = env_value("HSM_RUN_CAPABILITY_VERIFYING_KEY") {
+        value
+    } else {
+        let path = env_value("HSM_RUN_CAPABILITY_VERIFYING_KEY_FILE")
+            .map(PathBuf::from)
+            .or_else(|| {
+                env_value("HSM_COMPANY_OS_AUTH_HOME")
+                    .map(PathBuf::from)
+                    .map(|root| root.join("company-os-run-capability-signing.pub"))
+            })
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .map(|home| home.join(".hsmii/company-os-run-capability-signing.pub"))
+            })
+            .ok_or_else(|| {
+                "Company OS run capability verifying key is not configured".to_owned()
+            })?;
+        read_private_value(&path).ok_or_else(|| {
+            "Company OS run capability verifying key file is missing or not mode 600".to_owned()
+        })?
+    };
+    let key = decode_base64_key_material(&value, "run capability verifying key")?;
+    if key.len() != 32 {
+        return Err("run capability verifying key must contain exactly 32 bytes".to_owned());
+    }
+    Ok(key)
 }
 
 fn read_protected_binding(path: &Path) -> Result<HashMap<String, String>, String> {
@@ -644,6 +1465,9 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
+
+    const TEST_API_BEARER: &str = "api-secret-long-enough";
+    const TEST_SIGNING_KEY: [u8; 32] = *b"0123456789abcdef0123456789abcdef";
 
     #[derive(Debug)]
     struct CapturedRequest {
@@ -732,8 +1556,116 @@ mod tests {
             api_base,
             company_id: "00000000-0000-4000-8000-000000000001".into(),
             principal_token: "principal-secret".into(),
-            api_bearer_token: "api-secret".into(),
+            api_bearer_token: TEST_API_BEARER.into(),
+            run_capability_verifying_key:
+                company_os_run_capability::verifying_key_from_signing_key(&TEST_SIGNING_KEY)
+                    .unwrap()
+                    .to_vec(),
         }
+    }
+
+    fn signed_run_grant(
+        run_id: &str,
+        provider: &str,
+        model: &str,
+        workspace_root: &str,
+        policy_version: Option<&str>,
+    ) -> Value {
+        use company_os_run_capability::{GrantRequest, issue};
+
+        let issued_at_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        serde_json::to_value(
+            issue(
+                &TEST_SIGNING_KEY,
+                GrantRequest {
+                    company_id: Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap(),
+                    principal: "owner".into(),
+                    role: "owner".into(),
+                    run_id: Uuid::parse_str(run_id).unwrap(),
+                    task_id: None,
+                    provider: provider.into(),
+                    model: model.into(),
+                    workspace_roots: vec![workspace_root.into()],
+                    policy_version: policy_version.map(str::to_owned),
+                    allow_subagents: false,
+                    budget_monthly_cents: None,
+                    guardrail_contract_digest: None,
+                    issued_at_unix,
+                    expires_at_unix: issued_at_unix + 900,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn active_company_pointer_resolves_the_matching_private_tenant_binding() {
+        let auth_home = tempfile::tempdir().unwrap();
+        let company_id = "11111111-1111-4111-8111-111111111111";
+        let tenants = auth_home.path().join("company-os-tenants");
+        std::fs::create_dir(&tenants).unwrap();
+        let active = auth_home.path().join("company-os-active-company.env");
+        let tenant = tenants.join(format!("{company_id}.env"));
+        std::fs::write(
+            &active,
+            format!(
+                "HSM_ACTIVE_COMPANY_SCHEMA={ACTIVE_COMPANY_SCHEMA_V1}\nHSM_COMPANY_ID={company_id}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &tenant,
+            format!("HSM_COMPANY_ID={company_id}\nHSM_PRINCIPAL_TOKEN=principal\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&active, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&tenant, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        assert_eq!(
+            active_company_binding_file_in(auth_home.path()).unwrap(),
+            Some(tenant)
+        );
+    }
+
+    #[test]
+    fn active_company_pointer_fails_closed_on_tenant_mismatch() {
+        let auth_home = tempfile::tempdir().unwrap();
+        let selected = "11111111-1111-4111-8111-111111111111";
+        let bound = "22222222-2222-4222-8222-222222222222";
+        let tenants = auth_home.path().join("company-os-tenants");
+        std::fs::create_dir(&tenants).unwrap();
+        let active = auth_home.path().join("company-os-active-company.env");
+        let tenant = tenants.join(format!("{selected}.env"));
+        std::fs::write(
+            &active,
+            format!(
+                "HSM_ACTIVE_COMPANY_SCHEMA={ACTIVE_COMPANY_SCHEMA_V1}\nHSM_COMPANY_ID={selected}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &tenant,
+            format!("HSM_COMPANY_ID={bound}\nHSM_PRINCIPAL_TOKEN=principal\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&active, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&tenant, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let error = active_company_binding_file_in(auth_home.path())
+            .expect_err("a mismatched tenant binding must not fall back to ambient authority");
+        assert!(error.contains("contradicts"));
     }
 
     #[test]
@@ -813,9 +1745,13 @@ mod tests {
         let body = provider_run_admission_body(
             "zeron-desktop:test",
             "omp",
-            Some("openai-codex/gpt-5.5"),
+            &HostModelBinding::zeron_selected("omp", "openai-codex/gpt-5.5", "zeron-desktop:test")
+                .unwrap(),
             &authorization,
             Some("policy-v1"),
+            "/private/tmp",
+            Some("00000000-0000-4000-8000-000000000009"),
+            true,
         );
 
         assert_eq!(body["meta"]["execution_mode"], "worker");
@@ -824,6 +1760,37 @@ mod tests {
             "company_os_provider_broker"
         );
         assert_eq!(body["meta"]["runtime_surface"], "zeron_desktop");
+        assert_eq!(body["task_id"], "00000000-0000-4000-8000-000000000009");
+        assert_eq!(body["meta"]["request_allow_subagents"], true);
+        assert!(
+            body["meta"].get("model_source").is_none(),
+            "model provenance is derived by Company OS admission, never asserted by the desktop"
+        );
+    }
+
+    #[test]
+    fn zeron_binding_accepts_broker_identities_used_by_the_provider_picker() {
+        for provider in ["claude", "claude-code", "codex"] {
+            let binding = HostModelBinding::zeron_selected(
+                provider,
+                "provider/selected-model",
+                "zeron-desktop:test",
+            )
+            .expect("broker identity should be an admitted Zeron lane");
+            binding
+                .validate(provider)
+                .expect("binding remains self-consistent");
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_host_model_refuses_before_authorization_or_admission() {
+        let company_os = binding("http://127.0.0.1:1".to_owned());
+        let error = company_os
+            .admit_provider_runtime_with_model("omp", Some("openai/gpt-5 secret"), "/private/tmp")
+            .await
+            .expect_err("whitespace-bearing model must fail locally");
+        assert!(error.contains("model selection is invalid"));
     }
 
     #[tokio::test]
@@ -843,6 +1810,103 @@ mod tests {
         let request = requests.recv().await.unwrap();
         assert_eq!(request.method, "GET");
         assert!(request.path.ends_with("/models/active"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn verified_company_context_requires_matching_principal_and_company_identity() {
+        let company_id = "00000000-0000-4000-8000-000000000001";
+        let (api_base, mut requests, server) = mock_company_os(vec![
+            (
+                200,
+                serde_json::json!({
+                    "company_id": company_id,
+                    "principal": "owner",
+                    "role": "owner"
+                }),
+            ),
+            (
+                200,
+                serde_json::json!({
+                    "company": {
+                        "id": company_id,
+                        "display_name": "Gestion Velora Inc."
+                    }
+                }),
+            ),
+        ])
+        .await;
+
+        let (authorization, display_name) = binding(api_base)
+            .verified_company_context()
+            .await
+            .expect("verified tenant context resolves");
+        assert_eq!(authorization.company_id, company_id);
+        assert_eq!(display_name, "Gestion Velora Inc.");
+        assert!(
+            requests
+                .recv()
+                .await
+                .unwrap()
+                .path
+                .ends_with("/work-packages/principal-session")
+        );
+        assert!(
+            requests
+                .recv()
+                .await
+                .unwrap()
+                .path
+                .ends_with(&format!("/api/company/companies/{company_id}"))
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn principal_verification_waits_for_the_managed_local_api_to_start() {
+        let reservation =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a local startup port");
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+        let company_id = "00000000-0000-4000-8000-000000000001";
+        let server = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(75)).await;
+            let listener = TcpListener::bind(address)
+                .await
+                .expect("start delayed Company OS listener");
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            while !bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+                let count = stream.read(&mut buffer).await.unwrap();
+                assert!(count > 0, "client closed before sending HTTP headers");
+                bytes.extend_from_slice(&buffer[..count]);
+            }
+            let body = serde_json::to_vec(&serde_json::json!({
+                "company_id": company_id,
+                "principal": "owner",
+                "role": "owner"
+            }))
+            .unwrap();
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            stream.write_all(&body).await.unwrap();
+        });
+
+        let authorization = binding(format!("http://{address}"))
+            .verify()
+            .await
+            .expect("desktop startup should absorb the local API listen race");
+
+        assert_eq!(authorization.company_id, company_id);
         server.await.unwrap();
     }
 
@@ -883,7 +1947,7 @@ mod tests {
             mock_company_os(vec![(403, serde_json::json!({ "error": "denied" }))]).await;
 
         let error = binding(api_base)
-            .admit_provider_runtime_with_model("omp", Some("openai-codex/gpt-5.5"))
+            .admit_provider_runtime_with_model("omp", Some("openai-codex/gpt-5.5"), "/private/tmp")
             .await
             .expect_err("authorization denial must fail closed");
 
@@ -922,7 +1986,7 @@ mod tests {
         .await;
 
         let error = binding(api_base)
-            .admit_provider_runtime_with_model("omp", Some("openai-codex/gpt-5.5"))
+            .admit_provider_runtime_with_model("omp", Some("openai-codex/gpt-5.5"), "/private/tmp")
             .await
             .expect_err("policy denial must fail before admission");
 
@@ -939,8 +2003,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_admission_failure_surfaces_the_server_owned_reason() {
+        let (api_base, _requests, server) = mock_company_os(vec![
+            (
+                200,
+                serde_json::json!({
+                    "company_id": "00000000-0000-4000-8000-000000000001",
+                    "principal": "owner",
+                    "role": "owner"
+                }),
+            ),
+            (
+                200,
+                serde_json::json!({
+                    "active_runtime_policy": {
+                        "version": "allow-v1",
+                        "policy": { "provider_runtimes": { "omp": { "decision": "allow" } } }
+                    }
+                }),
+            ),
+            (
+                500,
+                serde_json::json!({
+                    "error": "effective_guardrail_contract_seal_failed",
+                    "message": "required policy-contract schema is unavailable"
+                }),
+            ),
+        ])
+        .await;
+
+        let error = binding(api_base)
+            .admit_provider_runtime_with_model("omp", Some("openai-codex/gpt-5.5"), "/private/tmp")
+            .await
+            .expect_err("failed admission must retain the server-owned reason");
+
+        assert!(error.contains("HTTP 500"), "{error}");
+        assert!(
+            error.contains("effective_guardrail_contract_seal_failed"),
+            "{error}"
+        );
+        assert!(
+            error.contains("policy-contract schema is unavailable"),
+            "{error}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn admitted_model_flows_into_distinct_turn_and_terminal_receipts() {
         let run_id = "00000000-0000-4000-8000-000000000002";
+        let run_capability_grant = signed_run_grant(
+            run_id,
+            "omp",
+            "openai-codex/gpt-5.5",
+            "/private/tmp",
+            Some("allow-v1"),
+        );
         let (api_base, mut requests, server) = mock_company_os(vec![
             (
                 200,
@@ -959,7 +2077,14 @@ mod tests {
                     }
                 }),
             ),
-            (201, serde_json::json!({ "run": { "id": run_id } })),
+            (
+                201,
+                serde_json::json!({
+                    "run": { "id": run_id },
+                    "run_capability_grant": run_capability_grant,
+                }),
+            ),
+            (201, serde_json::json!({ "event": { "run_id": run_id } })),
             (200, serde_json::json!({ "run": { "id": run_id } })),
             (200, serde_json::json!({ "run": { "id": run_id } })),
         ])
@@ -967,7 +2092,7 @@ mod tests {
         let company_os = binding(api_base);
 
         let grant = company_os
-            .admit_provider_runtime_with_model("omp", Some("openai-codex/gpt-5.5"))
+            .admit_provider_runtime_with_model("omp", Some("openai-codex/gpt-5.5"), "/private/tmp")
             .await
             .expect("allowed run is admitted");
         company_os
@@ -980,28 +2105,139 @@ mod tests {
             .expect("terminal settlement succeeds");
 
         let mut captured = Vec::new();
-        while let Some(request) = requests.recv().await {
-            captured.push(request);
+        for _ in 0..6 {
+            captured.push(
+                tokio::time::timeout(Duration::from_secs(1), requests.recv())
+                    .await
+                    .expect("all receipt requests should arrive")
+                    .expect("mock request stream should remain open"),
+            );
         }
         server.await.unwrap();
-        assert_eq!(captured.len(), 5);
+        assert_eq!(captured.len(), 6);
         let admission = &captured[2];
         assert_eq!(admission.method, "POST");
         assert!(admission.path.ends_with("/agent-runs"));
         assert_eq!(admission.body["meta"]["model"], "openai-codex/gpt-5.5");
         assert_eq!(admission.body["meta"]["policy_version"], "allow-v1");
 
-        let turn = &captured[3];
+        let turn_event = &captured[3];
+        assert_eq!(turn_event.method, "POST");
+        assert!(
+            turn_event
+                .path
+                .ends_with(&format!("/agent-runs/{run_id}/execution-events"))
+        );
+        assert_eq!(turn_event.body["event_type"], "runtime_turn_completed");
+        assert_eq!(turn_event.body["phase"], "completed");
+        assert_eq!(turn_event.body["lane"], "zeron_desktop");
+        assert_eq!(turn_event.body["backend"], "company_os_provider_broker");
+        assert_eq!(turn_event.body["model"], "openai-codex/gpt-5.5");
+        assert_eq!(
+            turn_event.body["payload"]["schema"],
+            "hsm.company_os.turn_receipt.v1"
+        );
+        assert_eq!(
+            turn_event.body["payload"]["receipt_kind"],
+            "turn_nonterminal"
+        );
+        assert_eq!(turn_event.body["payload"]["summary"], "ACP turn completed");
+        assert_eq!(turn_event.body["payload"]["turn_sequence"], 0);
+        assert_eq!(turn_event.body["payload"]["outcome"], "completed");
+        assert_eq!(
+            turn_event.body["payload"]["idempotency_key"],
+            format!("zeron-desktop-turn:{run_id}:0")
+        );
+        assert_eq!(
+            turn_event.body["payload"]["receipt"]["host_model_binding"],
+            admission.body["meta"]["host_model_binding"]
+        );
+
+        let turn = &captured[4];
         assert_eq!(turn.method, "PATCH");
         assert_eq!(turn.body["status"], "running");
         assert_eq!(turn.body["finished_at"], false);
         assert_eq!(turn.body["meta"]["receipt"], "turn_nonterminal");
 
-        let terminal = &captured[4];
+        let terminal = &captured[5];
         assert_eq!(terminal.method, "PATCH");
         assert_eq!(terminal.body["status"], "success");
         assert_eq!(terminal.body["finished_at"], true);
         assert_eq!(terminal.body["meta"]["settlement"], "host_verified");
+    }
+
+    #[tokio::test]
+    async fn failed_and_cancelled_turns_append_events_without_projection_patches() {
+        let run_id = "00000000-0000-4000-8000-000000000002";
+        let (api_base, mut requests, server) = mock_company_os(vec![
+            (201, serde_json::json!({ "event": { "run_id": run_id } })),
+            (201, serde_json::json!({ "event": { "run_id": run_id } })),
+        ])
+        .await;
+        let company_os = binding(api_base);
+        let grant = CompanyOsRuntimeGrant {
+            company_id: company_os.company_id.clone(),
+            principal: "owner".into(),
+            scopes: TASK_SCOPE.into(),
+            provider: "omp".into(),
+            host_model_binding: HostModelBinding::zeron_selected(
+                "omp",
+                "openai-codex/gpt-5.5",
+                "zeron-desktop:test",
+            )
+            .unwrap(),
+            run_id: run_id.into(),
+            policy_version: Some("allow-v1".into()),
+            signed_payload: "signed-payload".into(),
+            signature: "signed-signature".into(),
+            mcp_tools: vec!["company_os_health".into()],
+            workspace_roots: vec!["/workspace".into()],
+            command_prefixes: vec!["git status".into()],
+            egress_domains: vec!["localhost".into()],
+            allow_subagents: false,
+            risk_ceiling: 0.65,
+            expires_at_unix: i64::MAX,
+        };
+
+        company_os
+            .record_runtime_turn_outcome(
+                &grant,
+                4,
+                "failed",
+                Some("mcp_tool_count=0"),
+                Some("provider unavailable"),
+            )
+            .await
+            .expect("failed turn event");
+        company_os
+            .record_runtime_turn_outcome(&grant, 5, "cancelled", Some("mcp_tool_count=0"), None)
+            .await
+            .expect("cancelled turn event");
+
+        let failed = requests.recv().await.expect("failed event request");
+        let cancelled = requests.recv().await.expect("cancelled event request");
+        server.await.unwrap();
+        assert_eq!(failed.method, "POST");
+        assert_eq!(failed.body["event_type"], "runtime_turn_failed");
+        assert_eq!(failed.body["phase"], "failed");
+        assert_eq!(failed.body["error_code"], "desktop_turn_failed");
+        assert_eq!(failed.body["payload"]["error"], "provider unavailable");
+        assert_eq!(
+            failed.body["payload"]["idempotency_key"],
+            format!("zeron-desktop-turn:{run_id}:4")
+        );
+        assert_eq!(cancelled.method, "POST");
+        assert_eq!(cancelled.body["event_type"], "runtime_turn_cancelled");
+        assert_eq!(cancelled.body["phase"], "cancelled");
+        assert_eq!(cancelled.body["error_code"], "desktop_turn_cancelled");
+        assert_eq!(
+            cancelled.body["payload"]["idempotency_key"],
+            format!("zeron-desktop-turn:{run_id}:5")
+        );
+        assert!(
+            requests.try_recv().is_err(),
+            "no PATCH projection is expected"
+        );
     }
 
     #[tokio::test]
@@ -1018,8 +2254,23 @@ mod tests {
             principal: "owner".into(),
             scopes: TASK_SCOPE.into(),
             provider: "omp".into(),
+            host_model_binding: HostModelBinding::zeron_selected(
+                "omp",
+                "openai-codex/gpt-5.5",
+                "zeron-desktop:test",
+            )
+            .unwrap(),
             run_id: run_id.into(),
             policy_version: Some("allow-v1".into()),
+            signed_payload: "signed-payload".into(),
+            signature: "signed-signature".into(),
+            mcp_tools: vec!["company_os_health".into()],
+            workspace_roots: vec!["/workspace".into()],
+            command_prefixes: vec!["git status".into()],
+            egress_domains: vec!["localhost".into()],
+            allow_subagents: false,
+            risk_ceiling: 0.65,
+            expires_at_unix: i64::MAX,
         };
 
         let error = company_os
@@ -1032,6 +2283,106 @@ mod tests {
         assert_eq!(request.method, "PATCH");
         assert_eq!(request.body["status"], "success");
         assert_eq!(request.body["expected_status"], "running");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_action_approval_and_settlement_keep_one_exact_binding() {
+        let run_id = "00000000-0000-4000-8000-000000000002";
+        let action_id = Uuid::parse_str("00000000-0000-4000-8000-000000000004").unwrap();
+        let binding_digest = format!("sha256:{}", "a".repeat(64));
+        let (api_base, mut requests, server) = mock_company_os(vec![
+            (
+                202,
+                serde_json::json!({
+                    "action_id": action_id,
+                    "decision": "require_approval",
+                    "binding_digest": binding_digest,
+                    "reason": "approval required"
+                }),
+            ),
+            (
+                200,
+                serde_json::json!({
+                    "action_id": action_id,
+                    "decision": "allow",
+                    "binding_digest": binding_digest,
+                    "reason": "approved"
+                }),
+            ),
+            (200, serde_json::json!({ "settled": true })),
+        ])
+        .await;
+        let company_os = binding(api_base);
+        let grant = CompanyOsRuntimeGrant {
+            company_id: company_os.company_id.clone(),
+            principal: "owner".into(),
+            scopes: TASK_SCOPE.into(),
+            provider: "omp".into(),
+            host_model_binding: HostModelBinding::zeron_selected(
+                "omp",
+                "openai-codex/gpt-5.5",
+                "zeron-desktop:test",
+            )
+            .unwrap(),
+            run_id: run_id.into(),
+            policy_version: Some("allow-v1".into()),
+            signed_payload: "signed-payload".into(),
+            signature: "signed-signature".into(),
+            mcp_tools: vec!["company_os_health".into()],
+            workspace_roots: vec!["/workspace".into()],
+            command_prefixes: vec!["git status".into()],
+            egress_domains: vec!["localhost".into()],
+            allow_subagents: false,
+            risk_ceiling: 0.65,
+            expires_at_unix: i64::MAX,
+        };
+        let mut intent = NativeActionIntent {
+            schema: "hsm.company_os.run_capability_action.v1",
+            action_id,
+            grant_payload: String::new(),
+            grant_signature: String::new(),
+            kind: "file_write".into(),
+            tool_name: "edit_file".into(),
+            targets: vec!["/workspace/src/lib.rs".into()],
+            command: None,
+            egress_domain: None,
+            risk_score: 0.55,
+            approval: None,
+        };
+
+        let pending = company_os
+            .authorize_runtime_action(&grant, intent.clone())
+            .await
+            .expect("authorization request succeeds");
+        assert_eq!(pending.decision, "require_approval");
+        intent.approval = Some(NativeActionApproval {
+            binding_digest: pending.binding_digest.clone(),
+            decision: "allow_once".into(),
+            option_id: Some("once".into()),
+        });
+        let allowed = company_os
+            .authorize_runtime_action(&grant, intent)
+            .await
+            .expect("exact approval succeeds");
+        assert_eq!(allowed.binding_digest, pending.binding_digest);
+        company_os
+            .settle_runtime_action(&grant, action_id, &allowed.binding_digest, "success", None)
+            .await
+            .expect("exact action settles");
+
+        let first = requests.recv().await.unwrap();
+        let second = requests.recv().await.unwrap();
+        let third = requests.recv().await.unwrap();
+        assert!(first.path.ends_with("/capability-actions/authorize"));
+        assert_eq!(first.body["grant_payload"], "signed-payload");
+        assert_eq!(second.body["approval"]["binding_digest"], binding_digest);
+        assert!(
+            third
+                .path
+                .ends_with(&format!("/capability-actions/{action_id}/settle"))
+        );
+        assert_eq!(third.body["binding_digest"], binding_digest);
         server.await.unwrap();
     }
 }

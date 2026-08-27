@@ -249,6 +249,85 @@ fn arg_from_title(title: &str) -> Option<String> {
     }
 }
 
+/// Recognize the provider-neutral MCP envelope emitted by ACP adapters that
+/// do not use a dedicated `kind`. Codex ACP currently reports dynamic MCP
+/// calls as `kind: "other"` with `{server, tool, arguments}` in `rawInput`.
+/// Pi emits either its MCP proxy as `{tool, args}` or a cached direct Company
+/// OS tool as `title: "company_os_*"` with the tool arguments in `rawInput`.
+/// Keeping this shape typed is not cosmetic: Company OS turn receipts only
+/// count typed MCP calls, so degrading it to `Unknown` would lose otherwise
+/// valid tool evidence.
+fn mcp_call(update: &Value) -> Option<ToolCall> {
+    let raw = update.get("rawInput")?.as_object()?;
+    let string = |key: &str| {
+        raw.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let title = str_field(update, "title");
+    let proxy_tool = string("tool");
+    let xdev = string("path").and_then(|path| {
+        let suffix = path.strip_prefix("xd://mcp__company_os_")?;
+        if suffix.is_empty()
+            || !suffix
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+        {
+            return None;
+        }
+        let input = raw
+            .get("content")
+            .and_then(Value::as_str)
+            .and_then(|content| serde_json::from_str::<Value>(content).ok())
+            .filter(Value::is_object)?;
+        Some((format!("company_os_{suffix}"), input))
+    });
+    let omp_tool = title
+        .strip_prefix("mcp__company_os_")
+        .filter(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+        })
+        .map(|suffix| format!("company_os_{suffix}"));
+    let tool = proxy_tool
+        .clone()
+        .or_else(|| xdev.as_ref().map(|(tool, _)| tool.clone()))
+        .or(omp_tool)
+        .or_else(|| title.starts_with("company_os_").then(|| title.clone()))?;
+    let server = string("server").or_else(|| {
+        tool.starts_with("company_os_")
+            .then(|| "company-os".to_owned())
+    })?;
+    let input = if let Some((_, input)) = xdev {
+        Some(input)
+    } else if proxy_tool.is_some() {
+        raw.get("arguments")
+            .or_else(|| raw.get("input"))
+            .cloned()
+            .or_else(|| {
+                raw.get("args")
+                    .and_then(Value::as_str)
+                    .and_then(|value| serde_json::from_str(value).ok())
+            })
+    } else {
+        Some(Value::Object(raw.clone()))
+    };
+    let input = input.and_then(|value| match value {
+        Value::Null => None,
+        Value::Object(ref fields) if fields.is_empty() => None,
+        value => Some(value),
+    });
+    Some(ToolCall::Mcp {
+        server,
+        tool,
+        input,
+    })
+}
+
 /// Reduce an ACP tool call (kind + title + rawInput + locations + diff
 /// content) to the typed [`ToolCall`] zeron renders. Best-effort: agents vary
 /// in how much structure they put in `rawInput`, so every arm has a fallback.
@@ -260,6 +339,9 @@ fn typed_call(update: &Value) -> ToolCall {
     // under "other"/"think"/nothing at all).
     if let Some(task) = task_call(update) {
         return task;
+    }
+    if let Some(mcp) = mcp_call(update) {
+        return mcp;
     }
     let kind = update
         .get("kind")
@@ -1111,6 +1193,154 @@ mod tests {
                 },
             }]
         );
+    }
+
+    #[test]
+    fn codex_dynamic_mcp_envelope_remains_a_typed_mcp_call() {
+        let update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-1",
+            "title": "mcp.company-os.company_os_health",
+            "kind": "other",
+            "rawInput": {
+                "server": "company-os",
+                "tool": "company_os_health",
+                "arguments": {},
+            },
+        });
+        assert_eq!(
+            map_update(&update),
+            vec![AgentEvent::ToolCall {
+                id: "call-1".into(),
+                call: ToolCall::Mcp {
+                    server: "company-os".into(),
+                    tool: "company_os_health".into(),
+                    input: None,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn pi_company_os_proxy_envelope_remains_a_typed_mcp_call() {
+        let update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-pi-1",
+            "title": "mcp",
+            "kind": "other",
+            "rawInput": {
+                "tool": "company_os_health",
+                "args": "{}",
+            },
+        });
+        assert_eq!(
+            map_update(&update),
+            vec![AgentEvent::ToolCall {
+                id: "call-pi-1".into(),
+                call: ToolCall::Mcp {
+                    server: "company-os".into(),
+                    tool: "company_os_health".into(),
+                    input: None,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn pi_company_os_direct_tool_remains_a_typed_mcp_call() {
+        let update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-pi-direct-1",
+            "title": "company_os_health",
+            "kind": "other",
+            "rawInput": {},
+        });
+        assert_eq!(
+            map_update(&update),
+            vec![AgentEvent::ToolCall {
+                id: "call-pi-direct-1".into(),
+                call: ToolCall::Mcp {
+                    server: "company-os".into(),
+                    tool: "company_os_health".into(),
+                    input: None,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn omp_company_os_public_tool_name_remains_a_typed_mcp_call() {
+        let update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-omp-1",
+            "title": "mcp__company_os_health",
+            "kind": "other",
+            "rawInput": {},
+        });
+        assert_eq!(
+            map_update(&update),
+            vec![AgentEvent::ToolCall {
+                id: "call-omp-1".into(),
+                call: ToolCall::Mcp {
+                    server: "company-os".into(),
+                    tool: "company_os_health".into(),
+                    input: None,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn omp_xdev_company_os_write_remains_a_typed_mcp_call() {
+        let update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-omp-xdev-1",
+            "title": "Calling company_os_dashboard for governed READY smoke",
+            "kind": "execute",
+            "rawInput": {
+                "path": "xd://mcp__company_os_dashboard",
+                "content": "{\"company_id\":\"083b7e62-ff0b-47aa-9c89-bf9e09ffd883\"}",
+                "i": "Calling company_os_dashboard for governed READY smoke",
+            },
+        });
+        assert_eq!(
+            map_update(&update),
+            vec![AgentEvent::ToolCall {
+                id: "call-omp-xdev-1".into(),
+                call: ToolCall::Mcp {
+                    server: "company-os".into(),
+                    tool: "company_os_dashboard".into(),
+                    input: Some(json!({
+                        "company_id": "083b7e62-ff0b-47aa-9c89-bf9e09ffd883"
+                    })),
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn omp_unbounded_xdev_writes_do_not_become_typed_mcp_calls() {
+        for (path, content) in [
+            ("xd://report_issue", "{}"),
+            ("xd://mcp__company_os_dashboard", "not-json"),
+            ("xd://mcp__company_os_dashboard", "[]"),
+            ("xd://mcp__company_os_däshboard", "{}"),
+        ] {
+            let update = json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-omp-xdev-invalid",
+                "title": "Calling a virtual device",
+                "kind": "execute",
+                "rawInput": { "path": path, "content": content },
+            });
+            assert!(matches!(
+                map_update(&update).as_slice(),
+                [AgentEvent::ToolCall {
+                    call: ToolCall::Exec { .. },
+                    ..
+                }]
+            ));
+        }
     }
 
     #[test]

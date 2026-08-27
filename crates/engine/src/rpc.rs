@@ -740,11 +740,20 @@ impl EngineRpc {
                 .set_chat_archived(&chat_id, archived)
                 .map_err(failed)
                 .map(drop),
-            MutateParams::SetChatConfig { chat_id, config } => self
-                .workspace
-                .set_chat_config(&chat_id, &config)
-                .map_err(failed)
-                .map(drop),
+            MutateParams::SetChatConfig { chat_id, config } => {
+                let previous_harness = self
+                    .workspace
+                    .chat_config(&chat_id)
+                    .map(|previous| previous.harness);
+                let changed = self
+                    .workspace
+                    .set_chat_config(&chat_id, &config)
+                    .map_err(failed)?;
+                if changed && previous_harness.is_some_and(|previous| previous != config.harness) {
+                    self.sessions.reset_harness_session(&chat_id);
+                }
+                Ok(())
+            }
             MutateParams::DeleteChat { chat_id } => {
                 self.workspace.delete_chat(&chat_id).map_err(failed)?;
                 self.doc_host.purge_chat(&chat_id);

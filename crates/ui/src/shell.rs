@@ -29,7 +29,8 @@ use zeron_rpc::methods;
 
 use crate::changes::{Changes, ChangesEvent};
 use crate::company::{
-    CompanyEvidenceEvent, CompanyEvidencePage, CompanyHomeEvent, CompanyHomePage,
+    CompanyEvidenceEvent, CompanyEvidencePage, CompanyHomeEvent, CompanyHomePage, ConnectorsPage,
+    SkillsPage,
 };
 use crate::composer::{Composer, ComposerEvent, ComposerInput, ComposerInputEvent};
 use crate::icons::{self, icon};
@@ -58,6 +59,7 @@ use crate::terminal::panel::{
 };
 use crate::theme::Theme;
 use crate::transcript::{self, Transcript};
+use crate::workflow_story::WorkflowStoryPage;
 
 mod spaces;
 mod tabs;
@@ -226,8 +228,14 @@ impl SettingsSection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
     Home,
+    /// Provider-neutral Company OS workflow graph, replay, and decisions.
+    Workflows,
     /// The Company OS workforce gallery (read-only roster projection).
     Agents,
+    /// Company skill catalog and governed per-agent assignments.
+    Skills,
+    /// Searchable connector catalog and governed linked identities.
+    Connectors,
     Chat,
     Settings(SettingsSection),
 }
@@ -300,8 +308,11 @@ impl SessionPanels {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavEntry {
     Home,
+    Workflows,
     /// The Company OS workforce gallery.
     Agents,
+    Skills,
+    Connectors,
     /// A chat route; the id of the selected chat ("" = the new-chat canvas).
     Chat(String),
     Settings(SettingsSection),
@@ -932,8 +943,14 @@ pub struct Shell {
     /// Native Company OS home projection; constructed lazily so local-only
     /// chat use pays no HTTP/RPC cost until the home is opened.
     company_home: Option<Entity<CompanyHomePage>>,
+    /// Provider-neutral workflow graph/replay/decision surface.
+    company_workflows: Option<Entity<WorkflowStoryPage>>,
     /// The workforce gallery page; rebuilt on each visit so it refetches.
     company_agents: Option<Entity<crate::company::AgentsPage>>,
+    /// Skill catalog and governed agent assignment surface.
+    company_skills: Option<Entity<SkillsPage>>,
+    /// Connector registry and governed linked-account identities.
+    company_connectors: Option<Entity<ConnectorsPage>>,
     /// Event hookup for activity rows that open evidence in the right pane.
     company_home_sub: Option<Subscription>,
     /// Evidence readers by right-pane tab id.
@@ -1141,7 +1158,10 @@ impl Shell {
         // synthetic input can't reach them on headless compositors.
         let route = match std::env::var("ZERON_OPEN_ROUTE").ok().as_deref() {
             Some("home") | Some("company") => Route::Home,
+            Some("workflows") => Route::Workflows,
             Some("agents") => Route::Agents,
+            Some("skills") => Route::Skills,
+            Some("connectors") => Route::Connectors,
             Some("settings") | Some("settings/devices") => {
                 Route::Settings(SettingsSection::Devices)
             }
@@ -1175,7 +1195,10 @@ impl Shell {
         };
         let nav = NavHistory::new(match route {
             Route::Home => NavEntry::Home,
+            Route::Workflows => NavEntry::Workflows,
             Route::Agents => NavEntry::Agents,
+            Route::Skills => NavEntry::Skills,
+            Route::Connectors => NavEntry::Connectors,
             Route::Chat => NavEntry::Chat(String::new()),
             Route::Settings(section) => NavEntry::Settings(section),
         });
@@ -1202,7 +1225,10 @@ impl Shell {
             route,
             company_home: None,
             company_home_sub: None,
+            company_workflows: None,
             company_agents: None,
+            company_skills: None,
+            company_connectors: None,
             evidence: std::collections::HashMap::new(),
             evidence_subs: std::collections::HashMap::new(),
             evidence_seq: 0,
@@ -2080,12 +2106,42 @@ impl Shell {
         cx.notify();
     }
 
+    fn open_company_workflows(&mut self, cx: &mut Context<Self>) {
+        self.company_workflows = None;
+        self.route = Route::Workflows;
+        self.nav.push(NavEntry::Workflows);
+        self.session_preview = None;
+        self.close_user_menu(cx);
+        self.close_chat_menu(cx);
+        cx.notify();
+    }
+
     fn open_company_agents(&mut self, cx: &mut Context<Self>) {
         // Drop the cached page so each visit refetches the roster (same
         // reasoning as the Harnesses/Extensions settings sections).
         self.company_agents = None;
         self.route = Route::Agents;
         self.nav.push(NavEntry::Agents);
+        self.session_preview = None;
+        self.close_user_menu(cx);
+        self.close_chat_menu(cx);
+        cx.notify();
+    }
+
+    fn open_company_skills(&mut self, cx: &mut Context<Self>) {
+        self.company_skills = None;
+        self.route = Route::Skills;
+        self.nav.push(NavEntry::Skills);
+        self.session_preview = None;
+        self.close_user_menu(cx);
+        self.close_chat_menu(cx);
+        cx.notify();
+    }
+
+    fn open_company_connectors(&mut self, cx: &mut Context<Self>) {
+        self.company_connectors = None;
+        self.route = Route::Connectors;
+        self.nav.push(NavEntry::Connectors);
         self.session_preview = None;
         self.close_user_menu(cx);
         self.close_chat_menu(cx);
@@ -2165,8 +2221,20 @@ impl Shell {
                 self.route = Route::Home;
                 self.session_preview = None;
             }
+            NavEntry::Workflows => {
+                self.route = Route::Workflows;
+                self.session_preview = None;
+            }
             NavEntry::Agents => {
                 self.route = Route::Agents;
+                self.session_preview = None;
+            }
+            NavEntry::Skills => {
+                self.route = Route::Skills;
+                self.session_preview = None;
+            }
+            NavEntry::Connectors => {
+                self.route = Route::Connectors;
                 self.session_preview = None;
             }
             NavEntry::Chat(chat_id) => {
@@ -3072,7 +3140,7 @@ impl Shell {
                 self.titlebar_drag_region("company-header-titlebar", bar, cx)
                     .into_any_element()
             }
-            Route::Agents => {
+            Route::Workflows | Route::Agents | Route::Skills | Route::Connectors => {
                 let inner = div()
                     .size_full()
                     .flex()
@@ -3088,7 +3156,13 @@ impl Shell {
                             .text_size(px(13.0))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(Theme::of(cx).text)
-                            .child("Agents"),
+                            .child(match self.route {
+                                Route::Workflows => "Workflows",
+                                Route::Agents => "Agents",
+                                Route::Skills => "Skills",
+                                Route::Connectors => "Connectors",
+                                _ => unreachable!(),
+                            }),
                     )
                     .child(div().flex_1());
                 let bar = div().h(px(Theme::TITLEBAR_HEIGHT)).flex_none().child(inner);
@@ -3294,7 +3368,9 @@ impl Shell {
         let theme = Theme::of(cx).clone();
         let inner: AnyElement = match self.route {
             Route::Home => self.render_chat_sidebar(&theme, cx),
-            Route::Agents => self.render_chat_sidebar(&theme, cx),
+            Route::Workflows | Route::Agents | Route::Skills | Route::Connectors => {
+                self.render_chat_sidebar(&theme, cx)
+            }
             Route::Settings(section) => self.render_settings_nav(section, &theme, cx),
             Route::Chat => self.render_chat_sidebar(&theme, cx),
         };
@@ -3847,6 +3923,35 @@ impl Shell {
                     .text_color(theme.text)
                     .child("Company OS home"),
             );
+        let workflows_row = div()
+            .id("company-os-workflows-nav")
+            .mx(px(Theme::SPACE_SM))
+            .px(px(Theme::SPACE_SM))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .cursor_pointer()
+            .bg(if matches!(self.route, Route::Workflows) {
+                crate::theme::glass_selected_bg()
+            } else {
+                gpui::transparent_black()
+            })
+            .hover(|style| style.bg(theme.glass_hover()))
+            .on_click(cx.listener(|this, _, _, cx| this.open_company_workflows(cx)))
+            .child(
+                icon(icons::GIT_BRANCH)
+                    .size(px(16.0))
+                    .text_color(theme.text_muted),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child("Workflows"),
+            );
         let agents_row = div()
             .id("company-os-agents-nav")
             .mx(px(Theme::SPACE_SM))
@@ -3876,6 +3981,64 @@ impl Shell {
                     .text_color(theme.text)
                     .child("Agents"),
             );
+        let skills_row = div()
+            .id("company-os-skills-nav")
+            .mx(px(Theme::SPACE_SM))
+            .px(px(Theme::SPACE_SM))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .cursor_pointer()
+            .bg(if matches!(self.route, Route::Skills) {
+                crate::theme::glass_selected_bg()
+            } else {
+                gpui::transparent_black()
+            })
+            .hover(|style| style.bg(theme.glass_hover()))
+            .on_click(cx.listener(|this, _, _, cx| this.open_company_skills(cx)))
+            .child(
+                icon(icons::CHECKLIST)
+                    .size(px(16.0))
+                    .text_color(theme.text_muted),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child("Skills"),
+            );
+        let connectors_row = div()
+            .id("company-os-connectors-nav")
+            .mx(px(Theme::SPACE_SM))
+            .px(px(Theme::SPACE_SM))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .cursor_pointer()
+            .bg(if matches!(self.route, Route::Connectors) {
+                crate::theme::glass_selected_bg()
+            } else {
+                gpui::transparent_black()
+            })
+            .hover(|style| style.bg(theme.glass_hover()))
+            .on_click(cx.listener(|this, _, _, cx| this.open_company_connectors(cx)))
+            .child(
+                icon(icons::WIDGET)
+                    .size(px(16.0))
+                    .text_color(theme.text_muted),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child("Connectors"),
+            );
 
         div()
             .w(px(self.settings.sidebar_width))
@@ -3885,7 +4048,10 @@ impl Shell {
             // (No titlebar strip: the unified window titlebar spans the whole
             // window above this column.)
             .child(home_row)
+            .child(workflows_row)
             .child(agents_row)
+            .child(skills_row)
+            .child(connectors_row)
             .child(filter_row)
             // The (filtered) Sessions list scrolls inside an EdgeFade scope —
             // a true per-glyph gradient at active overflow edges. Glass-safe
@@ -5181,6 +5347,8 @@ impl Shell {
                         CompanyHomeEvent::OpenEvidence(activity) => {
                             this.open_evidence_surface(activity.clone(), cx)
                         }
+                        CompanyHomeEvent::OpenAgents => this.open_company_agents(cx),
+                        CompanyHomeEvent::OpenSkills => this.open_company_skills(cx),
                     },
                 ));
                 self.company_home = Some(page);
@@ -5190,6 +5358,23 @@ impl Shell {
                 .min_w_0()
                 .h_full()
                 .child(self.company_home.clone().expect("home page created"))
+                .into_any_element();
+        }
+
+        if matches!(self.route, Route::Workflows) {
+            if self.company_workflows.is_none() {
+                let state = self.state.clone();
+                self.company_workflows = Some(cx.new(|cx| WorkflowStoryPage::new(state, cx)));
+            }
+            return div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(
+                    self.company_workflows
+                        .clone()
+                        .expect("workflow story page created"),
+                )
                 .into_any_element();
         }
 
@@ -5203,6 +5388,36 @@ impl Shell {
                 .min_w_0()
                 .h_full()
                 .child(self.company_agents.clone().expect("agents page created"))
+                .into_any_element();
+        }
+
+        if matches!(self.route, Route::Skills) {
+            if self.company_skills.is_none() {
+                let state = self.state.clone();
+                self.company_skills = Some(cx.new(|cx| SkillsPage::new(state, cx)));
+            }
+            return div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(self.company_skills.clone().expect("skills page created"))
+                .into_any_element();
+        }
+
+        if matches!(self.route, Route::Connectors) {
+            if self.company_connectors.is_none() {
+                let state = self.state.clone();
+                self.company_connectors = Some(cx.new(|cx| ConnectorsPage::new(state, cx)));
+            }
+            return div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(
+                    self.company_connectors
+                        .clone()
+                        .expect("connectors page created"),
+                )
                 .into_any_element();
         }
 
@@ -6976,7 +7191,10 @@ impl Render for Shell {
             self.focus_sub = Some(cx.on_focus_lost(window, |this: &mut Shell, window, cx| {
                 match this.route {
                     Route::Home => window.blur(),
+                    Route::Workflows => window.blur(),
                     Route::Agents => window.blur(),
+                    Route::Skills => window.blur(),
+                    Route::Connectors => window.blur(),
                     Route::Chat => window.focus(&this.composer.focus_handle(cx), cx),
                     // No composer here — clear the stale handle so `focused()`
                     // reads None (the render hook below re-lands focus when the

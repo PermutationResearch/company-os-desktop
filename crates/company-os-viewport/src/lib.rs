@@ -6,6 +6,9 @@
 //! may cache this projection, but it cannot promote cached state into business
 //! truth or manufacture authority.
 
+pub mod workflow_story;
+pub use workflow_story::*;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -35,6 +38,8 @@ pub const COMPANY_EVIDENCE_SCHEMA: &str = "company_os.desktop_evidence_file.v1";
 pub const WORKSPACE_EDIT_RECEIPT_SCHEMA: &str = "company_os.desktop_workspace_edit_receipt.v1";
 pub const MEMORY_HEALTH_SCHEMA: &str = "company_os.desktop_memory_health.v1";
 pub const COMPANY_AGENTS_SCHEMA: &str = "company_os.desktop_agents.v1";
+pub const COMPANY_SKILLS_SCHEMA: &str = "company_os.desktop_skills.v1";
+pub const COMPANY_CONNECTORS_SCHEMA: &str = "company_os.desktop_connectors.v1";
 
 const MAX_PUBLIC_TEXT_CHARS: usize = 8_192;
 const REDACTED: &str = "[redacted by Company OS]";
@@ -469,6 +474,10 @@ pub struct CompanyAgentProjection {
     pub status: String,
     #[serde(default)]
     pub sort_order: i32,
+    /// Secret-free refs extracted from `adapter_config.paperclip.skills` (or
+    /// the legacy capabilities fallback) at the engine boundary.
+    #[serde(default)]
+    pub skill_refs: Vec<String>,
 }
 
 /// The read-only workforce gallery projection for the native Agents surface.
@@ -479,6 +488,98 @@ pub struct CompanyAgentsProjection {
     pub company_id: String,
     #[serde(default)]
     pub agents: Vec<CompanyAgentProjection>,
+}
+
+/// One imported Company OS skill template. The native surface intentionally
+/// receives catalog metadata only; full SKILL.md instructions remain lazy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanySkillProjection {
+    pub skill_id: String,
+    pub company_id: String,
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub skill_path: String,
+    pub source: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanySkillsProjection {
+    pub schema: String,
+    pub company_id: String,
+    #[serde(default)]
+    pub skills: Vec<CompanySkillProjection>,
+}
+
+/// One connector template from the governed Company OS catalog. This mirrors
+/// the integrations.sh registry model (service + supported runtime facts),
+/// while keeping account credentials and provider configuration engine-side.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyConnectorProjection {
+    pub key: String,
+    pub label: String,
+    pub category: String,
+    pub provider_key: String,
+    pub auth_mode: String,
+    pub native_runtime: String,
+    pub notes: String,
+    #[serde(default)]
+    pub trigger_kinds: Vec<String>,
+    #[serde(default)]
+    pub configured_connectors: i64,
+    #[serde(default)]
+    pub linked_accounts: i64,
+    #[serde(default)]
+    pub catalog_tools: i64,
+}
+
+/// Secret-free identity for a linked connector account. `auth_state`, access
+/// tokens, refresh tokens, credential-provider payloads, and endpoint config
+/// are deliberately absent from the viewport contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyConnectorAccountProjection {
+    pub account_id: String,
+    pub provider: String,
+    pub account_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector_key: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub has_auth_state: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_refresh_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyConnectorsProjection {
+    pub schema: String,
+    pub company_id: String,
+    #[serde(default)]
+    pub connectors: Vec<CompanyConnectorProjection>,
+    #[serde(default)]
+    pub accounts: Vec<CompanyConnectorAccountProjection>,
+    #[serde(default)]
+    pub active_sessions: i64,
+    #[serde(default)]
+    pub active_triggers: i64,
+    #[serde(default)]
+    pub mcp_gateway_configured: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -20,6 +20,7 @@ pub mod auth;
 pub mod chat2_host;
 pub mod company_extensions;
 pub mod company_surfaces;
+mod company_workflow_story;
 pub mod diff_sync;
 pub mod doc_host;
 pub mod instance_lock;

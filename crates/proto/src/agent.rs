@@ -76,6 +76,46 @@ pub struct Model {
     pub reasoning_levels: Vec<ReasoningLevel>,
     #[serde(default)]
     pub options: Vec<ModelOption>,
+    /// Host-local readiness for this exact model + harness composition.
+    /// Additive/defaulted so older engines remain selectable rather than
+    /// being mistaken for unavailable providers.
+    #[serde(default)]
+    pub readiness: ModelReadiness,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ModelReadiness {
+    #[default]
+    Ready,
+    LoginRequired {
+        message: String,
+    },
+    QuotaExhausted {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_at: Option<String>,
+    },
+    Unknown {
+        message: String,
+    },
+}
+
+impl ModelReadiness {
+    /// Unknown remains selectable: inability to probe must not fabricate an
+    /// outage. Login/quota states are authoritative pre-admission refusals.
+    pub const fn selectable(&self) -> bool {
+        matches!(self, Self::Ready | Self::Unknown { .. })
+    }
+
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            Self::Ready => None,
+            Self::LoginRequired { message }
+            | Self::QuotaExhausted { message, .. }
+            | Self::Unknown { message } => Some(message),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -488,5 +528,25 @@ mod tests {
             "\"local\""
         );
         assert_eq!(serde_json::to_string(&HarnessId::Omp).unwrap(), "\"omp\"");
+    }
+
+    #[test]
+    fn model_readiness_defaults_for_old_catalogs_and_round_trips_quota() {
+        let old = r#"{"id":"gpt","label":"GPT","reasoningLevels":[],"options":[]}"#;
+        let model: Model = serde_json::from_str(old).unwrap();
+        assert_eq!(model.readiness, ModelReadiness::Ready);
+        assert!(model.readiness.selectable());
+
+        let readiness = ModelReadiness::QuotaExhausted {
+            message: "Codex subscription usage is exhausted".into(),
+            retry_at: Some("2026-08-23T03:48:54+00:00".into()),
+        };
+        let json = serde_json::to_value(&readiness).unwrap();
+        assert_eq!(json["status"], "quota_exhausted");
+        assert_eq!(
+            serde_json::from_value::<ModelReadiness>(json).unwrap(),
+            readiness
+        );
+        assert!(!readiness.selectable());
     }
 }

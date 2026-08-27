@@ -410,6 +410,26 @@ fn delete_chat_tombstones_row_and_session() {
 }
 
 #[test]
+fn delete_session_tombstones_only_the_projection() {
+    let mut ws = RegistryDoc::new("dev-a");
+    let mut durable_chat = chat("chat-1", "dev-a");
+    durable_chat.title = Some("kept chat".into());
+    durable_chat.harness_session_id = Some("hs-kept".into());
+    durable_chat.harness_session_cwd = Some("/tmp".into());
+    ws.upsert_chat(&durable_chat).unwrap();
+    ws.upsert_session(&session("chat-1", "dev-a", SessionStatus::Idle))
+        .unwrap();
+
+    ws.delete_session("chat-1");
+
+    assert!(ws.read_sessions().unwrap().is_empty());
+    let kept = ws.chat("chat-1").unwrap().expect("chat row survives");
+    assert_eq!(kept.title.as_deref(), Some("kept chat"));
+    assert_eq!(kept.harness_session_id.as_deref(), Some("hs-kept"));
+    assert_eq!(kept.harness_session_cwd.as_deref(), Some("/tmp"));
+}
+
+#[test]
 fn spaces_round_trip_and_mutate() {
     let mut ws = RegistryDoc::new("dev-a");
     ws.upsert_space(&space("sp-1", "dev-a", "/home/u/project"))

@@ -82,6 +82,10 @@ fn provider_harness(id: HarnessId) -> Result<Arc<dyn Harness>, HarnessError> {
                 .ok_or_else(|| HarnessError::Protocol(format!("{id:?} has no governed lane")))
         }
         zeron_harness::HarnessExecutionLane::LocalDevelopment => {
+            if id == HarnessId::OpenRouter {
+                return OpenAiCompatibleHarness::openrouter_from_env()
+                    .map(|harness| Arc::new(harness) as Arc<dyn Harness>);
+            }
             let harness = match id {
                 HarnessId::ClaudeCode => zeron_harness::AcpHarness::claude(),
                 HarnessId::Codex => zeron_harness::AcpHarness::codex(),
@@ -102,6 +106,18 @@ fn provider_installed(id: HarnessId) -> bool {
     provider_harness(id)
         .map(|harness| harness.installed())
         .unwrap_or(false)
+}
+
+/// Steering support for a provider's static descriptor. Must mirror what
+/// `provider_harness` will resolve (the descriptor-stability rule): governed
+/// broker sessions refuse persistent steering, local/direct sessions accept
+/// it. Computed from the configured lane at registry construction so the
+/// catalog entry never flips when the slot is first resolved.
+fn provider_supports_steering(id: HarnessId) -> bool {
+    zeron_harness::runtime_policy::provider_lane(
+        id,
+        zeron_harness::runtime_policy::configured_lane(),
+    ) == zeron_harness::HarnessExecutionLane::LocalDevelopment
 }
 
 /// The persisted shape of `harness-prefs.json`.
@@ -396,7 +412,7 @@ pub fn default_registry() -> HarnessRegistry {
         HarnessDescriptor {
             id: HarnessId::CompanyOs,
             name: "Company OS".into(),
-            supports_steering: true,
+            supports_steering: false,
             steering_mode: SteeringMode::TurnBoundary,
             reasoning_levels: Vec::new(),
             installed: true,
@@ -409,7 +425,7 @@ pub fn default_registry() -> HarnessRegistry {
         HarnessDescriptor {
             id: HarnessId::ClaudeCode,
             name: "Claude Code".into(),
-            supports_steering: true,
+            supports_steering: provider_supports_steering(HarnessId::ClaudeCode),
             steering_mode: SteeringMode::StepBoundary,
             // Must mirror AcpHarness::claude()'s spec exactly — the
             // descriptor-stability rule (see the codex test below).
@@ -436,7 +452,7 @@ pub fn default_registry() -> HarnessRegistry {
         HarnessDescriptor {
             id: HarnessId::Codex,
             name: "Codex".into(),
-            supports_steering: true,
+            supports_steering: provider_supports_steering(HarnessId::Codex),
             steering_mode: SteeringMode::StepBoundary,
             reasoning_levels: vec![
                 ReasoningLevel::Minimal,
@@ -515,7 +531,7 @@ pub fn default_registry() -> HarnessRegistry {
         HarnessDescriptor {
             id: HarnessId::Pi,
             name: "Pi".into(),
-            supports_steering: true,
+            supports_steering: provider_supports_steering(HarnessId::Pi),
             steering_mode: SteeringMode::TurnBoundary,
             reasoning_levels: vec![
                 ReasoningLevel::Minimal,
@@ -539,7 +555,7 @@ pub fn default_registry() -> HarnessRegistry {
         HarnessDescriptor {
             id: HarnessId::Omp,
             name: "Oh My Pi".into(),
-            supports_steering: true,
+            supports_steering: provider_supports_steering(HarnessId::Omp),
             steering_mode: SteeringMode::TurnBoundary,
             reasoning_levels: vec![
                 ReasoningLevel::Minimal,
@@ -559,16 +575,14 @@ pub fn default_registry() -> HarnessRegistry {
         HarnessDescriptor {
             id: HarnessId::OpenRouter,
             name: "OpenRouter".into(),
-            supports_steering: false,
+            supports_steering: provider_supports_steering(HarnessId::OpenRouter),
             steering_mode: SteeringMode::TurnBoundary,
             reasoning_levels: Vec::new(),
             installed: false,
             enabled: None,
         },
-        Box::new(|| OpenAiCompatibleHarness::configured(HarnessId::OpenRouter)),
-        Box::new(|| {
-            Ok(Arc::new(OpenAiCompatibleHarness::openrouter_from_env()?) as Arc<dyn Harness>)
-        }),
+        Box::new(|| provider_installed(HarnessId::OpenRouter)),
+        Box::new(|| provider_harness(HarnessId::OpenRouter)),
     );
     registry.register_lazy(
         HarnessDescriptor {

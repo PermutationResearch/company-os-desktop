@@ -12,10 +12,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{Local, Utc};
 use company_os_viewport::{
-    ActivityProjection, CompanyAgentProjection, CompanyAgentsProjection, CompanyHomeProjection,
-    EvidenceFileProjection, FollowUpProjection, MemoryHealthProjection,
-    WorkspaceEditReceiptProjection, WorkspaceFileProjection, compact_follow_up_title,
-    project_activity,
+    ActivityProjection, CompanyAgentProjection, CompanyAgentsProjection,
+    CompanyConnectorAccountProjection, CompanyConnectorProjection, CompanyConnectorsProjection,
+    CompanyHomeProjection, CompanySkillsProjection, EvidenceFileProjection, FollowUpProjection,
+    MemoryHealthProjection, WorkspaceEditReceiptProjection, WorkspaceFileProjection,
+    compact_follow_up_title, project_activity,
 };
 use gpui::{
     AnyElement, Context, Entity, Render, SharedString, Subscription, Task, Window, div, img,
@@ -23,7 +24,7 @@ use gpui::{
 };
 use zeron_rpc::methods;
 
-use crate::composer::ComposerInput;
+use crate::composer::{ComposerInput, ComposerInputEvent};
 use crate::markdown::parse_full;
 use crate::markdown::render::{RenderOptions, render_tree};
 use crate::state::AppState;
@@ -35,6 +36,8 @@ use crate::theme::Theme;
 #[derive(Debug, Clone)]
 pub enum CompanyHomeEvent {
     OpenEvidence(ActivityProjection),
+    OpenAgents,
+    OpenSkills,
 }
 
 impl gpui::EventEmitter<CompanyHomeEvent> for CompanyHomePage {}
@@ -262,7 +265,53 @@ pub struct CompanyHomePage {
     file_task: Option<Task<()>>,
     write_task: Option<Task<()>>,
     refresh_task: Option<Task<()>>,
+    workspace_open: bool,
+    memory_details_open: bool,
+    work_details_open: bool,
     _input_events: Vec<Subscription>,
+}
+
+fn user_facing_title(title: &str) -> String {
+    let readable = title
+        .split_once(": ")
+        .map(|(_, readable)| readable)
+        .unwrap_or(title)
+        .strip_prefix("Company OS recorded ")
+        .unwrap_or_else(|| {
+            title
+                .split_once(": ")
+                .map(|(_, readable)| readable)
+                .unwrap_or(title)
+        });
+    let normalized = readable
+        .replace('_', " ")
+        .replace('-', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = normalized.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+fn user_facing_state(state: &str) -> &'static str {
+    match state.to_ascii_lowercase().as_str() {
+        "open" | "active" | "in_progress" => "In progress",
+        "cancelled" | "canceled" => "Paused",
+        "done" | "completed" | "complete" => "Complete",
+        "blocked" => "Needs attention",
+        _ => "Queued",
+    }
+}
+
+fn user_facing_pressure(pressure: &str) -> (&'static str, bool) {
+    match pressure.to_ascii_lowercase().as_str() {
+        "high" => ("Needs attention", false),
+        "elevated" => ("A little busy", false),
+        _ => ("All systems normal", true),
+    }
 }
 
 impl CompanyHomePage {
@@ -284,6 +333,9 @@ impl CompanyHomePage {
             file_task: None,
             write_task: None,
             refresh_task: None,
+            workspace_open: false,
+            memory_details_open: false,
+            work_details_open: false,
             _input_events: Vec::new(),
         };
         page.load(cx);
@@ -684,8 +736,9 @@ impl CompanyHomePage {
     }
 }
 
-impl Render for CompanyHomePage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl CompanyHomePage {
+    #[allow(dead_code)]
+    fn render_legacy(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
         let home = self.home.clone();
         let memory = self.memory.clone();
@@ -989,6 +1042,2573 @@ impl Render for CompanyHomePage {
     }
 }
 
+impl CompanyHomePage {
+    fn render_work_detail(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let paper: gpui::Hsla = gpui::rgb(0xdeddda).into();
+        let surface: gpui::Hsla = gpui::rgb(0xfafaf7).into();
+        let surface_alt: gpui::Hsla = gpui::rgb(0xf3f3ee).into();
+        let ink: gpui::Hsla = gpui::rgb(0x1b1b19).into();
+        let secondary: gpui::Hsla = gpui::rgb(0x6f706a).into();
+        let tertiary: gpui::Hsla = gpui::rgb(0xa0a099).into();
+        let border: gpui::Hsla = gpui::rgb(0xe2e1da).into();
+        let blue: gpui::Hsla = gpui::rgb(0x536b7a).into();
+        let green: gpui::Hsla = gpui::rgb(0x6f8d68).into();
+        let orange: gpui::Hsla = gpui::rgb(0xc78452).into();
+
+        let back = cx.listener(|this, _, _, cx| {
+            this.work_details_open = false;
+            cx.notify();
+        });
+        let tone_for = |state: &str| match user_facing_state(state) {
+            "Complete" => green,
+            "Needs attention" => orange,
+            _ => blue,
+        };
+
+        let mut goal_rows = Vec::new();
+        let mut task_rows = Vec::new();
+        if let Some(home) = self.home.as_ref() {
+            for goal in &home.goals {
+                let state = user_facing_state(&goal.status);
+                goal_rows.push(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(12.0))
+                        .py(px(14.0))
+                        .border_b_1()
+                        .border_color(border)
+                        .child(
+                            div()
+                                .mt(px(5.0))
+                                .size(px(7.0))
+                                .rounded_full()
+                                .bg(tone_for(&goal.status)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(ink)
+                                        .child(SharedString::from(user_facing_title(&goal.title))),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(secondary)
+                                        .child(SharedString::from(state)),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
+            for task in &home.tasks {
+                let state = user_facing_state(&task.state);
+                let assignment = task
+                    .assigned_agent
+                    .as_deref()
+                    .map(|agent| format!("{state} · {agent}"))
+                    .unwrap_or_else(|| format!("{state} · Unassigned"));
+                task_rows.push(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(12.0))
+                        .py(px(14.0))
+                        .border_b_1()
+                        .border_color(border)
+                        .child(
+                            div()
+                                .mt(px(5.0))
+                                .size(px(7.0))
+                                .rounded_full()
+                                .bg(tone_for(&task.state)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(ink)
+                                        .child(SharedString::from(user_facing_title(&task.title))),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(secondary)
+                                        .child(SharedString::from(assignment)),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        if goal_rows.is_empty() {
+            goal_rows.push(
+                div()
+                    .py(px(18.0))
+                    .text_size(px(12.0))
+                    .text_color(secondary)
+                    .child("No goals are projected yet.")
+                    .into_any_element(),
+            );
+        }
+        if task_rows.is_empty() {
+            task_rows.push(
+                div()
+                    .py(px(18.0))
+                    .text_size(px(12.0))
+                    .text_color(secondary)
+                    .child("No tasks are projected yet.")
+                    .into_any_element(),
+            );
+        }
+
+        let goal_count = self.home.as_ref().map(|home| home.goals.len()).unwrap_or(0);
+        let task_count = self.home.as_ref().map(|home| home.tasks.len()).unwrap_or(0);
+        let section = |label: &'static str, count: usize, rows: Vec<AnyElement>| -> AnyElement {
+            div()
+                .id(SharedString::from(format!("company-work-{label}-scroll")))
+                .flex_1()
+                .min_w_0()
+                .h(px(540.0))
+                .flex()
+                .flex_col()
+                .p(px(20.0))
+                .rounded(px(5.0))
+                .bg(surface_alt)
+                .border_1()
+                .border_color(border)
+                .child(
+                    div()
+                        .flex()
+                        .items_end()
+                        .justify_between()
+                        .pb(px(13.0))
+                        .border_b_1()
+                        .border_color(border)
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(ink)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(30.0))
+                                .font_weight(gpui::FontWeight::LIGHT)
+                                .text_color(ink)
+                                .child(SharedString::from(count.to_string())),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("company-work-{label}-rows")))
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .pr(px(7.0))
+                        .children(rows),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .id("company-work-detail")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(paper)
+            .pt(px(Theme::TITLEBAR_HEIGHT + 22.0))
+            .pb(px(34.0))
+            .px(px(34.0))
+            .child(
+                div()
+                    .max_w(px(1080.0))
+                    .mx_auto()
+                    .min_h(px(650.0))
+                    .p(px(26.0))
+                    .rounded(px(24.0))
+                    .bg(surface)
+                    .border_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .mb(px(24.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .id("company-work-back")
+                                            .cursor_pointer()
+                                            .on_click(back)
+                                            .text_size(px(10.0))
+                                            .text_color(secondary)
+                                            .child("← OVERVIEW"),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt(px(13.0))
+                                            .text_size(px(34.0))
+                                            .font_weight(gpui::FontWeight::LIGHT)
+                                            .text_color(ink)
+                                            .child("Work in motion"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(tertiary)
+                                            .child("Canonical goals and tasks from Company OS"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded_full()
+                                    .bg(surface_alt)
+                                    .text_size(px(10.0))
+                                    .text_color(secondary)
+                                    .child("LIVE PROJECTION"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(12.0))
+                            .child(section("Goals", goal_count, goal_rows))
+                            .child(section("Tasks", task_count, task_rows)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_friendly(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.work_details_open {
+            return self.render_work_detail(cx);
+        }
+        let home = self.home.clone();
+        let memory = self.memory.clone();
+        let error = self.error.clone();
+        let status = self.status.clone();
+        let path = self.path_input.clone();
+        let content = self.content_input.clone();
+        let receipt = self.receipt.clone();
+
+        // Warm mineral neutrals keep the dashboard quiet while the data owns
+        // the contrast. State colors stay restrained and semantic.
+        let paper: gpui::Hsla = gpui::rgb(0xdeddda).into();
+        let surface: gpui::Hsla = gpui::rgb(0xfafaf7).into();
+        let surface_alt: gpui::Hsla = gpui::rgb(0xf3f3ee).into();
+        let ink: gpui::Hsla = gpui::rgb(0x1b1b19).into();
+        let secondary: gpui::Hsla = gpui::rgb(0x6f706a).into();
+        let tertiary: gpui::Hsla = gpui::rgb(0xa0a099).into();
+        let border: gpui::Hsla = gpui::rgb(0xe2e1da).into();
+        let blue: gpui::Hsla = gpui::rgb(0x536b7a).into();
+        let green: gpui::Hsla = gpui::rgb(0x6f8d68).into();
+        let orange: gpui::Hsla = gpui::rgb(0xc78452).into();
+        let red: gpui::Hsla = gpui::rgb(0xb9554e).into();
+
+        let refresh = cx.listener(|this, _, _, cx| this.load(cx));
+        let open_agents_nav = cx.listener(|_, _, _, cx| cx.emit(CompanyHomeEvent::OpenAgents));
+        let open_agents_card = cx.listener(|_, _, _, cx| cx.emit(CompanyHomeEvent::OpenAgents));
+        let open_skills_nav = cx.listener(|_, _, _, cx| cx.emit(CompanyHomeEvent::OpenSkills));
+        let toggle_workspace = cx.listener(|this, _, _, cx| {
+            this.workspace_open = !this.workspace_open;
+            cx.notify();
+        });
+        let toggle_memory = cx.listener(|this, _, _, cx| {
+            this.memory_details_open = !this.memory_details_open;
+            cx.notify();
+        });
+        let open_work = cx.listener(|this, _, _, cx| {
+            this.work_details_open = true;
+            cx.notify();
+        });
+        let read = cx.listener(|this, _, _, cx| this.read_file(cx));
+        let write = cx.listener(|this, _, _, cx| this.write_file(cx));
+
+        let (health_label, health_ok) = memory
+            .as_ref()
+            .map(|memory| user_facing_pressure(&memory.pressure))
+            .unwrap_or(("Checking system health", false));
+        let health_tone = if health_ok { green } else { orange };
+
+        let mut work_rows: Vec<AnyElement> = Vec::new();
+        if let Some(snapshot) = home.as_ref() {
+            for goal in snapshot.goals.iter().take(2) {
+                let state = user_facing_state(&goal.status);
+                let tone = match state {
+                    "Complete" => green,
+                    "Needs attention" => orange,
+                    _ => blue,
+                };
+                work_rows.push(
+                    div()
+                        .id(SharedString::from(format!(
+                            "company-home-goal-{}",
+                            goal.goal_id
+                        )))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .px(px(11.0))
+                        .py(px(10.0))
+                        .rounded(px(12.0))
+                        .bg(surface_alt)
+                        .child(div().size(px(8.0)).rounded_full().bg(tone))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(ink)
+                                        .child(SharedString::from(user_facing_title(&goal.title))),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(tertiary)
+                                        .child(SharedString::from(format!("Goal · {state}"))),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
+            for task in snapshot.tasks.iter().take(3) {
+                let state = user_facing_state(&task.state);
+                let tone = match state {
+                    "Complete" => green,
+                    "Needs attention" => orange,
+                    _ => blue,
+                };
+                work_rows.push(
+                    div()
+                        .id(SharedString::from(format!(
+                            "company-home-task-{}",
+                            task.task_id
+                        )))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .px(px(11.0))
+                        .py(px(10.0))
+                        .rounded(px(12.0))
+                        .bg(surface_alt)
+                        .child(div().size(px(8.0)).rounded_full().bg(tone))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(ink)
+                                        .child(SharedString::from(user_facing_title(&task.title))),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(tertiary)
+                                        .child(SharedString::from(format!("Task · {state}"))),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        if work_rows.is_empty() {
+            work_rows.push(
+                div()
+                    .p(px(13.0))
+                    .rounded(px(12.0))
+                    .bg(surface_alt)
+                    .text_size(px(12.0))
+                    .text_color(secondary)
+                    .child(if home.is_some() {
+                        "You're all caught up."
+                    } else {
+                        "Loading your work…"
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        let mut suggestion_rows: Vec<AnyElement> = Vec::new();
+        if let Some(snapshot) = home.as_ref() {
+            for follow_up in snapshot.follow_ups.iter().take(3) {
+                let action = follow_up.clone();
+                suggestion_rows.push(
+                    div()
+                        .id(SharedString::from(format!(
+                            "company-home-follow-up-{}",
+                            action.follow_up_id
+                        )))
+                        .flex()
+                        .items_center()
+                        .gap(px(9.0))
+                        .px(px(1.0))
+                        .py(px(10.0))
+                        .border_b_1()
+                        .border_color(border)
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(blue))
+                        .on_click({
+                            let action = action.clone();
+                            cx.listener(move |this, _, _, cx| {
+                                this.accept_follow_up(action.clone(), cx)
+                            })
+                        })
+                        .child(
+                            crate::icons::icon(crate::icons::CHECKLIST)
+                                .size(px(15.0))
+                                .flex_none()
+                                .text_color(blue),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .text_color(ink)
+                                .child(SharedString::from(compact_follow_up_title(&action.title))),
+                        )
+                        .child(div().text_size(px(20.0)).text_color(tertiary).child("›"))
+                        .into_any_element(),
+                );
+            }
+        }
+        if suggestion_rows.is_empty() {
+            suggestion_rows.push(
+                div()
+                    .p(px(13.0))
+                    .rounded(px(12.0))
+                    .bg(surface_alt)
+                    .text_size(px(12.0))
+                    .text_color(secondary)
+                    .child("No suggestions right now.")
+                    .into_any_element(),
+            );
+        }
+
+        let mut activity_rows: Vec<AnyElement> = Vec::new();
+        if let Some(snapshot) = home.as_ref() {
+            for row in snapshot.activity.iter().take(50) {
+                let openable = row.evidence_id.is_some() || row.source_path.is_some();
+                let activity = row.clone();
+                let mut item = div()
+                    .id(SharedString::from(format!(
+                        "company-home-activity-{}",
+                        row.event_id
+                    )))
+                    .flex()
+                    .items_start()
+                    .gap(px(9.0))
+                    .px(px(1.0))
+                    .py(px(9.0))
+                    .border_b_1()
+                    .border_color(border)
+                    .child(div().mt(px(4.0)).size(px(7.0)).rounded_full().bg(green))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(ink)
+                                    .child(SharedString::from(user_facing_title(&row.summary))),
+                            )
+                            .child(div().text_size(px(10.0)).text_color(tertiary).child(
+                                SharedString::from(format!(
+                                        "{} · {}",
+                                        user_facing_state(&row.status),
+                                        row.occurred_at
+                                            .with_timezone(&Local)
+                                            .format("%b %-d, %H:%M")
+                                    )),
+                            )),
+                    );
+                if openable {
+                    item = item
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(blue))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_evidence(activity.clone(), cx)
+                        }))
+                        .child(div().text_size(px(20.0)).text_color(blue).child("›"));
+                }
+                activity_rows.push(item.into_any_element());
+            }
+        }
+        if activity_rows.is_empty() {
+            activity_rows.push(
+                div()
+                    .p(px(13.0))
+                    .rounded(px(12.0))
+                    .bg(surface_alt)
+                    .text_size(px(12.0))
+                    .text_color(secondary)
+                    .child("Your recent activity will appear here.")
+                    .into_any_element(),
+            );
+        }
+
+        let (memory_used, memory_budget, warm_documents) = memory
+            .as_ref()
+            .map(|memory| {
+                (
+                    memory
+                        .process_physical_footprint_bytes
+                        .or(memory.process_resident_bytes)
+                        .unwrap_or(memory.resident_bytes),
+                    memory.process_budget_bytes.unwrap_or(memory.budget_bytes),
+                    memory.warm_documents,
+                )
+            })
+            .unwrap_or((0, 0, 0));
+        let memory_percent = if memory_budget == 0 {
+            0
+        } else {
+            ((memory_used as f64 / memory_budget as f64) * 100.0)
+                .round()
+                .clamp(0.0, 999.0) as usize
+        };
+        let active_memory_ticks = ((memory_percent.min(100) + 4) / 5).min(20);
+        let memory_ticks: Vec<AnyElement> = (0..20)
+            .map(|index| {
+                div()
+                    .flex_1()
+                    .h(px(if index % 5 == 4 { 32.0 } else { 23.0 }))
+                    .border_l_1()
+                    .border_color(if index < active_memory_ticks {
+                        health_tone
+                    } else {
+                        border
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        let health_details = if self.memory_details_open {
+            if let Some(memory) = memory.as_ref() {
+                div()
+                    .mt(px(10.0))
+                    .pt(px(10.0))
+                    .border_t_1()
+                    .border_color(border)
+                    .text_size(px(10.5))
+                    .text_color(secondary)
+                    .child(SharedString::from(format!(
+                        "{} in use · {} warm documents · checked just now",
+                        format_bytes(memory_used),
+                        memory.warm_documents
+                    )))
+                    .into_any_element()
+            } else {
+                div()
+                    .mt(px(10.0))
+                    .pt(px(10.0))
+                    .border_t_1()
+                    .border_color(border)
+                    .text_size(px(10.5))
+                    .text_color(secondary)
+                    .child("Health details will appear when the engine connects.")
+                    .into_any_element()
+            }
+        } else {
+            div().into_any_element()
+        };
+
+        let workspace_panel =
+            if self.workspace_open {
+                let close_workspace = cx.listener(|this, _, _, cx| {
+                    this.workspace_open = false;
+                    cx.notify();
+                });
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .p(px(18.0))
+                    .rounded(px(18.0))
+                    .bg(surface)
+                    .border_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(16.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(ink)
+                                            .child("Edit a workspace file"),
+                                    )
+                                    .child(div().text_size(px(11.0)).text_color(secondary).child(
+                                        "Read and save through the Company OS safety check.",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("company-workspace-close")
+                                    .px(px(9.0))
+                                    .py(px(5.0))
+                                    .rounded(px(9.0))
+                                    .bg(surface_alt)
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(secondary)
+                                    .on_click(close_workspace)
+                                    .child("Close"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h(px(38.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(border)
+                            .bg(surface_alt)
+                            .px(px(8.0))
+                            .child(path),
+                    )
+                    .child(
+                        div()
+                            .h(px(180.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(border)
+                            .bg(surface_alt)
+                            .px(px(8.0))
+                            .child(content),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("company-read-file")
+                                    .px(px(12.0))
+                                    .py(px(8.0))
+                                    .rounded(px(10.0))
+                                    .bg(surface_alt)
+                                    .cursor_pointer()
+                                    .on_click(read)
+                                    .text_size(px(11.0))
+                                    .text_color(ink)
+                                    .child("Read file"),
+                            )
+                            .child(
+                                div()
+                                    .id("company-write-file")
+                                    .px(px(12.0))
+                                    .py(px(8.0))
+                                    .rounded(px(10.0))
+                                    .bg(blue)
+                                    .cursor_pointer()
+                                    .on_click(write)
+                                    .text_size(px(11.0))
+                                    .text_color(surface)
+                                    .child("Save changes"),
+                            ),
+                    )
+                    .when_some(receipt, |el, receipt| {
+                        el.child(div().text_size(px(10.5)).text_color(green).child(
+                            SharedString::from(format!(
+                                "Saved safely · {} bytes",
+                                receipt.byte_len
+                            )),
+                        ))
+                    })
+                    .when_some(status.clone(), |el, status| {
+                        el.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(secondary)
+                                .child(status),
+                        )
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .id("company-workspace-open")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .p(px(16.0))
+                    .rounded(px(18.0))
+                    .bg(surface)
+                    .border_1()
+                    .border_color(border)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(gpui::rgb(0xfbfbfb)))
+                    .on_click(toggle_workspace)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(ink)
+                                    .child("Edit a workspace file"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(secondary)
+                                    .child("Open the safe file editor when you need it."),
+                            ),
+                    )
+                    .child(div().text_size(px(24.0)).text_color(blue).child("›"))
+                    .into_any_element()
+            };
+
+        let error_banner = error.map(|error| {
+            div()
+                .p(px(11.0))
+                .rounded(px(10.0))
+                .bg(red.opacity(0.08))
+                .text_size(px(11.0))
+                .text_color(red)
+                .child(error)
+                .into_any_element()
+        });
+
+        let card_header = |title: &'static str, detail: &'static str| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(ink)
+                        .child(title),
+                )
+                .child(div().text_size(px(10.0)).text_color(tertiary).child(detail))
+        };
+
+        let agent_portraits: Vec<AnyElement> = ROSTER_PRESETS
+            .iter()
+            .take(5)
+            .filter_map(|(name, _, _)| preset_avatar(name))
+            .map(|image| {
+                div()
+                    .w(px(34.0))
+                    .h(px(27.0))
+                    .flex_none()
+                    .child(img(image).size_full().object_fit(gpui::ObjectFit::Contain))
+                    .into_any_element()
+            })
+            .collect();
+
+        let updates_card = div()
+            .flex_1()
+            .min_w(px(195.0))
+            .h(px(292.0))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(18.0))
+            .rounded(px(5.0))
+            .bg(surface)
+            .border_1()
+            .border_color(border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(card_header("Recent updates", "Governed activity"))
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .bg(surface_alt)
+                            .text_size(px(9.0))
+                            .text_color(secondary)
+                            .child(SharedString::from(
+                                home.as_ref()
+                                    .map(|snapshot| snapshot.activity.len().to_string())
+                                    .unwrap_or_else(|| "—".to_owned()),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("company-home-activity-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .pr(px(5.0))
+                    .children(activity_rows),
+            );
+
+        let agents_card = div()
+            .id("company-home-agents-card")
+            .flex_1()
+            .min_w(px(195.0))
+            .h(px(292.0))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .p(px(18.0))
+            .rounded(px(5.0))
+            .bg(gpui::rgb(0xf7f0e5))
+            .border_1()
+            .border_color(border)
+            .cursor_pointer()
+            .hover(|style| style.bg(gpui::rgb(0xf3eadc)))
+            .on_click(open_agents_card)
+            .child(card_header("Your agents", "Governed workforce"))
+            .child(
+                div()
+                    .mt(px(22.0))
+                    .flex()
+                    .items_end()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(px(42.0))
+                            .font_weight(gpui::FontWeight::LIGHT)
+                            .text_color(ink)
+                            .child(SharedString::from(ROSTER_PRESETS.len().to_string())),
+                    )
+                    .child(
+                        div()
+                            .pb(px(7.0))
+                            .text_size(px(9.0))
+                            .text_color(secondary)
+                            .child("ACTIVE ROLES"),
+                    ),
+            )
+            .child(
+                div()
+                    .mt_auto()
+                    .mb(px(14.0))
+                    .flex()
+                    .items_end()
+                    .gap(px(1.0))
+                    .children(agent_portraits),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(10.0))
+                    .text_color(secondary)
+                    .child("Meet the roster")
+                    .child(div().text_size(px(18.0)).child("↗")),
+            );
+
+        let health_card = div()
+            .id("company-memory-details")
+            .flex_1()
+            .min_w(px(195.0))
+            .h(px(292.0))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .p(px(18.0))
+            .rounded(px(5.0))
+            .bg(surface_alt)
+            .border_1()
+            .border_color(border)
+            .cursor_pointer()
+            .on_click(toggle_memory)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(card_header("System memory", "Live workspace load"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(9.0))
+                            .text_color(health_tone)
+                            .child(div().size(px(5.0)).rounded_full().bg(health_tone))
+                            .child(if health_ok { "LIVE" } else { "CHECK" }),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(22.0))
+                    .flex()
+                    .items_end()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(px(40.0))
+                            .font_weight(gpui::FontWeight::LIGHT)
+                            .text_color(ink)
+                            .child(if memory.is_some() {
+                                SharedString::from(memory_percent.to_string())
+                            } else {
+                                SharedString::from("—")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .pb(px(7.0))
+                            .text_size(px(10.0))
+                            .text_color(secondary)
+                            .child("%"),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(2.0))
+                    .text_size(px(9.5))
+                    .text_color(secondary)
+                    .child(if memory.is_some() {
+                        SharedString::from(format!(
+                            "{} of {} · {} warm",
+                            format_bytes(memory_used),
+                            format_bytes(memory_budget),
+                            warm_documents
+                        ))
+                    } else {
+                        SharedString::from("Connecting to the engine")
+                    }),
+            )
+            .child(
+                div()
+                    .mt_auto()
+                    .h(px(48.0))
+                    .flex()
+                    .items_end()
+                    .gap(px(5.0))
+                    .children(memory_ticks),
+            )
+            .child(health_details);
+
+        let focus_card = div()
+            .id("company-home-work-card")
+            .flex_1()
+            .min_w_0()
+            .min_h(px(270.0))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(20.0))
+            .rounded(px(5.0))
+            .bg(surface_alt)
+            .border_1()
+            .border_color(border)
+            .cursor_pointer()
+            .hover(|style| style.bg(gpui::rgb(0xefefe9)))
+            .on_click(open_work)
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .child(card_header(
+                        "Work in motion",
+                        "Goals and tasks moving the company forward",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(30.0))
+                                    .font_weight(gpui::FontWeight::LIGHT)
+                                    .text_color(ink)
+                                    .child(SharedString::from(
+                                        home.as_ref()
+                                            .map(|snapshot| snapshot.tasks.len().to_string())
+                                            .unwrap_or_else(|| "—".to_owned()),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .pb(px(4.0))
+                                    .text_size(px(9.0))
+                                    .text_color(secondary)
+                                    .child("TASKS"),
+                            ),
+                    ),
+            )
+            .children(work_rows);
+
+        let next_card = div()
+            .w(px(245.0))
+            .flex_none()
+            .min_h(px(270.0))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(20.0))
+            .rounded(px(5.0))
+            .bg(surface)
+            .border_1()
+            .border_color(border)
+            .child(card_header("Next up", "Recommended governed actions"))
+            .children(suggestion_rows);
+
+        let time_label = Local::now().format("%-I:%M %p").to_string();
+        let left_rail = div()
+            .w(px(282.0))
+            .flex_none()
+            .min_h(px(640.0))
+            .px(px(20.0))
+            .py(px(16.0))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(29.0))
+                            .font_weight(gpui::FontWeight::LIGHT)
+                            .text_color(ink)
+                            .child(SharedString::from(time_label)),
+                    )
+                    .child(
+                        div()
+                            .mt(px(7.0))
+                            .text_size(px(12.0))
+                            .text_color(secondary)
+                            .child("Good to see you,"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(secondary)
+                            .child("your company is in view."),
+                    )
+                    .child(
+                        div()
+                            .mt(px(72.0))
+                            .text_size(px(9.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(tertiary)
+                            .child("COMPANY / LIVE OPERATIONS"),
+                    )
+                    .child(
+                        div()
+                            .id("company-home-overview")
+                            .mt(px(17.0))
+                            .text_size(px(38.0))
+                            .font_weight(gpui::FontWeight::LIGHT)
+                            .text_color(ink)
+                            .child("Overview"),
+                    )
+                    .child(
+                        div()
+                            .mt(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .text_size(px(11.0))
+                            .text_color(health_tone)
+                            .child(div().size(px(5.0)).rounded_full().bg(health_tone))
+                            .child(if health_ok {
+                                "All secure"
+                            } else {
+                                health_label
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("company-home-agents")
+                            .mt(px(54.0))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(ink))
+                            .on_click(open_agents_nav)
+                            .text_size(px(17.0))
+                            .text_color(tertiary)
+                            .child("Agents"),
+                    )
+                    .child(
+                        div()
+                            .id("company-home-skills")
+                            .mt(px(24.0))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(ink))
+                            .on_click(open_skills_nav)
+                            .text_size(px(17.0))
+                            .text_color(tertiary.opacity(0.82))
+                            .child("Skills"),
+                    )
+                    .child(
+                        div()
+                            .mt(px(24.0))
+                            .text_size(px(17.0))
+                            .text_color(tertiary.opacity(0.7))
+                            .child("Goals & tasks"),
+                    )
+                    .child(
+                        div()
+                            .mt(px(24.0))
+                            .text_size(px(17.0))
+                            .text_color(tertiary.opacity(0.45))
+                            .child("Evidence"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(tertiary)
+                            .child("GOVERNED WORKSPACE"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(secondary)
+                            .child("Source of truth · policy checked"),
+                    ),
+            );
+
+        div()
+            .id("company-os-home")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(paper)
+            .pt(px(Theme::TITLEBAR_HEIGHT + 22.0))
+            .pb(px(34.0))
+            .px(px(34.0))
+            .child(
+                div()
+                    .max_w(px(1240.0))
+                    .mx_auto()
+                    .min_h(px(690.0))
+                    .p(px(18.0))
+                    .rounded(px(24.0))
+                    .bg(surface)
+                    .border_1()
+                    .border_color(border)
+                    .flex()
+                    .gap(px(18.0))
+                    .child(left_rail)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .p(px(6.0))
+                            .child(
+                                div()
+                                    .h(px(28.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.0))
+                                            .text_size(px(9.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(tertiary)
+                                            .child(
+                                                div().size(px(5.0)).rounded_full().bg(health_tone),
+                                            )
+                                            .child("SYSTEM OVERVIEW"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("company-refresh")
+                                            .cursor_pointer()
+                                            .on_click(refresh)
+                                            .text_size(px(9.0))
+                                            .text_color(secondary)
+                                            .child("REFRESH  ↻"),
+                                    ),
+                            )
+                            .when_some(error_banner, |el, error| el.child(error))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(10.0))
+                                    .child(updates_card)
+                                    .child(agents_card)
+                                    .child(health_card),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(10.0))
+                                    .child(focus_card)
+                                    .child(next_card),
+                            )
+                            .child(workspace_panel)
+                            .when_some(status, |el, status| {
+                                el.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(secondary)
+                                        .child(status),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("company-workspace-shortcut")
+                                    .text_size(px(9.0))
+                                    .text_color(tertiary)
+                                    .child("COMPANY OS · GOVERNED SOURCE OF TRUTH"),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for CompanyHomePage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_friendly(cx)
+    }
+}
+
+/// Governed skill catalog and per-agent assignments. Catalog reads are
+/// secret-free projections; assignment changes cross the narrow
+/// `skill_refs` agent PATCH and receive the server's updated roster row.
+pub struct SkillsPage {
+    state: Entity<AppState>,
+    skills: Option<CompanySkillsProjection>,
+    agents: Option<CompanyAgentsProjection>,
+    selected_agent: Option<String>,
+    error: Option<SharedString>,
+    notice: Option<SharedString>,
+    loading: bool,
+    saving: bool,
+    load_task: Option<Task<()>>,
+    save_task: Option<Task<()>>,
+}
+
+impl SkillsPage {
+    pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let mut page = Self {
+            state,
+            skills: None,
+            agents: None,
+            selected_agent: None,
+            error: None,
+            notice: None,
+            loading: false,
+            saving: false,
+            load_task: None,
+            save_task: None,
+        };
+        page.load(cx);
+        page
+    }
+
+    fn load(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.error = Some("Company OS engine is not connected".into());
+            cx.notify();
+            return;
+        };
+        self.loading = true;
+        self.error = None;
+        let task = cx.spawn(async move |this, cx| {
+            let skills = engine
+                .client()
+                .call(methods::READ_COMPANY_SKILLS, serde_json::json!({}))
+                .await;
+            let agents = engine
+                .client()
+                .call(methods::READ_COMPANY_AGENTS, serde_json::json!({}))
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                page.loading = false;
+                match (skills, agents) {
+                    (Ok(skills), Ok(agents)) => {
+                        page.skills = serde_json::from_value(skills).ok();
+                        page.agents = serde_json::from_value(agents).ok();
+                        if page.skills.is_none() || page.agents.is_none() {
+                            page.error =
+                                Some("Company OS returned an invalid Skills projection".into());
+                        } else if page.selected_agent.is_none() {
+                            page.selected_agent = page
+                                .agents
+                                .as_ref()
+                                .and_then(|roster| roster.agents.first())
+                                .map(|agent| agent.agent_id.clone());
+                        }
+                    }
+                    (Err(error), _) | (_, Err(error)) => {
+                        page.error = Some(SharedString::from(error.to_string()));
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.load_task = Some(task);
+    }
+
+    fn selected_agent(&self) -> Option<&CompanyAgentProjection> {
+        let selected = self.selected_agent.as_deref()?;
+        self.agents
+            .as_ref()?
+            .agents
+            .iter()
+            .find(|agent| agent.agent_id == selected)
+    }
+
+    fn toggle_skill(&mut self, slug: String, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        let Some(agent) = self.selected_agent().cloned() else {
+            return;
+        };
+        let mut skill_refs = agent.skill_refs.clone();
+        if let Some(index) = skill_refs
+            .iter()
+            .position(|skill_ref| skill_ref.eq_ignore_ascii_case(&slug))
+        {
+            skill_refs.remove(index);
+        } else {
+            skill_refs.push(slug.clone());
+        }
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.error = Some("Company OS engine is not connected".into());
+            cx.notify();
+            return;
+        };
+        self.saving = true;
+        self.error = None;
+        self.notice = Some("Saving governed skill assignment…".into());
+        let agent_id = agent.agent_id.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(
+                    methods::PATCH_COMPANY_AGENT_SKILLS,
+                    serde_json::json!({
+                        "agentId": agent_id,
+                        "skillRefs": skill_refs,
+                    }),
+                )
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                page.saving = false;
+                match result {
+                    Ok(value) => {
+                        if let Ok(updated) = serde_json::from_value::<CompanyAgentProjection>(value)
+                        {
+                            let display_name = updated
+                                .title
+                                .clone()
+                                .unwrap_or_else(|| updated.name.clone());
+                            if let Some(roster) = page.agents.as_mut()
+                                && let Some(agent) = roster
+                                    .agents
+                                    .iter_mut()
+                                    .find(|agent| agent.agent_id == updated.agent_id)
+                            {
+                                *agent = updated;
+                            }
+                            page.notice = Some(SharedString::from(format!(
+                                "Skills updated for {display_name}"
+                            )));
+                        } else {
+                            page.error =
+                                Some("Company OS returned an invalid agent projection".into());
+                            page.notice = None;
+                        }
+                    }
+                    Err(error) => {
+                        page.error = Some(SharedString::from(error.to_string()));
+                        page.notice = None;
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.save_task = Some(task);
+        cx.notify();
+    }
+
+    fn render_agent_row(
+        &self,
+        agent: &CompanyAgentProjection,
+        selected: bool,
+        surface: gpui::Hsla,
+        surface_alt: gpui::Hsla,
+        ink: gpui::Hsla,
+        secondary: gpui::Hsla,
+        border: gpui::Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let agent_id = agent.agent_id.clone();
+        div()
+            .id(SharedString::from(format!(
+                "company-skill-agent-{agent_id}"
+            )))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .p(px(10.0))
+            .rounded(px(5.0))
+            .bg(if selected { surface_alt } else { surface })
+            .border_1()
+            .border_color(if selected {
+                secondary.opacity(0.35)
+            } else {
+                border
+            })
+            .cursor_pointer()
+            .hover(|style| style.bg(surface_alt))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.selected_agent = Some(agent_id.clone());
+                this.notice = None;
+                cx.notify();
+            }))
+            .child(avatar_element(&agent.name, 42.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(ink)
+                            .child(SharedString::from(
+                                agent.title.clone().unwrap_or_else(|| agent.name.clone()),
+                            )),
+                    )
+                    .child(div().text_size(px(9.5)).text_color(secondary).child(
+                        SharedString::from(format!("{} assigned", agent.skill_refs.len())),
+                    )),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for SkillsPage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let paper: gpui::Hsla = gpui::rgb(0xdeddda).into();
+        let surface: gpui::Hsla = gpui::rgb(0xfafaf7).into();
+        let surface_alt: gpui::Hsla = gpui::rgb(0xf3f3ee).into();
+        let ink: gpui::Hsla = gpui::rgb(0x1b1b19).into();
+        let secondary: gpui::Hsla = gpui::rgb(0x6f706a).into();
+        let tertiary: gpui::Hsla = gpui::rgb(0xa0a099).into();
+        let border: gpui::Hsla = gpui::rgb(0xe2e1da).into();
+        let green: gpui::Hsla = gpui::rgb(0x6f8d68).into();
+
+        let refresh = cx.listener(|this, _, _, cx| this.load(cx));
+        let selected_id = self.selected_agent.clone();
+        let agent_rows: Vec<AnyElement> = self
+            .agents
+            .as_ref()
+            .map(|roster| {
+                roster
+                    .agents
+                    .iter()
+                    .map(|agent| {
+                        self.render_agent_row(
+                            agent,
+                            selected_id.as_deref() == Some(agent.agent_id.as_str()),
+                            surface,
+                            surface_alt,
+                            ink,
+                            secondary,
+                            border,
+                            cx,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let selected = self.selected_agent().cloned();
+        let skill_rows: Vec<AnyElement> = self
+            .skills
+            .as_ref()
+            .map(|catalog| {
+                catalog
+                    .skills
+                    .iter()
+                    .map(|skill| {
+                        let assigned = selected.as_ref().is_some_and(|agent| {
+                            agent
+                                .skill_refs
+                                .iter()
+                                .any(|skill_ref| skill_ref.eq_ignore_ascii_case(&skill.slug))
+                        });
+                        let slug = skill.slug.clone();
+                        div()
+                            .id(SharedString::from(format!(
+                                "company-skill-{}",
+                                skill.skill_id
+                            )))
+                            .flex()
+                            .items_start()
+                            .gap(px(12.0))
+                            .p(px(14.0))
+                            .border_b_1()
+                            .border_color(border)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(surface_alt))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_skill(slug.clone(), cx)
+                            }))
+                            .child(
+                                div()
+                                    .mt(px(2.0))
+                                    .size(px(18.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(if assigned { green } else { border })
+                                    .bg(if assigned { green } else { surface })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .text_color(surface)
+                                    .child(if assigned { "✓" } else { "" }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(ink)
+                                                    .child(SharedString::from(skill.name.clone())),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded_full()
+                                                    .bg(surface_alt)
+                                                    .text_size(px(8.5))
+                                                    .text_color(secondary)
+                                                    .child(SharedString::from(skill.slug.clone())),
+                                            ),
+                                    )
+                                    .child(div().text_size(px(10.5)).text_color(secondary).child(
+                                        SharedString::from(if skill.description.is_empty() {
+                                            skill.skill_path.clone()
+                                        } else {
+                                            skill.description.clone()
+                                        }),
+                                    ))
+                                    .child(div().text_size(px(9.0)).text_color(tertiary).child(
+                                        SharedString::from(format!(
+                                            "{} · {}",
+                                            skill.source, skill.skill_path
+                                        )),
+                                    )),
+                            )
+                            .into_any_element()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let selected_name = selected
+            .as_ref()
+            .map(|agent| agent.title.clone().unwrap_or_else(|| agent.name.clone()))
+            .unwrap_or_else(|| "Select an agent".to_owned());
+        let catalog_count = self
+            .skills
+            .as_ref()
+            .map(|catalog| catalog.skills.len())
+            .unwrap_or(0);
+
+        div()
+            .id("company-os-skills")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(paper)
+            .pt(px(Theme::TITLEBAR_HEIGHT + 22.0))
+            .pb(px(34.0))
+            .px(px(34.0))
+            .child(
+                div()
+                    .max_w(px(1080.0))
+                    .mx_auto()
+                    .min_h(px(680.0))
+                    .p(px(26.0))
+                    .rounded(px(24.0))
+                    .bg(surface)
+                    .border_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .mb(px(22.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(34.0))
+                                            .font_weight(gpui::FontWeight::LIGHT)
+                                            .text_color(ink)
+                                            .child("Skills"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(secondary)
+                                            .child("Manage the company catalog and each agent's governed assignments."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("company-skills-refresh")
+                                    .cursor_pointer()
+                                    .on_click(refresh)
+                                    .text_size(px(9.0))
+                                    .text_color(secondary)
+                                    .child(if self.loading { "LOADING…" } else { "REFRESH  ↻" }),
+                            ),
+                    )
+                    .when_some(self.error.clone(), |el, error| {
+                        el.child(
+                            div()
+                                .mb(px(12.0))
+                                .p(px(10.0))
+                                .rounded(px(5.0))
+                                .bg(gpui::rgb(0xf8ece9))
+                                .text_size(px(10.5))
+                                .text_color(gpui::rgb(0xb9554e))
+                                .child(error),
+                        )
+                    })
+                    .when_some(self.notice.clone(), |el, notice| {
+                        el.child(
+                            div()
+                                .mb(px(12.0))
+                                .text_size(px(10.5))
+                                .text_color(green)
+                                .child(notice),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .w(px(280.0))
+                                    .flex_none()
+                                    .h(px(570.0))
+                                    .flex()
+                                    .flex_col()
+                                    .p(px(14.0))
+                                    .rounded(px(5.0))
+                                    .bg(surface_alt)
+                                    .border_1()
+                                    .border_color(border)
+                                    .child(
+                                        div()
+                                            .mb(px(12.0))
+                                            .flex()
+                                            .items_end()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(ink)
+                                                    .child("Agents"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.0))
+                                                    .text_color(secondary)
+                                                    .child(SharedString::from(
+                                                        agent_rows.len().to_string(),
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("company-skills-agents-scroll")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .overflow_y_scroll()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(7.0))
+                                            .children(agent_rows),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(570.0))
+                                    .flex()
+                                    .flex_col()
+                                    .rounded(px(5.0))
+                                    .bg(surface)
+                                    .border_1()
+                                    .border_color(border)
+                                    .child(
+                                        div()
+                                            .p(px(16.0))
+                                            .border_b_1()
+                                            .border_color(border)
+                                            .flex()
+                                            .items_end()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(3.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.0))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(ink)
+                                                            .child(SharedString::from(selected_name)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(9.5))
+                                                            .text_color(secondary)
+                                                            .child("Click a skill to assign or remove it"),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.0))
+                                                    .text_color(tertiary)
+                                                    .child(SharedString::from(format!(
+                                                        "{catalog_count} AVAILABLE"
+                                                    ))),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("company-skills-catalog-scroll")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .overflow_y_scroll()
+                                            .children(if skill_rows.is_empty() {
+                                                vec![div()
+                                                    .p(px(18.0))
+                                                    .text_size(px(11.0))
+                                                    .text_color(secondary)
+                                                    .child(if self.loading {
+                                                        "Loading the company skill catalog…"
+                                                    } else {
+                                                        "No imported skills yet. Import a Company OS skill pack to populate this catalog."
+                                                    })
+                                                    .into_any_element()]
+                                            } else {
+                                                skill_rows
+                                            }),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectorFilter {
+    All,
+    Connected,
+    Attention,
+}
+
+impl ConnectorFilter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Connected => "Connected",
+            Self::Attention => "Needs attention",
+        }
+    }
+}
+
+fn connector_account_needs_attention(account: &CompanyConnectorAccountProjection) -> bool {
+    account.last_error.is_some()
+        || account
+            .token_refresh_status
+            .as_deref()
+            .is_some_and(|status| {
+                matches!(
+                    status.to_ascii_lowercase().as_str(),
+                    "needs_reconsent" | "failed" | "expired" | "revoked"
+                )
+            })
+}
+
+fn connector_matches_query(connector: &CompanyConnectorProjection, query: &str) -> bool {
+    let query = query.trim().to_ascii_lowercase();
+    query.is_empty()
+        || [
+            connector.label.as_str(),
+            connector.key.as_str(),
+            connector.provider_key.as_str(),
+            connector.category.as_str(),
+            connector.notes.as_str(),
+            connector.native_runtime.as_str(),
+        ]
+        .iter()
+        .any(|value| value.to_ascii_lowercase().contains(&query))
+}
+
+fn connector_formats(connector: &CompanyConnectorProjection) -> Vec<&'static str> {
+    let runtime = connector.native_runtime.to_ascii_lowercase();
+    let mut formats = Vec::new();
+    if runtime.contains("mcp") {
+        formats.push("MCP");
+    }
+    if runtime.contains("http") || runtime.contains("api") {
+        formats.push("API");
+    }
+    if runtime.contains("native") {
+        formats.push("NATIVE");
+    }
+    if formats.is_empty() {
+        formats.push("TOOL");
+    }
+    formats
+}
+
+/// Searchable connector registry backed by Company OS' connector catalog and
+/// redacted linked-account identities. Service discovery follows the compact
+/// integrations.sh model; identity, access, and health remain governed facts.
+pub struct ConnectorsPage {
+    state: Entity<AppState>,
+    projection: Option<CompanyConnectorsProjection>,
+    selected: Option<String>,
+    filter: ConnectorFilter,
+    search: Entity<ComposerInput>,
+    error: Option<SharedString>,
+    loading: bool,
+    load_task: Option<Task<()>>,
+    _search_events: Subscription,
+}
+
+impl ConnectorsPage {
+    pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| ComposerInput::new("Search connectors…", cx));
+        let search_events = cx.subscribe(&search, |_: &mut Self, _, event, cx| {
+            if matches!(event, ComposerInputEvent::Edited) {
+                cx.notify();
+            }
+        });
+        let mut page = Self {
+            state,
+            projection: None,
+            selected: None,
+            filter: ConnectorFilter::All,
+            search,
+            error: None,
+            loading: false,
+            load_task: None,
+            _search_events: search_events,
+        };
+        page.load(cx);
+        page
+    }
+
+    fn load(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.error = Some("Company OS engine is not connected".into());
+            cx.notify();
+            return;
+        };
+        self.loading = true;
+        self.error = None;
+        let task = cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(methods::READ_COMPANY_CONNECTORS, serde_json::json!({}))
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                page.loading = false;
+                match result {
+                    Ok(value) => {
+                        page.projection = serde_json::from_value(value).ok();
+                        if page.projection.is_none() {
+                            page.error =
+                                Some("Company OS returned an invalid Connectors projection".into());
+                        } else if page.selected.is_none() {
+                            page.selected = page
+                                .projection
+                                .as_ref()
+                                .and_then(|projection| projection.connectors.first())
+                                .map(|connector| connector.key.clone());
+                        }
+                    }
+                    Err(error) => page.error = Some(SharedString::from(error.to_string())),
+                }
+                cx.notify();
+            });
+        });
+        self.load_task = Some(task);
+    }
+
+    fn filter_chip(
+        &self,
+        filter: ConnectorFilter,
+        ink: gpui::Hsla,
+        muted: gpui::Hsla,
+        wash: gpui::Hsla,
+        border: gpui::Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = self.filter == filter;
+        div()
+            .id(SharedString::from(format!(
+                "company-connectors-filter-{}",
+                filter.label().to_ascii_lowercase().replace(' ', "-")
+            )))
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded_full()
+            .border_1()
+            .border_color(if active { muted.opacity(0.4) } else { border })
+            .bg(if active {
+                wash
+            } else {
+                gpui::transparent_black()
+            })
+            .text_size(px(9.5))
+            .text_color(if active { ink } else { muted })
+            .cursor_pointer()
+            .hover(|style| style.bg(wash))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.filter = filter;
+                cx.notify();
+            }))
+            .child(filter.label())
+            .into_any_element()
+    }
+}
+
+impl Render for ConnectorsPage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let paper: gpui::Hsla = gpui::rgb(0xdeddda).into();
+        let surface: gpui::Hsla = gpui::rgb(0xfafaf7).into();
+        let wash: gpui::Hsla = gpui::rgb(0xf3f3ee).into();
+        let ink: gpui::Hsla = gpui::rgb(0x1b1b19).into();
+        let muted: gpui::Hsla = gpui::rgb(0x6f706a).into();
+        let faint: gpui::Hsla = gpui::rgb(0xa0a099).into();
+        let border: gpui::Hsla = gpui::rgb(0xe2e1da).into();
+        let green: gpui::Hsla = gpui::rgb(0x6f8d68).into();
+        let amber: gpui::Hsla = gpui::rgb(0xb07b3d).into();
+        let red: gpui::Hsla = gpui::rgb(0xb85d52).into();
+
+        let projection = self.projection.clone();
+        let accounts = projection
+            .as_ref()
+            .map(|value| value.accounts.clone())
+            .unwrap_or_default();
+        let query = self.search.read(cx).text().to_owned();
+        let filtered: Vec<CompanyConnectorProjection> = projection
+            .as_ref()
+            .map(|value| {
+                value
+                    .connectors
+                    .iter()
+                    .filter(|connector| connector_matches_query(connector, &query))
+                    .filter(|connector| match self.filter {
+                        ConnectorFilter::All => true,
+                        ConnectorFilter::Connected => connector.linked_accounts > 0,
+                        ConnectorFilter::Attention => accounts.iter().any(|account| {
+                            account
+                                .provider
+                                .eq_ignore_ascii_case(&connector.provider_key)
+                                && connector_account_needs_attention(account)
+                        }),
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let selected = self.selected.as_deref().and_then(|key| {
+            projection
+                .as_ref()?
+                .connectors
+                .iter()
+                .find(|connector| connector.key == key)
+                .cloned()
+        });
+
+        let rows: Vec<AnyElement> = filtered
+            .iter()
+            .map(|connector| {
+                let key = connector.key.clone();
+                let active = self.selected.as_deref() == Some(connector.key.as_str());
+                let attention = accounts.iter().any(|account| {
+                    account
+                        .provider
+                        .eq_ignore_ascii_case(&connector.provider_key)
+                        && connector_account_needs_attention(account)
+                });
+                let (status, color) = if attention {
+                    ("ATTENTION", red)
+                } else if connector.linked_accounts > 0 {
+                    ("CONNECTED", green)
+                } else if connector.configured_connectors > 0 {
+                    ("CONFIGURED", amber)
+                } else {
+                    ("AVAILABLE", faint)
+                };
+                div()
+                    .id(SharedString::from(format!("company-connector-{key}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(11.0))
+                    .px(px(13.0))
+                    .py(px(11.0))
+                    .border_b_1()
+                    .border_color(border)
+                    .bg(if active { wash } else { surface })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(wash))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected = Some(key.clone());
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .size(px(30.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(border)
+                            .bg(wash)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(ink)
+                            .child(SharedString::from(
+                                connector.label.chars().next().unwrap_or('?').to_string(),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w(px(145.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(ink)
+                                    .child(SharedString::from(connector.label.clone())),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(2.0))
+                                    .text_size(px(8.5))
+                                    .text_color(faint)
+                                    .child(SharedString::from(connector.provider_key.clone())),
+                            ),
+                    )
+                    .child(div().flex_1().min_w_0().flex().gap(px(4.0)).children(
+                        connector_formats(connector).into_iter().map(|format| {
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(border)
+                                .text_size(px(7.5))
+                                .text_color(muted)
+                                .child(format)
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .w(px(74.0))
+                            .text_size(px(7.8))
+                            .text_color(color)
+                            .child(status),
+                    )
+                    .child(
+                        div()
+                            .w(px(26.0))
+                            .text_size(px(9.5))
+                            .text_color(muted)
+                            .child(SharedString::from(format!(
+                                "{} ›",
+                                connector.linked_accounts
+                            ))),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let detail = connector_detail(
+            selected.as_ref(),
+            &accounts,
+            surface,
+            wash,
+            ink,
+            muted,
+            faint,
+            border,
+            green,
+            red,
+        );
+        let connected = projection
+            .as_ref()
+            .map(|value| {
+                value
+                    .connectors
+                    .iter()
+                    .filter(|item| item.linked_accounts > 0)
+                    .count()
+            })
+            .unwrap_or_default();
+        let available = projection
+            .as_ref()
+            .map(|value| value.connectors.len())
+            .unwrap_or_default();
+        let sessions = projection
+            .as_ref()
+            .map(|value| value.active_sessions)
+            .unwrap_or_default();
+        let triggers = projection
+            .as_ref()
+            .map(|value| value.active_triggers)
+            .unwrap_or_default();
+        let refresh = cx.listener(|this, _, _, cx| this.load(cx));
+
+        div()
+            .id("company-os-connectors")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(paper)
+            .pt(px(Theme::TITLEBAR_HEIGHT + 22.0))
+            .pb(px(34.0))
+            .px(px(34.0))
+            .child(
+                div()
+                    .max_w(px(1120.0))
+                    .mx_auto()
+                    .min_h(px(700.0))
+                    .p(px(26.0))
+                    .rounded(px(24.0))
+                    .bg(surface)
+                    .border_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .mb(px(16.0))
+                            .child(
+                                div()
+                                    .child(
+                                        div()
+                                            .text_size(px(34.0))
+                                            .font_weight(gpui::FontWeight::LIGHT)
+                                            .text_color(ink)
+                                            .child("Connectors"),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt(px(5.0))
+                                            .text_size(px(11.0))
+                                            .text_color(muted)
+                                            .child("Services your agents can reach — identities, access, and health stay governed."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("company-connectors-refresh")
+                                    .cursor_pointer()
+                                    .on_click(refresh)
+                                    .text_size(px(9.0))
+                                    .text_color(muted)
+                                    .child(if self.loading { "LOADING…" } else { "REFRESH  ↻" }),
+                            ),
+                    )
+                    .when_some(self.error.clone(), |el, error| {
+                        el.child(
+                            div()
+                                .mb(px(12.0))
+                                .p(px(10.0))
+                                .rounded(px(6.0))
+                                .bg(red.opacity(0.08))
+                                .text_size(px(10.0))
+                                .text_color(red)
+                                .child(error),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(22.0))
+                            .mb(px(16.0))
+                            .child(connector_stat("CONNECTED", connected, ink, faint))
+                            .child(connector_stat("AVAILABLE", available, ink, faint))
+                            .child(connector_stat("LIVE SESSIONS", sessions, ink, faint))
+                            .child(connector_stat("ACTIVE TRIGGERS", triggers, ink, faint)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .mb(px(11.0))
+                            .child(
+                                div()
+                                    .h(px(36.0))
+                                    .w(px(290.0))
+                                    .rounded(px(9.0))
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(wash)
+                                    .px(px(7.0))
+                                    .child(self.search.clone()),
+                            )
+                            .child(self.filter_chip(ConnectorFilter::All, ink, muted, wash, border, cx))
+                            .child(self.filter_chip(ConnectorFilter::Connected, ink, muted, wash, border, cx))
+                            .child(self.filter_chip(ConnectorFilter::Attention, ink, muted, wash, border, cx)),
+                    )
+                    .child(
+                        div()
+                            .h(px(500.0))
+                            .flex()
+                            .rounded(px(12.0))
+                            .border_1()
+                            .border_color(border)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("company-connectors-registry-scroll")
+                                    .w(px(650.0))
+                                    .h_full()
+                                    .overflow_y_scroll()
+                                    .when(rows.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .h_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(10.0))
+                                                .text_color(faint)
+                                                .child("No connectors match this view."),
+                                        )
+                                    })
+                                    .children(rows),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .border_l_1()
+                                    .border_color(border)
+                                    .bg(wash.opacity(0.35))
+                                    .child(detail),
+                            ),
+                    ),
+            )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn connector_detail(
+    connector: Option<&CompanyConnectorProjection>,
+    accounts: &[CompanyConnectorAccountProjection],
+    _surface: gpui::Hsla,
+    wash: gpui::Hsla,
+    ink: gpui::Hsla,
+    muted: gpui::Hsla,
+    faint: gpui::Hsla,
+    border: gpui::Hsla,
+    green: gpui::Hsla,
+    red: gpui::Hsla,
+) -> AnyElement {
+    let Some(connector) = connector else {
+        return div()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(20.0))
+            .text_size(px(10.0))
+            .text_color(faint)
+            .child("Select a connector to inspect its governed identities.")
+            .into_any_element();
+    };
+    let linked: Vec<&CompanyConnectorAccountProjection> = accounts
+        .iter()
+        .filter(|account| {
+            account
+                .provider
+                .eq_ignore_ascii_case(&connector.provider_key)
+        })
+        .collect();
+    let account_rows: Vec<AnyElement> = linked
+        .iter()
+        .map(|account| {
+            let attention = connector_account_needs_attention(account);
+            let label = account
+                .account_label
+                .clone()
+                .unwrap_or_else(|| account.account_ref.clone());
+            div()
+                .py(px(10.0))
+                .border_b_1()
+                .border_color(border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(ink)
+                                .child(SharedString::from(label)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(8.0))
+                                .text_color(if attention { red } else { green })
+                                .child(if attention {
+                                    "Needs attention"
+                                } else {
+                                    "Active"
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .mt(px(4.0))
+                        .text_size(px(8.5))
+                        .text_color(muted)
+                        .child(SharedString::from(format!(
+                            "Identity · {}",
+                            account.account_ref
+                        ))),
+                )
+                .child(
+                    div()
+                        .mt(px(3.0))
+                        .text_size(px(8.0))
+                        .text_color(faint)
+                        .child(SharedString::from(if account.scopes.is_empty() {
+                            "No scopes reported".to_owned()
+                        } else {
+                            format!("Scopes · {}", account.scopes.join(" · "))
+                        })),
+                )
+                .into_any_element()
+        })
+        .collect();
+    let trigger_label = if connector.trigger_kinds.is_empty() {
+        "—".to_owned()
+    } else {
+        connector.trigger_kinds.join(" · ")
+    };
+    div()
+        .id("company-connectors-detail-scroll")
+        .h_full()
+        .overflow_y_scroll()
+        .p(px(18.0))
+        .child(
+            div()
+                .text_size(px(20.0))
+                .font_weight(gpui::FontWeight::LIGHT)
+                .text_color(ink)
+                .child(SharedString::from(connector.label.clone())),
+        )
+        .child(
+            div()
+                .mt(px(3.0))
+                .text_size(px(8.5))
+                .text_color(faint)
+                .child(SharedString::from(connector.category.clone())),
+        )
+        .child(
+            div()
+                .mt(px(12.0))
+                .text_size(px(10.0))
+                .line_height(px(15.0))
+                .text_color(muted)
+                .child(SharedString::from(connector.notes.clone())),
+        )
+        .child(
+            div()
+                .mt(px(12.0))
+                .flex()
+                .gap(px(4.0))
+                .children(connector_formats(connector).into_iter().map(|format| {
+                    div()
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .rounded_full()
+                        .bg(wash)
+                        .text_size(px(7.5))
+                        .text_color(muted)
+                        .child(format)
+                })),
+        )
+        .child(
+            div()
+                .mt(px(14.0))
+                .py(px(12.0))
+                .border_y_1()
+                .border_color(border)
+                .flex()
+                .flex_wrap()
+                .gap(px(16.0))
+                .child(connector_fact("AUTH", &connector.auth_mode, ink, faint))
+                .child(connector_fact("TOOLS", &connector.catalog_tools.to_string(), ink, faint))
+                .child(connector_fact("ACCOUNTS", &connector.linked_accounts.to_string(), ink, faint))
+                .child(connector_fact("TRIGGERS", &trigger_label, ink, faint)),
+        )
+        .child(
+            div()
+                .mt(px(16.0))
+                .text_size(px(8.0))
+                .text_color(faint)
+                .child("GOVERNED IDENTITIES"),
+        )
+        .when(account_rows.is_empty(), |el| {
+            el.child(
+                div()
+                    .py(px(14.0))
+                    .text_size(px(9.5))
+                    .line_height(px(14.0))
+                    .text_color(muted)
+                    .child("No account linked yet. Authorization stays outside agent prompts and appears here after Company OS records the identity."),
+            )
+        })
+        .children(account_rows)
+        .into_any_element()
+}
+
+fn connector_fact(
+    label: &'static str,
+    value: &str,
+    ink: gpui::Hsla,
+    faint: gpui::Hsla,
+) -> AnyElement {
+    div()
+        .min_w(px(62.0))
+        .child(div().text_size(px(7.5)).text_color(faint).child(label))
+        .child(
+            div()
+                .mt(px(3.0))
+                .text_size(px(9.5))
+                .text_color(ink)
+                .child(SharedString::from(value.to_owned())),
+        )
+        .into_any_element()
+}
+
+fn connector_stat<T: ToString>(
+    label: &'static str,
+    value: T,
+    ink: gpui::Hsla,
+    faint: gpui::Hsla,
+) -> AnyElement {
+    div()
+        .flex()
+        .items_baseline()
+        .gap(px(5.0))
+        .child(
+            div()
+                .text_size(px(15.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(ink)
+                .child(SharedString::from(value.to_string())),
+        )
+        .child(div().text_size(px(7.5)).text_color(faint).child(label))
+        .into_any_element()
+}
+
 /// Up to two initials for the deterministic roster avatar. Roster names are
 /// `snake_case`/`kebab-case` identifiers, so split on the separator characters
 /// rather than whitespace alone.
@@ -1180,8 +3800,8 @@ pub(crate) fn preset_avatar(name: &str) -> Option<std::sync::Arc<gpui::Image>> {
 }
 
 /// The roster avatar: the embedded portrait when the name has one, otherwise
-/// the deterministic initials disc. The portrait keeps its white product-shot
-/// ground so the crop stays uniform on both themes.
+/// the deterministic initials disc. Embedded portraits carry transparent
+/// product-shot canvases so their crop stays clean on every surface.
 fn avatar_element(name: &str, size: f32) -> AnyElement {
     if let Some(image) = preset_avatar(name) {
         return div()
@@ -1253,6 +3873,62 @@ const ROSTER_PRESETS: &[(&str, &str, &str)] = &[
         "The critical eye you need to make things better. Hand it your draft or add it to a chat.",
     ),
 ];
+
+/// The visual roster is deliberately narrower than the governed projection.
+/// Company OS also returns system principals such as `owner` and `codex`; those
+/// remain real rows and remain available to the editor contract, but the
+/// character gallery is the seven named presets in this stable order.
+fn gallery_agents(roster: &CompanyAgentsProjection) -> Vec<CompanyAgentProjection> {
+    ROSTER_PRESETS
+        .iter()
+        .filter_map(|(preset_name, _, _)| {
+            roster
+                .agents
+                .iter()
+                .find(|agent| agent.name.eq_ignore_ascii_case(preset_name))
+                .cloned()
+        })
+        .collect()
+}
+
+fn gallery_preset(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    ROSTER_PRESETS
+        .iter()
+        .copied()
+        .find(|(preset_name, _, _)| preset_name.eq_ignore_ascii_case(name))
+}
+
+fn gallery_display_name(name: &str) -> String {
+    match name.to_ascii_lowercase().as_str() {
+        "agt_builder" => "Agt. Builder".to_owned(),
+        "berdy" => "Berdy".to_owned(),
+        "builder" => "Builder".to_owned(),
+        "choosey" => "Choosey".to_owned(),
+        "copycat" => "Copycat".to_owned(),
+        "generalist" => "Generalist".to_owned(),
+        "pushback" => "Pushback".to_owned(),
+        _ => name.to_owned(),
+    }
+}
+
+/// The reference gallery uses the product-shot portrait at its native 256:170
+/// aspect ratio, without the dark-mode avatar disc or rounded card treatment.
+/// The source portraits use transparent PNG canvases so they merge cleanly
+/// into the gallery instead of reading as rectangular image tiles.
+const GALLERY_CARD_WIDTH: f32 = 208.0;
+const GALLERY_CARD_HEIGHT: f32 = 240.0;
+
+fn gallery_avatar_element(name: &str, width: f32) -> AnyElement {
+    if let Some(image) = preset_avatar(name) {
+        return div()
+            .w(px(width))
+            .h(px(width * 170.0 / 256.0))
+            .flex_none()
+            .child(img(image).size_full().object_fit(gpui::ObjectFit::Contain))
+            .into_any_element();
+    }
+    avatar_element(name, width)
+}
 
 impl AgentsPage {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
@@ -1653,18 +4329,16 @@ impl AgentsPage {
         }));
     }
 
-    fn render_card(
-        agent: &CompanyAgentProjection,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let is_authority = matches!(agent.role.to_ascii_lowercase().as_str(), "owner" | "admin");
+    fn render_card(agent: &CompanyAgentProjection, cx: &mut Context<Self>) -> AnyElement {
         let inactive = agent.status != "active";
-        let subtitle = agent.title.clone().unwrap_or_else(|| agent.role.clone());
+        let ink: gpui::Hsla = gpui::rgb(0x252525).into();
+        let muted: gpui::Hsla = gpui::rgb(0x5d5d59).into();
+        let name = gallery_display_name(&agent.name);
         let persona = agent
             .briefing
             .as_deref()
             .and_then(briefing_one_liner)
+            .or_else(|| gallery_preset(&agent.name).map(|(_, _, briefing)| briefing.to_owned()))
             .unwrap_or_else(|| "No briefing yet".to_owned());
         let agent_id = agent.agent_id.clone();
         div()
@@ -1672,86 +4346,36 @@ impl AgentsPage {
                 "company-agent-{}",
                 agent.agent_id
             )))
-            .w(px(208.0))
-            .p(px(14.0))
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(theme.border)
+            .w(px(GALLERY_CARD_WIDTH))
+            .h(px(GALLERY_CARD_HEIGHT))
             .flex()
             .flex_col()
-            .items_center()
-            .gap(px(8.0))
+            .items_start()
+            .gap(px(9.0))
             .cursor_pointer()
-            .hover(|style| style.bg(theme.glass_hover()))
+            .hover(|style| style.opacity(0.72))
             .on_click(cx.listener(move |this, _, _, cx| this.select_agent(agent_id.clone(), cx)))
             .when(inactive, |el| el.opacity(0.6))
-            .child(avatar_element(&agent.name, 64.0))
+            .child(gallery_avatar_element(&agent.name, GALLERY_CARD_WIDTH))
             .child(
                 div()
-                    .max_w_full()
-                    .truncate()
+                    .w_full()
+                    .px(px(2.0))
                     .text_size(px(13.0))
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.text)
-                    .child(SharedString::from(agent.name.clone())),
+                    .text_color(ink)
+                    .child(SharedString::from(name)),
             )
             .child(
                 div()
-                    .max_w_full()
-                    .truncate()
-                    .text_size(px(11.0))
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(subtitle)),
-            )
-            .child(
-                div()
-                    .max_w_full()
-                    .truncate()
-                    .text_size(px(11.0))
-                    .text_color(theme.text_faint)
+                    .w_full()
+                    .px(px(2.0))
+                    .max_h(px(52.0))
+                    .overflow_hidden()
+                    .line_height(px(16.0))
+                    .text_size(px(11.5))
+                    .text_color(muted)
                     .child(SharedString::from(persona)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .when(is_authority, |el| {
-                        el.child(
-                            div()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(6.0))
-                                .bg(theme.accent.opacity(0.18))
-                                .text_size(px(10.0))
-                                .text_color(theme.accent)
-                                .child(SharedString::from(agent.role.clone())),
-                        )
-                    })
-                    .when(inactive, |el| {
-                        el.child(
-                            div()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(6.0))
-                                .bg(theme.warning.opacity(0.18))
-                                .text_size(px(10.0))
-                                .text_color(theme.warning)
-                                .child(SharedString::from(agent.status.clone())),
-                        )
-                    })
-                    .when_some(agent.adapter_type.clone(), |el, adapter| {
-                        el.child(
-                            div()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(6.0))
-                                .bg(crate::theme::wash(0.06))
-                                .text_size(px(10.0))
-                                .text_color(theme.text_muted)
-                                .child(SharedString::from(adapter)),
-                        )
-                    }),
             )
             .into_any_element()
     }
@@ -2176,7 +4800,6 @@ impl AgentsPage {
 impl Render for AgentsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
-        let refresh = cx.listener(|this, _, _, cx| this.load(cx));
         let editing = self.selected_agent();
         let body: AnyElement = if self.creating {
             self.render_create(cx)
@@ -2185,40 +4808,30 @@ impl Render for AgentsPage {
         } else {
             match (&self.agents, &self.error) {
                 (Some(roster), _) => {
-                    let cards: Vec<CompanyAgentProjection> = roster.agents.clone();
-                    let empty = cards.is_empty();
+                    let cards = gallery_agents(roster);
+                    let paper: gpui::Hsla = gpui::rgb(0xffffff).into();
+                    let ink: gpui::Hsla = gpui::rgb(0x252525).into();
                     let plus_card = div()
                         .id("company-agent-new")
-                        .w(px(208.0))
-                        .min_h(px(180.0))
-                        .p(px(14.0))
-                        .rounded(px(10.0))
-                        .border_1()
-                        .border_color(theme.border)
+                        .w(px(GALLERY_CARD_WIDTH))
+                        .h(px(GALLERY_CARD_HEIGHT))
                         .flex()
-                        .flex_col()
                         .items_center()
                         .justify_center()
-                        .gap(px(8.0))
                         .cursor_pointer()
-                        .hover(|style| style.bg(theme.glass_hover()))
+                        .hover(|style| style.bg(paper.opacity(0.92)))
                         .on_click(cx.listener(|this, _, _, cx| this.open_create(cx)))
                         .child(
                             div()
-                                .text_size(px(28.0))
-                                .text_color(theme.text_faint)
+                                .text_size(px(25.0))
+                                .font_weight(gpui::FontWeight::LIGHT)
+                                .text_color(ink)
                                 .child("+"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(theme.text_muted)
-                                .child("New agent"),
                         );
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(12.0))
+                        .gap(px(18.0))
                         .when_some(self.save_notice.clone(), |el, notice| {
                             el.child(
                                 div()
@@ -2235,28 +4848,14 @@ impl Render for AgentsPage {
                                     .child(error),
                             )
                         })
-                        .when(empty, |el| {
-                            el.child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_faint)
-                                    .child(
-                                        "The Company OS roster is empty — create the first agent \
-                                         to get started.",
-                                    ),
-                            )
-                        })
                         .child(
                             div()
                                 .flex()
                                 .flex_wrap()
-                                .gap(px(14.0))
+                                .gap_x(px(28.0))
+                                .gap_y(px(38.0))
                                 .child(plus_card)
-                                .children(
-                                    cards
-                                        .iter()
-                                        .map(|agent| Self::render_card(agent, &theme, cx)),
-                                ),
+                                .children(cards.iter().map(|agent| Self::render_card(agent, cx))),
                         )
                         .into_any_element()
                 }
@@ -2272,72 +4871,17 @@ impl Render for AgentsPage {
                     .into_any_element(),
             }
         };
-        let count = self
-            .agents
-            .as_ref()
-            .map(|roster| roster.agents.len())
-            .unwrap_or(0);
-        // The gallery chrome (count header, refresh, subtitle) belongs to the
-        // gallery only; the create/editor views carry their own back row and
-        // heading, so stacking both read as a duplicated page (user report).
-        let gallery_chrome = !self.creating && editing.is_none();
+        let gallery_mode = !self.creating && editing.is_none();
+        let paper: gpui::Hsla = gpui::rgb(0xffffff).into();
         div()
             .id("company-os-agents")
             .size_full()
             .overflow_y_scroll()
+            .when(gallery_mode, |el| el.bg(paper))
             .pt(px(Theme::TITLEBAR_HEIGHT + 18.0))
             .pb(px(40.0))
             .px(px(48.0))
-            .child(
-                div()
-                    .max_w(px(980.0))
-                    .mx_auto()
-                    .flex()
-                    .flex_col()
-                    .gap(px(18.0))
-                    .when(gallery_chrome, |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .child(
-                                    div().flex_1().child(
-                                        div()
-                                            .text_size(px(22.0))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.text)
-                                            .child(SharedString::from(if count > 0 {
-                                                format!("Agents · {count}")
-                                            } else {
-                                                "Agents".to_owned()
-                                            })),
-                                    ),
-                                )
-                                .child(
-                                    div()
-                                        .id("company-agents-refresh")
-                                        .px(px(10.0))
-                                        .py(px(7.0))
-                                        .rounded(px(7.0))
-                                        .bg(theme.glass_hover())
-                                        .cursor_pointer()
-                                        .on_click(refresh)
-                                        .text_size(px(11.0))
-                                        .child("Refresh"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(theme.text_muted)
-                                .child(
-                                    "Projection of the governed Company OS workforce roster. Edits \
-                                     cross the admission-checked Company OS routes and record receipts.",
-                                ),
-                        )
-                    })
-                    .child(body),
-            )
+            .child(div().max_w(px(1040.0)).mx_auto().child(body))
     }
 }
 
@@ -2906,10 +5450,12 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        EvidenceDocument, agent_hue, agent_initials, briefing_one_liner, format_budget_dollars,
-        format_bytes, is_external_url, markdown_source, native_file_url, parse_budget_dollars,
-        read_local_workspace_document, read_local_workspace_document_after_error,
-        resolve_workspace_link, source_location,
+        CompanyConnectorAccountProjection, CompanyConnectorProjection, EvidenceDocument, agent_hue,
+        agent_initials, briefing_one_liner, connector_account_needs_attention, connector_formats,
+        connector_matches_query, format_budget_dollars, format_bytes, is_external_url,
+        markdown_source, native_file_url, parse_budget_dollars, read_local_workspace_document,
+        read_local_workspace_document_after_error, resolve_workspace_link, source_location,
+        user_facing_title,
     };
 
     #[test]
@@ -2925,6 +5471,25 @@ mod tests {
             "case-insensitive"
         );
         assert!(super::preset_avatar("someone_else").is_none());
+    }
+
+    #[test]
+    fn gallery_labels_match_the_reference_roster() {
+        assert_eq!(super::gallery_display_name("AGT_BUILDER"), "Agt. Builder");
+        assert_eq!(super::gallery_display_name("berdy"), "Berdy");
+        assert_eq!(super::gallery_display_name("pushback"), "Pushback");
+    }
+
+    #[test]
+    fn machine_activity_titles_are_presented_as_readable_copy() {
+        assert_eq!(
+            user_facing_title("Company OS recorded beads_projection-reconciliation_event"),
+            "Beads projection reconciliation event"
+        );
+        assert_eq!(
+            user_facing_title("receipt: governed_workspace_write"),
+            "Governed workspace write"
+        );
     }
 
     #[test]
@@ -2987,6 +5552,66 @@ mod tests {
         let long = briefing_one_liner(&"x".repeat(400)).unwrap();
         assert_eq!(long.chars().count(), 121);
         assert!(long.ends_with('…'));
+    }
+
+    fn connector(runtime: &str) -> CompanyConnectorProjection {
+        CompanyConnectorProjection {
+            key: "github".into(),
+            label: "GitHub".into(),
+            category: "dev".into(),
+            provider_key: "github".into(),
+            auth_mode: "bearer".into(),
+            native_runtime: runtime.into(),
+            notes: "Code hosting, pull requests, and issues.".into(),
+            trigger_kinds: vec!["webhook".into()],
+            configured_connectors: 1,
+            linked_accounts: 1,
+            catalog_tools: 12,
+        }
+    }
+
+    #[test]
+    fn connector_registry_searches_identity_category_and_description() {
+        let github = connector("native_or_mcp");
+        for query in ["git", "github", "DEV", "pull request", "native"] {
+            assert!(connector_matches_query(&github, query), "query {query}");
+        }
+        assert!(!connector_matches_query(&github, "calendar"));
+    }
+
+    #[test]
+    fn connector_runtime_badges_are_truthful_and_bounded() {
+        assert_eq!(
+            connector_formats(&connector("native_or_mcp")),
+            vec!["MCP", "NATIVE"]
+        );
+        assert_eq!(
+            connector_formats(&connector("mcp_or_http")),
+            vec!["MCP", "API"]
+        );
+        assert_eq!(connector_formats(&connector("provider_api")), vec!["API"]);
+        assert_eq!(connector_formats(&connector("custom")), vec!["TOOL"]);
+    }
+
+    #[test]
+    fn connector_attention_is_derived_from_redacted_health_facts() {
+        let mut account = CompanyConnectorAccountProjection {
+            account_id: "account-1".into(),
+            provider: "github".into(),
+            account_ref: "octo".into(),
+            account_label: None,
+            connector_key: Some("github".into()),
+            status: "active".into(),
+            scopes: vec!["repo".into()],
+            has_auth_state: true,
+            token_refresh_status: Some("healthy".into()),
+            last_success_at: None,
+            last_failure_at: None,
+            last_error: None,
+        };
+        assert!(!connector_account_needs_attention(&account));
+        account.token_refresh_status = Some("needs_reconsent".into());
+        assert!(connector_account_needs_attention(&account));
     }
 
     #[test]

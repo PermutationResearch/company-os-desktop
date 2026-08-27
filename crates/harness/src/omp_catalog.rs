@@ -3,9 +3,10 @@
 //! OMP's normal models command refreshes its cache and may consult every
 //! configured provider. That is the wrong operation for a desktop picker: it
 //! can mutate user state, reach unrelated providers, and would require
-//! starting a governed run just to populate a menu. Instead we combine a
-//! small, provider-qualified subscription catalog with the read-only model
-//! metadata OMP has already cached for local servers.
+//! starting a governed run just to populate a menu. Instead we read OMP's
+//! existing cache without refreshing it. Cached Codex/Claude rows are
+//! authoritative; curated subscription rows are used only when that provider
+//! has no cache entry.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -13,9 +14,6 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use zeron_proto::{Model, ReasoningLevel};
-
-const MAX_MODELS: usize = 32;
-const MAX_LOCAL_MODELS: usize = 12;
 
 const OMP_REASONING_LEVELS: &[ReasoningLevel] = &[
     ReasoningLevel::Minimal,
@@ -72,62 +70,65 @@ impl ProviderKind {
             Self::Local(_) => "Local model",
         }
     }
-
-    fn is_local(self) -> bool {
-        matches!(self, Self::Local(_))
-    }
 }
 
-/// Return the compact OMP catalog used by the governed model picker.
-pub(crate) fn models() -> Vec<Model> {
-    let mut rows = Vec::with_capacity(MAX_MODELS);
+/// Compose OMP's exact provider-qualified catalog from independently governed
+/// model sources. OpenRouter rows are already filtered to free models by the
+/// shared discovery seam. Catalog size is a UI concern (search/grouping), not
+/// an execution-policy reason to silently discard valid models.
+pub(crate) fn models_with_openrouter(openrouter_models: Vec<Model>) -> Vec<Model> {
+    models_with_cached_rows(openrouter_models, read_cached_models())
+}
+
+fn models_with_cached_rows(
+    openrouter_models: Vec<Model>,
+    cached_models: Vec<CachedRow>,
+) -> Vec<Model> {
+    let mut rows = Vec::new();
     let mut seen = HashSet::new();
 
-    // These are provider-qualified before they reach the UI. The provider is
-    // part of the selected id and therefore also part of the Company OS run
-    // receipt; it is never inferred from an unqualified label.
-    for model in crate::codex::catalog::static_models() {
-        add_model(
-            &mut rows,
-            &mut seen,
-            qualify_static(model, ProviderKind::Codex),
-        );
-    }
-    for model in crate::claude::catalog::static_models() {
-        add_model(
-            &mut rows,
-            &mut seen,
-            qualify_static(model, ProviderKind::Claude),
-        );
+    for model in openrouter_models {
+        add_model(&mut rows, &mut seen, model);
     }
 
-    let mut local_count = 0;
-    for model in read_cached_models() {
-        if model.provider_kind.is_local() {
-            if local_count >= MAX_LOCAL_MODELS {
-                continue;
-            }
-            local_count += 1;
-        }
-        add_model(&mut rows, &mut seen, model.model);
-        if rows.len() >= MAX_MODELS - 1 {
-            break;
+    let mut cached_codex = Vec::new();
+    let mut cached_claude = Vec::new();
+    let mut cached_local = Vec::new();
+    for row in cached_models {
+        match row.provider_kind {
+            ProviderKind::Codex => cached_codex.push(row.model),
+            ProviderKind::Claude => cached_claude.push(row.model),
+            ProviderKind::Local(_) => cached_local.push(row.model),
         }
     }
 
-    rows.push(Model {
-        id: "default".into(),
-        label: "OMP default".into(),
-        description: Some("Use the model configured in Oh My Pi".into()),
-        reasoning_levels: OMP_REASONING_LEVELS.to_vec(),
-        options: Vec::new(),
-    });
+    // The provider is part of every selected id and therefore the Company OS
+    // receipt. Never union newer standalone-harness rows into an authoritative
+    // OMP cache: that would advertise models this installed OMP may not run.
+    if cached_codex.is_empty() {
+        cached_codex = crate::codex::catalog::static_models()
+            .into_iter()
+            .map(|model| qualify_static(model, ProviderKind::Codex))
+            .collect();
+    }
+    if cached_claude.is_empty() {
+        cached_claude = crate::claude::catalog::static_models()
+            .into_iter()
+            .map(|model| qualify_static(model, ProviderKind::Claude))
+            .collect();
+    }
+    for model in cached_codex
+        .into_iter()
+        .chain(cached_claude)
+        .chain(cached_local)
+    {
+        add_model(&mut rows, &mut seen, model);
+    }
     rows
 }
 
 fn add_model(rows: &mut Vec<Model>, seen: &mut HashSet<String>, model: Model) {
-    if rows.len() >= MAX_MODELS - 1 || !valid_model_id(&model.id) || !seen.insert(model.id.clone())
-    {
+    if !valid_model_id(&model.id) || !seen.insert(model.id.clone()) {
         return;
     }
     rows.push(model);
@@ -176,6 +177,7 @@ fn qualify_cached(cached: CachedModel, provider: ProviderKind) -> Option<Model> 
         description: Some(format!("Cached {} model for OMP", provider.label())),
         reasoning_levels,
         options: Vec::new(),
+        readiness: Default::default(),
     })
 }
 
@@ -322,18 +324,132 @@ mod tests {
 
     #[test]
     fn catalog_contains_provider_qualified_subscription_rows() {
-        let models = models();
+        let models = models_with_cached_rows(Vec::new(), Vec::new());
         assert!(models.iter().any(|model| {
             model.id == "openai-codex/gpt-5.5" && model.label.contains("Codex subscription")
         }));
         assert!(models.iter().any(|model| {
             model.id == "anthropic/claude-opus-5" && model.label.contains("Claude subscription")
         }));
+        assert!(models.iter().all(|model| model.id.contains('/')));
+    }
+
+    fn cached_row(provider_kind: ProviderKind, id: String) -> CachedRow {
+        CachedRow {
+            provider_kind,
+            model: Model {
+                label: format!("{id} · {}", provider_kind.label()),
+                id,
+                description: None,
+                reasoning_levels: Vec::new(),
+                options: Vec::new(),
+                readiness: Default::default(),
+            },
+        }
+    }
+
+    #[test]
+    fn catalog_does_not_truncate_any_authoritative_source() {
+        let openrouter = (0..40)
+            .map(|index| Model {
+                id: format!("openrouter/provider/free-{index}:free"),
+                label: format!("Free {index}"),
+                description: None,
+                reasoning_levels: Vec::new(),
+                options: Vec::new(),
+                readiness: Default::default(),
+            })
+            .collect::<Vec<_>>();
+        let mut cached = (0..10)
+            .map(|index| {
+                cached_row(
+                    ProviderKind::Codex,
+                    format!("openai-codex/gpt-authoritative-{index}"),
+                )
+            })
+            .collect::<Vec<_>>();
+        cached.extend((0..23).map(|index| {
+            cached_row(
+                ProviderKind::Claude,
+                format!("anthropic/claude-authoritative-{index}"),
+            )
+        }));
+
+        let models = models_with_cached_rows(openrouter, cached);
+        assert_eq!(models.len(), 40 + 10 + 23);
+        assert_eq!(
+            models
+                .iter()
+                .filter(|model| model.id.starts_with("openrouter/"))
+                .count(),
+            40
+        );
+        assert_eq!(
+            models
+                .iter()
+                .filter(|model| model.id.starts_with("openai-codex/"))
+                .count(),
+            10
+        );
+        assert_eq!(
+            models
+                .iter()
+                .filter(|model| model.id.starts_with("anthropic/"))
+                .count(),
+            23
+        );
+    }
+
+    #[test]
+    fn authoritative_cache_replaces_static_fallback_per_provider() {
+        let models = models_with_cached_rows(
+            Vec::new(),
+            vec![
+                cached_row(ProviderKind::Codex, "openai-codex/gpt-installed".into()),
+                cached_row(ProviderKind::Claude, "anthropic/claude-installed".into()),
+            ],
+        );
+
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "openai-codex/gpt-installed");
+        assert_eq!(models[1].id, "anthropic/claude-installed");
+        assert!(
+            !models
+                .iter()
+                .any(|model| model.id == "openai-codex/gpt-5.6-sol")
+        );
+        assert!(
+            !models
+                .iter()
+                .any(|model| model.id == "anthropic/claude-fable-5")
+        );
+    }
+
+    #[test]
+    fn governed_catalog_composes_exact_free_openrouter_rows_without_default_ambiguity() {
+        let models = models_with_openrouter(vec![Model {
+            id: "openrouter/stealth/ox-alpha".into(),
+            label: "Ox Alpha · OpenRouter via OMP".into(),
+            description: Some("governed free model".into()),
+            reasoning_levels: Vec::new(),
+            options: Vec::new(),
+            readiness: Default::default(),
+        }]);
+
+        assert!(models.iter().any(|model| {
+            model.id == "openrouter/stealth/ox-alpha" && model.label.contains("OpenRouter via OMP")
+        }));
         assert!(
             models
                 .iter()
-                .all(|model| model.id == "default" || model.id.contains('/'))
+                .any(|model| model.id.starts_with("openai-codex/"))
         );
+        assert!(
+            models
+                .iter()
+                .any(|model| model.id.starts_with("anthropic/"))
+        );
+        assert!(models.iter().all(|model| model.id != "default"));
     }
 
     #[test]
