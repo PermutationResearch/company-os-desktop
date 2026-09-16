@@ -2,10 +2,12 @@
 
 ## Canonical shell decision
 
-GPUiX is the sole selected customer shell. `apps/gpuix/` owns the customer
-renderer; the existing `crates/ui` raw-GPUI application is a behavior and
-backend donor during migration, not an alternate shipped UI. GPUiX and the raw
-shell pin different GPUI forks and must not share a renderer process.
+The Zeron-based native GPUI application (`apps/zeron` → `company-os-desktop`,
+rendered by `crates/ui`) is the sole customer shell. This reverses the
+2026-08-28 GPUiX decision: the port under `apps/gpuix/` is abandoned (parent
+repository ADR 0004, 2026-09-16), is excluded from every release claim and
+capability ledger, and may be deleted without a further decision. It must not
+share a renderer process with the shipped shell.
 
 The reusable engine, Company OS projections, RPC, updater, and packaging assets
 in this fork remain behind a typed process boundary. The current
@@ -72,13 +74,14 @@ capability for that run. The provider's native `Task`/subagent action remains
 refused: delegation must create a Company OS child task/run with its own scope,
 policy, approvals, memory/context, and receipts.
 
-The canonical GPUiX shell includes Outcome Radar as a first-class surface. It
+The abandoned GPUiX shell included Outcome Radar as a first-class surface. It
 renders the server-ranked, proposal-only `company_os.outcome_radar.v1` read
 model; it does not rank locally or persist business state. Starting a
 recommendation creates a canonical Company OS task, and dismissing it records a
 Company OS decision receipt through the typed desktop RPC.
 
-GPUiX also includes Trace Explorer as a first-class operator surface. Its
+The GPUiX shell also carried a Trace Explorer; the Zeron shell's equivalent is
+`crates/ui/src/company/traces.rs`. Its
 flight-recorder table, span drill-down, and chat-shaped fleet questions call
 the tenant-scoped Company OS trace-query API through typed local RPC. The Rust
 engine retains the company credentials, verifies the returned company, schema,

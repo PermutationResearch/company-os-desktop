@@ -1,6 +1,11 @@
-# Company OS GPUiX shell
+# Company OS GPUiX shell (abandoned)
 
-This is the canonical customer-shell migration target for Company OS. It uses
+> **Not the Company OS Desktop.** The Company OS Desktop is the native
+> `company-os-desktop` application built from `apps/zeron`. This GPUiX port was
+> abandoned on 2026-09-16 (parent repository ADR 0004); it is not a product
+> surface, is excluded from every release claim, and may be removed.
+
+This was a customer-shell migration experiment for Company OS. It uses
 [`@gpuix/react`](https://github.com/remorses/gpuix) to render React/TypeScript
 directly through GPUI. It does not use Electron, a browser DOM, or a WebView.
 
