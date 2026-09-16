@@ -41,10 +41,10 @@ command -v tar >/dev/null 2>&1 || { echo 'tar is required to unpack RTK' >&2; ex
 verify_sha256() {
   local expected="$1"
   local file="$2"
-  if command -v sha256sum >/dev/null 2>&1; then
-    printf '%s  %s\n' "$expected" "$file" | sha256sum --check --strict
-  elif command -v shasum >/dev/null 2>&1; then
+  if command -v shasum >/dev/null 2>&1; then
     printf '%s  %s\n' "$expected" "$file" | shasum -a 256 --check --strict
+  elif command -v sha256sum >/dev/null 2>&1; then
+    printf '%s  %s\n' "$expected" "$file" | sha256sum -c
   else
     echo 'sha256sum or shasum is required to verify RTK' >&2
     return 1
