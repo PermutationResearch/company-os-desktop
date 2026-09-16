@@ -1,5 +1,9 @@
 # Third-party notices
 
+Company OS Desktop bundles RTK 0.49.0 under Apache-2.0 for governed,
+model-facing shell-output projection. Release archives and the license are
+SHA-256 verified during packaging. Source: https://github.com/rtk-ai/rtk/releases/tag/v0.49.0
+
 Zeron bundles the following syntax-highlighting components. Their parsers and
 queries are consumed from the pinned Rust crates listed in `Cargo.lock`.
 

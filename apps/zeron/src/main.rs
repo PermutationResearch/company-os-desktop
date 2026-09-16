@@ -265,6 +265,9 @@ const COMPANY_OS_ALLOW_DEGRADED_ENV: &str = "HSM_COMPANY_OS_ALLOW_DEGRADED";
 const COMPANY_OS_AUTO_MIGRATE_ENV: &str = "HSM_COMPANY_OS_AUTO_MIGRATE";
 const COMPANY_OS_SKIP_BUILD_ENV: &str = "HSM_COMPANY_OS_SKIP_BUILD";
 const COMPANY_OS_WAIT_SECS_ENV: &str = "HSM_AGENTCHAT_WAIT_SECS";
+const COMPANY_OS_RTK_MODE_ENV: &str = "HSM_RTK_MODE";
+const COMPANY_OS_RTK_BIN_ENV: &str = "HSM_RTK_BIN";
+const COMPANY_OS_RTK_RECALL_DB_ENV: &str = "HSM_RTK_RECALL_DB";
 
 /// Owns the friendly Company OS launcher only when this desktop instance
 /// started it. A healthy stack makes the launcher exit without ownership, so
@@ -409,6 +412,23 @@ fn apply_company_os_launcher_environment(
         COMPANY_OS_WAIT_SECS_ENV,
         company_os_wait_secs_value(std::env::var_os(COMPANY_OS_WAIT_SECS_ENV)),
     );
+    command.env(
+        COMPANY_OS_RTK_MODE_ENV,
+        company_os_rtk_mode_value(std::env::var_os(COMPANY_OS_RTK_MODE_ENV)),
+    );
+    if let Some(rtk) = company_os_rtk_binary_value(
+        std::env::var_os(COMPANY_OS_RTK_BIN_ENV),
+        std::env::current_exe().ok().as_deref(),
+    ) {
+        command.env(COMPANY_OS_RTK_BIN_ENV, rtk);
+    }
+    command.env(
+        COMPANY_OS_RTK_RECALL_DB_ENV,
+        company_os_rtk_recall_db_value(
+            std::env::var_os(COMPANY_OS_RTK_RECALL_DB_ENV),
+            &dirs_data_dir(),
+        ),
+    );
     if let Some(target_dir) = company_os_runtime_target_value(
         std::env::var_os("CARGO_TARGET_DIR"),
         &dirs_data_dir(),
@@ -452,6 +472,36 @@ fn company_os_wait_secs_value(existing: Option<std::ffi::OsString>) -> std::ffi:
     // failed run just as the API became ready. Keep the wait configurable for
     // operators, but give the headed app enough time for a cold local build.
     existing.unwrap_or_else(|| std::ffi::OsString::from("600"))
+}
+
+fn company_os_rtk_mode_value(existing: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    existing.unwrap_or_else(|| std::ffi::OsString::from("auto"))
+}
+
+fn company_os_rtk_binary_value(
+    existing: Option<std::ffi::OsString>,
+    executable: Option<&std::path::Path>,
+) -> Option<std::ffi::OsString> {
+    if existing.as_ref().is_some_and(|value| !value.is_empty()) {
+        return existing;
+    }
+    let executable = executable?;
+    let executable_dir = executable.parent()?;
+    let candidates = [
+        executable_dir.parent()?.join("Resources/bin/rtk"),
+        executable_dir.parent()?.join("lib/company-os-desktop/rtk"),
+    ];
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .map(std::path::PathBuf::into_os_string)
+}
+
+fn company_os_rtk_recall_db_value(
+    existing: Option<std::ffi::OsString>,
+    data_dir: &std::path::Path,
+) -> std::ffi::OsString {
+    existing.unwrap_or_else(|| data_dir.join("rtk/recall.db").into_os_string())
 }
 
 impl Drop for CompanyOsStack {
@@ -739,7 +789,8 @@ mod log_file_tests {
 mod company_os_launcher_tests {
     use super::{
         CompanyOsStack, apply_company_os_launcher_environment, company_os_allow_degraded_value,
-        company_os_auto_migrate_value, company_os_runtime_target_value,
+        company_os_auto_migrate_value, company_os_rtk_binary_value, company_os_rtk_mode_value,
+        company_os_rtk_recall_db_value, company_os_runtime_target_value,
         company_os_skip_build_value,
         company_os_wait_secs_value, compiled_company_os_root, root_has_launcher,
     };
@@ -831,6 +882,42 @@ mod company_os_launcher_tests {
         assert_eq!(
             company_os_wait_secs_value(Some(std::ffi::OsString::from("12"))),
             std::ffi::OsString::from("12")
+        );
+    }
+
+    #[test]
+    fn desktop_launcher_uses_bundled_rtk_without_overriding_operator_configuration() {
+        let bundle = tempfile::tempdir().expect("app bundle fixture");
+        let executable = bundle.path().join("Contents/MacOS/company-os-desktop");
+        let rtk = bundle.path().join("Contents/Resources/bin/rtk");
+        std::fs::create_dir_all(executable.parent().expect("executable parent"))
+            .expect("macos directory");
+        std::fs::create_dir_all(rtk.parent().expect("rtk parent"))
+            .expect("resources bin directory");
+        std::fs::write(&rtk, b"rtk fixture").expect("rtk fixture");
+
+        assert_eq!(
+            company_os_rtk_binary_value(None, Some(&executable)),
+            Some(rtk.into_os_string())
+        );
+        assert_eq!(
+            company_os_rtk_binary_value(
+                Some(std::ffi::OsString::from("/operator/rtk")),
+                Some(&executable),
+            ),
+            Some(std::ffi::OsString::from("/operator/rtk"))
+        );
+        assert_eq!(
+            company_os_rtk_mode_value(None),
+            std::ffi::OsString::from("auto")
+        );
+        assert_eq!(
+            company_os_rtk_mode_value(Some(std::ffi::OsString::from("disabled"))),
+            std::ffi::OsString::from("disabled")
+        );
+        assert_eq!(
+            company_os_rtk_recall_db_value(None, std::path::Path::new("/private/data")),
+            std::ffi::OsString::from("/private/data/rtk/recall.db")
         );
     }
 

@@ -29,6 +29,9 @@ rm -rf "$APP" "$DMG" "$APP_TARBALL"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 install -m 755 "$TARGET_DIR/release/company-os-desktop" "$APP/Contents/MacOS/company-os-desktop"
 printf '%s\n' "$ROOT/../.." >"$APP/Contents/Resources/hsmii-home"
+"$ROOT/scripts/fetch-rtk.sh" \
+  "$APP/Contents/Resources/bin/rtk" \
+  "$APP/Contents/Resources/licenses/rtk/LICENSE"
 sed "s/__VERSION__/$VERSION/" "$ROOT/dist/macos/Info.plist" >"$APP/Contents/Info.plist"
 
 # Icon: iconset from the pre-masked macOS icon (squircle + margins + shadow
