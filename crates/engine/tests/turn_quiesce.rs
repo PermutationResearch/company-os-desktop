@@ -96,6 +96,7 @@ fn text(t: &str) -> AgentEvent {
 struct FeedHarness {
     main_prompt: String,
     feed: Mutex<Option<mpsc::UnboundedReceiver<AgentEvent>>>,
+    authoritative_prompt_end: bool,
 }
 
 #[async_trait]
@@ -105,6 +106,9 @@ impl Harness for FeedHarness {
     }
     fn display_name(&self) -> &str {
         "Feed"
+    }
+    fn authoritative_prompt_end(&self) -> bool {
+        self.authoritative_prompt_end
     }
     fn supports_steering(&self) -> bool {
         true
@@ -179,12 +183,17 @@ struct Rig {
 }
 
 fn assemble(main_prompt: &str) -> Rig {
+    assemble_with_prompt_authority(main_prompt, false)
+}
+
+fn assemble_with_prompt_authority(main_prompt: &str, authoritative_prompt_end: bool) -> Rig {
     init_quiesce_env();
     let (feed, rx) = mpsc::unbounded_channel();
     let registry = HarnessRegistry::new();
     registry.register(Arc::new(FeedHarness {
         main_prompt: main_prompt.into(),
         feed: Mutex::new(Some(rx)),
+        authoritative_prompt_end,
     }));
     let dir = tempfile::tempdir().unwrap();
     let core = EngineCore::assemble(dir.path(), Arc::new(registry), HarnessId::Mock, None)
@@ -194,6 +203,39 @@ fn assemble(main_prompt: &str) -> Rig {
         feed,
         _dir: dir,
     }
+}
+
+#[tokio::test]
+async fn authoritative_prompt_does_not_quiesce_during_model_silence() {
+    let rig = assemble_with_prompt_authority("think carefully", true);
+    rig.core
+        .sessions
+        .dispatch(CHAT, HarnessId::Mock, run_request("think carefully"), None)
+        .await
+        .expect("dispatch");
+    rig.feed.send(session_started()).unwrap();
+    rig.feed.send(text("Still reasoning.")).unwrap();
+    wait_for(
+        || status(&rig.core) == Some(SessionStatus::Working),
+        "authoritative prompt starts Working",
+    )
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(QUIESCE_MS * 3)).await;
+    assert_eq!(
+        status(&rig.core),
+        Some(SessionStatus::Working),
+        "prompted ACP-like turn must await its authoritative completion"
+    );
+
+    rig.feed.send(text("Finished after silence.")).unwrap();
+    rig.feed.send(done(DoneStatus::Completed)).unwrap();
+    wait_for(
+        || status(&rig.core) == Some(SessionStatus::Idle),
+        "authoritative Done parks the turn",
+    )
+    .await;
+    rig.core.sessions.shutdown().await;
 }
 
 fn status(core: &EngineCore) -> Option<SessionStatus> {

@@ -12,19 +12,34 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use company_os_viewport::{
     ActivityProjection, COMPANY_AGENTS_SCHEMA, COMPANY_CONNECTORS_SCHEMA, COMPANY_EVIDENCE_SCHEMA,
-    COMPANY_HOME_SCHEMA, COMPANY_SKILLS_SCHEMA, COMPANY_WORKFLOW_DASHBOARD_SCHEMA,
-    CompanyAgentProjection, CompanyAgentsProjection, CompanyConnectorAccountProjection,
-    CompanyConnectorProjection, CompanyConnectorsProjection, CompanyHomeProjection,
-    CompanySkillProjection, CompanySkillsProjection, CompanyWorkflowDashboardProjection,
-    EvidenceFileProjection, FollowUpProjection, GoalProjection, TaskSessionProjection,
-    WORKSPACE_EDIT_RECEIPT_SCHEMA, WORKSPACE_FILE_SCHEMA, WorkspaceEditReceiptProjection,
-    WorkspaceFileProjection, project_activity, project_follow_up, sanitize_public_text,
+    COMPANY_HOME_SCHEMA, COMPANY_PULSE_SCHEMA, COMPANY_SKILLS_SCHEMA,
+    COMPANY_WORKFLOW_DASHBOARD_SCHEMA, CompanyAgentProjection, CompanyAgentsProjection,
+    CompanyConnectorAccountProjection, CompanyConnectorProjection, CompanyConnectorsProjection,
+    CompanyHomeProjection, CompanyPulseProjection, CompanySkillProjection, CompanySkillsProjection,
+    CompanyWorkflowDashboardProjection, EvidenceFileProjection, FollowUpProjection, GoalProjection,
+    TaskSessionProjection, WORKSPACE_EDIT_RECEIPT_SCHEMA, WORKSPACE_FILE_SCHEMA,
+    WorkspaceEditReceiptProjection, WorkspaceFileProjection, project_activity, project_follow_up,
+    redact_json, sanitize_public_text,
 };
 use futures::{StreamExt, stream::BoxStream};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use zeron_harness::company_auth::CompanyOsBinding;
 use zeron_rpc::{RpcError, RpcReply, RpcService, methods};
+
+mod agent_adaptation;
+mod agent_builder;
+mod beads;
+mod connector_sign_in;
+mod desktop_control;
+mod records;
+mod recurring_overrides;
+
+#[cfg(test)]
+mod connector_sign_in_tests;
+#[cfg(test)]
+mod executor_connect_tests;
 
 const PRINCIPAL_TOKEN_HEADER: &str = "x-hsm-principal-token";
 
@@ -80,6 +95,13 @@ struct ReadWorkspaceParams {
     path: String,
 }
 
+#[derive(Debug, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ListWorkspaceParams {
+    #[serde(default)]
+    path: String,
+}
+
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReadEvidenceParams {
@@ -104,6 +126,154 @@ struct ActivityParams {
     limit: Option<usize>,
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecutorConnectUrlParams {
+    /// Executor's provider/source namespace, for example `google_gmail` or
+    /// `google_drive`. This is a namespace, never a credential or URL.
+    namespace: String,
+    /// The current Executor browser integration slug. Company OS verifies it
+    /// against the namespace before returning a loopback URL.
+    #[serde(default)]
+    integration_slug: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+/// Registers one MCP server in the company connector catalog.
+///
+/// `credentialRef` names an environment variable in the Company OS runtime;
+/// the desktop never sees, sends, or stores the value behind that name.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddConnectorParams {
+    connector_key: String,
+    label: String,
+    /// A streamable-HTTP endpoint. Mutually exclusive with `command`.
+    #[serde(default)]
+    endpoint_url: Option<String>,
+    /// A local MCP server to spawn over stdio — no listening port. Mutually
+    /// exclusive with `endpointUrl`.
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    /// Environment variable NAMES to forward into the spawned child.
+    #[serde(default)]
+    env_refs: Option<Vec<String>>,
+    /// The MCP revision this server speaks, e.g. `2024-11-05`. Omitted means
+    /// the runtime default.
+    #[serde(default)]
+    protocol_version: Option<String>,
+    #[serde(default)]
+    auth_mode: Option<String>,
+    #[serde(default)]
+    auth_header: Option<String>,
+    #[serde(default)]
+    credential_ref: Option<String>,
+    #[serde(default)]
+    executor_namespace: Option<String>,
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
+    #[serde(default)]
+    notes: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchMcpDirectoryParams {
+    #[serde(default)]
+    query: Option<String>,
+}
+
+/// Installs a published server by its registry identifier. Where it connects
+/// is resolved by Company OS from the directory, never sent from here.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallMcpConnectorParams {
+    registry_name: String,
+    #[serde(default)]
+    connector_key: Option<String>,
+    #[serde(default)]
+    credential_ref: Option<String>,
+    #[serde(default)]
+    protocol_version: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrustMcpConnectorParams {
+    connector_key: String,
+    source_digest: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectorLifecycleParams {
+    connector_key: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscoverMcpToolsParams {
+    connector_key: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PromoteMcpToolParams {
+    connector_key: String,
+    tool_name: String,
+    /// `promoted`, `blocked`, or `unvetted`.
+    governance_state: String,
+    #[serde(default)]
+    effect_class: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecutorSyncParams {
+    /// Only this Executor namespace is imported into the Company OS catalog.
+    namespace: String,
+    /// Tool catalog import is enabled by default so the fresh connection is
+    /// immediately usable by governed agent effects.
+    #[serde(default = "default_executor_sync_tools")]
+    sync_tools: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecutorConnectionsParams {
+    integration: String,
+}
+
+fn default_executor_sync_tools() -> bool {
+    true
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EnqueueCompanyChatParams {
+    /// Company OS thread identity. Omit on the first enqueue to let Company
+    /// OS create the durable thread and return its UUID.
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default = "default_chat_input_kind")]
+    input_kind: String,
+    content: String,
+    idempotency_key: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ObtainCompanyChatParams {
+    thread_id: String,
+}
+
+fn default_chat_input_kind() -> String {
+    "user".to_owned()
+}
+
 #[derive(Debug, serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct HomeParams {
@@ -111,6 +281,43 @@ struct HomeParams {
     /// by transcript follow-ups so activity does not cross session boundaries.
     #[serde(default)]
     chat_id: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PulseParams {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TraceQueryParams {
+    statement: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunEvidenceParams {
+    run_id: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunDiffParams {
+    run_id: String,
+    from_frame_id: String,
+    to_frame_id: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunOperationPreviewParams {
+    run_id: String,
+    frame_id: String,
+    operation: String,
 }
 
 #[derive(Debug, serde::Deserialize, Default)]
@@ -256,6 +463,15 @@ struct FollowUpParams {
     title: String,
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PulseDecisionParams {
+    opportunity_id: String,
+    decision: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
 #[derive(Clone)]
 struct CompanySurfacesClient {
     config: CompanySurfacesConfig,
@@ -265,6 +481,7 @@ struct CompanySurfacesClient {
 impl CompanySurfacesClient {
     fn new(config: CompanySurfacesConfig) -> Self {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(15))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -276,6 +493,18 @@ impl CompanySurfacesClient {
             "{}/api/company/companies/{}/{}",
             self.config.api_base.trim_end_matches('/'),
             self.config.company_id,
+            suffix.trim_start_matches('/')
+        )
+    }
+
+    /// URL for an authenticated Company OS route that is not scoped beneath a
+    /// company path. Executor's connect-url broker is global because it only
+    /// returns a loopback browser handoff; the subsequent sync is company
+    /// scoped through [`Self::url`].
+    fn global_url(&self, suffix: &str) -> String {
+        format!(
+            "{}/api/company/{}",
+            self.config.api_base.trim_end_matches('/'),
             suffix.trim_start_matches('/')
         )
     }
@@ -315,6 +544,350 @@ impl CompanySurfacesClient {
         serde_json::from_str(&body).map_err(|error| format!("invalid Company OS JSON: {error}"))
     }
 
+    async fn query_traces(&self, params: &TraceQueryParams) -> Result<Value, String> {
+        let statement = params.statement.trim();
+        if statement.is_empty() {
+            return Err("trace statement is required".to_owned());
+        }
+        if statement.chars().count() > 4_000 {
+            return Err("trace statement exceeds the 4000-character limit".to_owned());
+        }
+        if statement.contains(';') || statement.chars().any(char::is_control) {
+            return Err("trace statement must be one single-line PPL pipeline".to_owned());
+        }
+        let normalized_source: String = statement
+            .split('|')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .filter(|character| !character.is_ascii_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if normalized_source != "source=otel-v1-apm-span-*" {
+            return Err("trace statement must start with source=otel-v1-apm-span-*".to_owned());
+        }
+
+        let response = self
+            .auth(
+                self.http
+                    .post(self.url("traces/query"))
+                    .header("content-type", "application/json")
+                    .json(&serde_json::json!({
+                        "statement": statement,
+                        "limit": params.limit.unwrap_or(100).clamp(1, 200),
+                    })),
+            )
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        let body = response.text().await.map_err(|error| error.to_string())?;
+        let value: Value = serde_json::from_str(&body)
+            .map_err(|error| format!("invalid Company OS trace JSON: {error}"))?;
+        if !status.is_success() {
+            let detail = value
+                .get("error")
+                .and_then(Value::as_str)
+                .map(sanitize_public_text)
+                .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+            return Err(format!("Company OS trace query failed: {detail}"));
+        }
+        public_trace_query_projection(&value, &self.config.company_id)
+    }
+
+    async fn read_run_story(&self, params: &RunEvidenceParams) -> Result<Value, String> {
+        let run_id = parse_debug_uuid(&params.run_id, "run id")?;
+        let value = self.get(&format!("agent-runs/{run_id}/story")).await?;
+        public_run_debug_projection(
+            value,
+            &self.config.company_id,
+            &run_id.to_string(),
+            "run_story",
+            "hsm.company_os.run_story.v1",
+        )
+    }
+
+    async fn read_run_timeline(&self, params: &RunEvidenceParams) -> Result<Value, String> {
+        let run_id = parse_debug_uuid(&params.run_id, "run id")?;
+        let value = self
+            .get(&format!("agent-runs/{run_id}/workflow-frames/timeline"))
+            .await?;
+        public_run_debug_projection(
+            value,
+            &self.config.company_id,
+            &run_id.to_string(),
+            "timeline",
+            "hsm.company_os.workflow_frame_timeline.v1",
+        )
+    }
+
+    async fn read_run_diff(&self, params: &RunDiffParams) -> Result<Value, String> {
+        let run_id = parse_debug_uuid(&params.run_id, "run id")?;
+        let from_frame_id = parse_debug_uuid(&params.from_frame_id, "from frame id")?;
+        let to_frame_id = parse_debug_uuid(&params.to_frame_id, "to frame id")?;
+        if from_frame_id == to_frame_id {
+            return Err("frame diff requires two distinct frame ids".into());
+        }
+        let value = self
+            .get(&format!(
+                "agent-runs/{run_id}/workflow-frames/diff?from_frame_id={from_frame_id}&to_frame_id={to_frame_id}"
+            ))
+            .await?;
+        public_run_debug_projection(
+            value,
+            &self.config.company_id,
+            &run_id.to_string(),
+            "diff",
+            "hsm.company_os.workflow_frame_diff.v1",
+        )
+    }
+
+    async fn preview_run_operation(
+        &self,
+        params: &RunOperationPreviewParams,
+    ) -> Result<Value, String> {
+        let run_id = parse_debug_uuid(&params.run_id, "run id")?;
+        let frame_id = parse_debug_uuid(&params.frame_id, "frame id")?;
+        let operation = params.operation.trim().to_ascii_lowercase();
+        if !matches!(operation.as_str(), "rewind" | "fork" | "replay") {
+            return Err("operation must be rewind, fork, or replay".into());
+        }
+        let value = self
+            .get(&format!(
+                "agent-runs/{run_id}/workflow-frames/{frame_id}/operations/preview?operation={operation}"
+            ))
+            .await?;
+        public_run_debug_projection(
+            value,
+            &self.config.company_id,
+            &run_id.to_string(),
+            "operation_preview",
+            "hsm.company_os.workflow_frame_operation_preview.v1",
+        )
+    }
+
+    async fn watch_traces(&self) -> Result<BoxStream<'static, Value>, String> {
+        // The ordinary projection client has a 15-second whole-request
+        // timeout. A live SSE response intentionally stays open, so retain a
+        // bounded connect timeout without applying a body deadline.
+        let stream_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let response = self
+            .auth(
+                stream_http
+                    .get(self.url("traces/stream"))
+                    .header("accept", "text/event-stream"),
+            )
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!(
+                "Company OS trace stream returned HTTP {}",
+                status.as_u16()
+            ));
+        }
+        if !response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/event-stream"))
+        {
+            return Err("Company OS trace stream returned an unsupported content type".into());
+        }
+
+        let expected_company_id = self.config.company_id.clone();
+        let bytes = response.bytes_stream().boxed();
+        Ok(futures::stream::unfold(
+            (bytes, Vec::<u8>::new(), VecDeque::<Value>::new(), false),
+            move |(mut bytes, mut buffer, mut pending, mut stopped)| {
+                let expected_company_id = expected_company_id.clone();
+                async move {
+                    loop {
+                        if let Some(value) = pending.pop_front() {
+                            return Some((value, (bytes, buffer, pending, stopped)));
+                        }
+                        if stopped {
+                            return None;
+                        }
+                        match bytes.next().await {
+                            Some(Ok(chunk)) => {
+                                if buffer.len().saturating_add(chunk.len()) > 64 * 1024 {
+                                    stopped = true;
+                                    pending.push_back(trace_stream_error(
+                                        &expected_company_id,
+                                        "trace_stream_frame_too_large",
+                                    ));
+                                    continue;
+                                }
+                                buffer.extend_from_slice(&chunk);
+                                while let Some(boundary) =
+                                    buffer.windows(2).position(|window| window == b"\n\n")
+                                {
+                                    let block: Vec<u8> = buffer.drain(..boundary).collect();
+                                    buffer.drain(..2);
+                                    let block_text = String::from_utf8_lossy(&block);
+                                    let data = block_text
+                                        .lines()
+                                        .filter_map(|line| line.strip_prefix("data:"))
+                                        .map(str::trim_start)
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    if data.is_empty() {
+                                        continue;
+                                    }
+                                    let projected = serde_json::from_str::<Value>(&data)
+                                        .map_err(|_| "trace_stream_invalid_json".to_owned())
+                                        .and_then(|value| {
+                                            public_trace_stream_projection(
+                                                &value,
+                                                &expected_company_id,
+                                            )
+                                        });
+                                    match projected {
+                                        Ok(value) => pending.push_back(value),
+                                        Err(_) => {
+                                            stopped = true;
+                                            pending.push_back(trace_stream_error(
+                                                &expected_company_id,
+                                                "trace_stream_invalid_event",
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Some(Err(_)) => {
+                                stopped = true;
+                                pending.push_back(trace_stream_error(
+                                    &expected_company_id,
+                                    "trace_stream_transport_failed",
+                                ));
+                            }
+                            None => {
+                                stopped = true;
+                                pending.push_back(trace_stream_error(
+                                    &expected_company_id,
+                                    "trace_stream_closed",
+                                ));
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        .boxed())
+    }
+
+    async fn enqueue_company_chat(
+        &self,
+        params: &EnqueueCompanyChatParams,
+    ) -> Result<Value, String> {
+        validate_chat_input_kind(&params.input_kind)?;
+        validate_chat_content(&params.content)?;
+        validate_idempotency_key(&params.idempotency_key)?;
+        let thread_id = match params.thread_id.as_deref() {
+            Some(value) => Some(parse_company_chat_thread_id(value)?),
+            None => None,
+        };
+        let mut payload = serde_json::json!({
+            "operation": "enqueue",
+            "message": params.content.trim(),
+            "input_kind": params.input_kind.trim(),
+            "idempotency_key": params.idempotency_key.trim(),
+        });
+        if let Some(thread_id) = thread_id {
+            payload["thread_id"] = serde_json::json!(thread_id.to_string());
+        }
+        let value = self
+            .post_agent_chat(payload)
+            .await
+            .map_err(|error| format!("Company OS AgentChat enqueue failed: {error}"))?;
+        let returned_thread_id = value
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Company OS enqueue returned no thread id".to_owned())?;
+        parse_company_chat_thread_id(returned_thread_id)?;
+        let input_id = value
+            .get("input_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Company OS enqueue returned no input id".to_owned())?;
+        Ok(serde_json::json!({
+            "operation": "enqueue",
+            "threadId": returned_thread_id,
+            "inputId": input_id,
+            "idempotentNoop": value
+                .get("idempotent_noop")
+                .or_else(|| value.get("idempotentNoop"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }))
+    }
+
+    async fn obtain_company_chat(&self, params: &ObtainCompanyChatParams) -> Result<Value, String> {
+        let thread_id = parse_company_chat_thread_id(&params.thread_id)?;
+        let value = self
+            .post_agent_chat(serde_json::json!({
+                "operation": "obtain",
+                "thread_id": thread_id.to_string(),
+            }))
+            .await
+            .map_err(|error| format!("Company OS AgentChat obtain failed: {error}"))?;
+        let reply = value
+            .get("reply")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Company OS obtain returned no reply".to_owned())?;
+        Ok(serde_json::json!({
+            "operation": "obtain",
+            "threadId": thread_id.to_string(),
+            "obtainedInputCount": value
+                .get("obtained_input_count")
+                .or_else(|| value.get("obtainedInputCount"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            "reply": sanitize_public_text(reply),
+        }))
+    }
+
+    async fn post_agent_chat(&self, payload: Value) -> Result<Value, String> {
+        // Model-backed obtain calls routinely outlive the 15-second projection
+        // deadline. Keep redirects disabled, but give the governed AgentChat
+        // runtime enough time to return its authoritative response.
+        let chat_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(180))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let response = self
+            .auth(
+                chat_http
+                    .post(self.url("agent-chat"))
+                    .header("content-type", "application/json")
+                    .json(&payload),
+            )
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        let body = response.text().await.map_err(|error| error.to_string())?;
+        let value: Value = serde_json::from_str(&body)
+            .map_err(|error| format!("invalid Company OS AgentChat JSON: {error}"))?;
+        if !status.is_success() {
+            let detail = value
+                .get("error")
+                .and_then(Value::as_str)
+                .map(sanitize_public_text)
+                .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+            return Err(detail);
+        }
+        Ok(value)
+    }
+
     async fn read_workspace(
         &self,
         params: &ReadWorkspaceParams,
@@ -351,6 +924,14 @@ impl CompanySurfacesClient {
                 })
                 .unwrap_or_default(),
         })
+    }
+
+    async fn list_workspace(&self, params: &ListWorkspaceParams) -> Result<Value, String> {
+        let path = validate_relative_workspace_path(&params.path)?;
+        let value = self
+            .get(&format!("workspace/list?path={}", urlencoding(&path)))
+            .await?;
+        public_workspace_listing_projection(&value, &self.config.company_id)
     }
 
     async fn read_evidence(
@@ -525,6 +1106,67 @@ impl CompanySurfacesClient {
         }))
     }
 
+    async fn decide_pulse(&self, params: &PulseDecisionParams) -> Result<Value, String> {
+        let opportunity_id = params.opportunity_id.trim();
+        let decision = params.decision.trim().to_ascii_lowercase();
+        if opportunity_id.is_empty() {
+            return Err("Pulse opportunity id is required".to_owned());
+        }
+        if !matches!(decision.as_str(), "accept" | "dismiss") {
+            return Err("Pulse decision must be accept or dismiss".to_owned());
+        }
+        if params.note.as_deref().unwrap_or_default().chars().count() > 1000 {
+            return Err("Pulse decision note is too long".to_owned());
+        }
+
+        let response = self
+            .auth(
+                self.http
+                    .post(self.url(&format!(
+                        "intelligence/outcome-radar/{}/decision",
+                        urlencoding(opportunity_id)
+                    )))
+                    .header("content-type", "application/json")
+                    .json(&serde_json::json!({
+                        "decision": decision,
+                        "note": params.note.as_deref().unwrap_or_default()
+                    })),
+            )
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        let body = response.text().await.map_err(|error| error.to_string())?;
+        let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        if !status.is_success() {
+            let detail = value
+                .get("error")
+                .and_then(Value::as_str)
+                .map(sanitize_public_text)
+                .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+            return Err(format!("Pulse decision failed: {detail}"));
+        }
+        let task_id = value
+            .get("task_id")
+            .or_else(|| value.get("taskId"))
+            .and_then(Value::as_str)
+            .map(sanitize_public_text);
+        if decision == "accept" && task_id.is_none() {
+            return Err("Pulse acceptance returned no task id".to_owned());
+        }
+        Ok(serde_json::json!({
+            "decision": decision,
+            "opportunityId": opportunity_id,
+            "taskId": task_id,
+            "receiptId": value
+                .get("decision_receipt_id")
+                .or_else(|| value.get("decisionReceiptId"))
+                .and_then(Value::as_str)
+                .map(sanitize_public_text)
+                .unwrap_or_else(|| "recorded".to_owned())
+        }))
+    }
+
     async fn home(&self, params: &HomeParams) -> Result<CompanyHomeProjection, String> {
         let goals = self.get("goals").await?;
         let tasks = self.get("tasks?limit=100").await?;
@@ -546,6 +1188,61 @@ impl CompanySurfacesClient {
             activity: activity_rows,
             memory: None,
         })
+    }
+
+    async fn pulse(&self, params: &PulseParams) -> Result<CompanyPulseProjection, String> {
+        let limit = params.limit.unwrap_or(6).clamp(1, 12);
+        let value = self
+            .get(&format!("intelligence/outcome-radar?limit={limit}"))
+            .await?;
+        let mut pulse: CompanyPulseProjection = serde_json::from_value(value)
+            .map_err(|error| format!("invalid Company OS Pulse JSON: {error}"))?;
+        if pulse.schema != COMPANY_PULSE_SCHEMA {
+            return Err(format!(
+                "unsupported Company OS Pulse schema: {}",
+                pulse.schema
+            ));
+        }
+        if pulse.company_id != self.config.company_id {
+            return Err("Company OS Pulse belongs to a different company".to_owned());
+        }
+        for opportunity in &mut pulse.opportunities {
+            opportunity.id = sanitize_public_text(&opportunity.id);
+            opportunity.kind = sanitize_public_text(&opportunity.kind);
+            opportunity.title = sanitize_public_text(&opportunity.title);
+            opportunity.summary = sanitize_public_text(&opportunity.summary);
+            opportunity.source = sanitize_public_text(&opportunity.source);
+            opportunity.next_action = sanitize_public_text(&opportunity.next_action);
+            opportunity.owner_persona = opportunity
+                .owner_persona
+                .as_deref()
+                .map(sanitize_public_text);
+            opportunity.evidence_refs = opportunity
+                .evidence_refs
+                .iter()
+                .map(|evidence| sanitize_public_text(evidence))
+                .collect();
+            for factor in [
+                &mut opportunity.ranking_factors.impact,
+                &mut opportunity.ranking_factors.urgency,
+                &mut opportunity.ranking_factors.confidence,
+                &mut opportunity.ranking_factors.effort,
+                &mut opportunity.ranking_factors.risk,
+            ] {
+                *factor = if factor.is_finite() {
+                    factor.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+        }
+        pulse.summary.source_families = pulse
+            .summary
+            .source_families
+            .iter()
+            .map(|source| sanitize_public_text(source))
+            .collect();
+        Ok(pulse)
     }
 
     async fn agents(&self, params: &AgentsParams) -> Result<CompanyAgentsProjection, String> {
@@ -589,6 +1286,185 @@ impl CompanySurfacesClient {
                 .and_then(Value::as_str)
                 .is_some_and(|value| !value.trim().is_empty()),
         })
+    }
+
+    async fn executor_connect_url(
+        &self,
+        params: &ExecutorConnectUrlParams,
+    ) -> Result<Value, String> {
+        let namespace = validate_executor_namespace(&params.namespace)?;
+        let mut suffix = format!(
+            "connectors/executor/connect-url?namespace={}",
+            urlencoding(namespace)
+        );
+        if let Some(integration_slug) = params
+            .integration_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let integration_slug = validate_executor_namespace(integration_slug)?;
+            suffix.push_str("&integration_slug=");
+            suffix.push_str(&urlencoding(integration_slug));
+        }
+        if let Some(display_name) = params
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let display_name = validate_executor_display_name(display_name)?;
+            suffix.push_str("&display_name=");
+            suffix.push_str(&urlencoding(display_name));
+        }
+
+        let value = self
+            .auth(self.http.get(self.global_url(&suffix)))
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        let status = value.status();
+        let body = value.text().await.map_err(|error| error.to_string())?;
+        if !status.is_success() {
+            return Err(format!("Company OS returned HTTP {}", status.as_u16()));
+        }
+        let value: Value = serde_json::from_str(&body)
+            .map_err(|error| format!("invalid Company OS Executor JSON: {error}"))?;
+        let connect_url = value
+            .get("connect_url")
+            .or_else(|| value.get("connectUrl"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Company OS returned no Executor connect URL".to_owned())?;
+        let connect_url = validate_executor_browser_url(connect_url)?;
+        let executor_url = value
+            .get("executor_url")
+            .or_else(|| value.get("executorUrl"))
+            .and_then(Value::as_str)
+            .map(validate_executor_browser_url)
+            .transpose()?
+            .unwrap_or_else(|| executor_origin(&connect_url));
+        if executor_origin(&connect_url) != executor_url {
+            return Err("Company OS returned a connect URL for a different Executor origin".into());
+        }
+
+        let browser_url = reqwest::Url::parse(&connect_url).map_err(|_| "invalid Executor URL")?;
+        if browser_url.path() == "/"
+            && browser_url
+                .query_pairs()
+                .all(|(key, _)| matches!(key.as_ref(), "namespace" | "display_name"))
+        {
+            // Probe only the public landing page, without company credentials
+            // or the handoff query. Legacy one-time handoff routes are never
+            // consumed here, and redirects remain the browser's responsibility.
+            let browser_http = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(3))
+                .build()
+                .map_err(|_| "executor_browser_setup_unavailable")?;
+            let response = browser_http
+                .get(format!("{executor_url}/"))
+                .send()
+                .await
+                .map_err(|_| "executor_browser_setup_unavailable")?;
+            if matches!(response.status().as_u16(), 404 | 410)
+                || response.status().is_server_error()
+            {
+                return Err("executor_browser_setup_unavailable".into());
+            }
+        }
+
+        let mut handoff = serde_json::json!({
+            "namespace": namespace,
+            "displayName": params
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(sanitize_public_text),
+            "connectUrl": connect_url,
+            "executorUrl": executor_url,
+        });
+        // The current endpoint only prepares browser navigation. Older servers
+        // may include a baseline, but its absence says nothing about accounts.
+        if let Some(count) = value
+            .get("connection_count")
+            .or_else(|| value.get("connectionCount"))
+            .and_then(Value::as_u64)
+        {
+            handoff["connectionCount"] = count.into();
+        }
+        Ok(handoff)
+    }
+
+    async fn executor_connections(
+        &self,
+        params: &ExecutorConnectionsParams,
+    ) -> Result<Value, String> {
+        let integration = validate_executor_namespace(&params.integration)?;
+        let suffix = format!(
+            "connectors/executor/connections?integration={}",
+            urlencoding(integration)
+        );
+        let response = self
+            .auth(self.http.get(self.global_url(&suffix)))
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        let body = response.text().await.map_err(|error| error.to_string())?;
+        if !status.is_success() {
+            return Err(format!("Company OS returned HTTP {}", status.as_u16()));
+        }
+        let value: Value = serde_json::from_str(&body)
+            .map_err(|error| format!("invalid Company OS Executor JSON: {error}"))?;
+        let returned_integration = value
+            .get("integration")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Company OS returned no Executor integration".to_owned())?;
+        if returned_integration != integration {
+            return Err("Company OS returned a different Executor integration".to_owned());
+        }
+        let connection_count = value
+            .get("connection_count")
+            .or_else(|| value.get("connectionCount"))
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "Company OS returned no Executor connection count".to_owned())?;
+        Ok(serde_json::json!({
+            "integration": integration,
+            "connectionCount": connection_count,
+        }))
+    }
+
+    async fn sync_executor_connector(&self, params: &ExecutorSyncParams) -> Result<Value, String> {
+        let namespace = validate_executor_namespace(&params.namespace)?;
+        let response = self
+            .auth(
+                self.http
+                    .post(self.url("connectors/executor/sync"))
+                    .header("content-type", "application/json")
+                    .json(&serde_json::json!({
+                        "sync_tools": params.sync_tools,
+                        "namespaces": [namespace],
+                    })),
+            )
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        let text = response.text().await.map_err(|error| error.to_string())?;
+        if let Some(failure) = mutation_failure(status, &text) {
+            return Err(format!("Executor connection sync failed: {failure}"));
+        }
+        let sync_value: Value = serde_json::from_str(&text)
+            .map_err(|error| format!("invalid Company OS Executor sync JSON: {error}"))?;
+        let projection = self.connectors().await?;
+
+        Ok(serde_json::json!({
+            "synced": true,
+            "namespace": namespace,
+            "sync": public_executor_sync_summary(&sync_value),
+            "projection": projection,
+        }))
     }
 
     async fn workflows(
@@ -811,6 +1687,328 @@ impl CompanySurfacesClient {
         Ok(serde_json::json!({ "deleted": true, "agentId": agent_id.to_string() }))
     }
 
+    async fn mcp_registry(&self) -> Result<Value, String> {
+        self.get("connectors/registry").await
+    }
+
+    async fn add_connector(&self, params: &AddConnectorParams) -> Result<Value, String> {
+        let connector_key = validate_connector_key(&params.connector_key)?;
+        let label = sanitize_public_text(params.label.trim());
+        if label.is_empty() {
+            return Err("label is required".to_owned());
+        }
+        let endpoint_url = params
+            .endpoint_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let command = params
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let (transport, endpoint_url, command) = match (endpoint_url, command) {
+            (Some(_), Some(_)) => {
+                return Err("give either an endpoint URL or a stdio command, not both".to_owned());
+            }
+            (None, None) => return Err("an endpoint URL or a stdio command is required".to_owned()),
+            (Some(url), None) => ("http", Some(validate_mcp_endpoint(url)?), None),
+            (None, Some(cmd)) => ("stdio", None, Some(validate_stdio_command(cmd)?)),
+        };
+        let auth_mode = params
+            .auth_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("none")
+            .to_ascii_lowercase();
+        if !matches!(auth_mode.as_str(), "none" | "bearer" | "api_key" | "oauth2") {
+            return Err("authMode must be none, bearer, api_key, or oauth2".to_owned());
+        }
+        let credential_ref = params
+            .credential_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(validate_credential_ref)
+            .transpose()?;
+        let executor_namespace = params
+            .executor_namespace
+            .as_deref()
+            .map(validate_executor_namespace)
+            .transpose()?;
+        if matches!(auth_mode.as_str(), "bearer" | "api_key") && credential_ref.is_none() {
+            return Err("a credential reference is required for bearer or api_key auth".to_owned());
+        }
+        if auth_mode == "oauth2" && executor_namespace.is_none() {
+            return Err("oauth2 requires an Executor namespace".to_owned());
+        }
+
+        let mut body = serde_json::Map::new();
+        body.insert("connector_key".into(), Value::String(connector_key));
+        body.insert("label".into(), Value::String(label));
+        body.insert("transport".into(), Value::String(transport.to_owned()));
+        if let Some(endpoint_url) = endpoint_url {
+            body.insert("endpoint_url".into(), Value::String(endpoint_url));
+        }
+        if let Some(command) = command {
+            body.insert("command".into(), Value::String(command));
+            let args: Vec<Value> = params
+                .args
+                .as_ref()
+                .map(|args| {
+                    args.iter()
+                        .map(|arg| arg.trim())
+                        .filter(|arg| !arg.is_empty())
+                        .map(|arg| Value::String(arg.to_owned()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            body.insert("args".into(), Value::Array(args));
+            let mut env_refs = Vec::new();
+            for reference in params.env_refs.iter().flatten() {
+                env_refs.push(Value::String(validate_credential_ref(reference)?));
+            }
+            body.insert("env_refs".into(), Value::Array(env_refs));
+        }
+        if let Some(protocol_version) = params
+            .protocol_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            body.insert(
+                "protocol_version".into(),
+                Value::String(validate_protocol_version(protocol_version)?),
+            );
+        }
+        body.insert("auth_mode".into(), Value::String(auth_mode));
+        if let Some(auth_header) = params
+            .auth_header
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            body.insert(
+                "auth_header".into(),
+                Value::String(sanitize_public_text(auth_header)),
+            );
+        }
+        if let Some(credential_ref) = credential_ref {
+            body.insert("credential_ref".into(), Value::String(credential_ref));
+        }
+        if let Some(executor_namespace) = executor_namespace {
+            body.insert(
+                "executor_namespace".into(),
+                Value::String(executor_namespace.to_owned()),
+            );
+        }
+        if let Some(scopes) = params.scopes.as_ref() {
+            let scopes: Vec<Value> = scopes
+                .iter()
+                .map(|scope| scope.trim())
+                .filter(|scope| !scope.is_empty())
+                .map(|scope| Value::String(sanitize_public_text(scope)))
+                .collect();
+            body.insert("scopes".into(), Value::Array(scopes));
+        }
+        if let Some(notes) = params
+            .notes
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            body.insert("notes".into(), Value::String(sanitize_public_text(notes)));
+        }
+
+        self.post_company_json("connectors/registry", Value::Object(body))
+            .await
+    }
+
+    async fn search_mcp_directory(
+        &self,
+        params: &SearchMcpDirectoryParams,
+    ) -> Result<Value, String> {
+        let mut suffix = "connectors/registry/directory".to_owned();
+        if let Some(query) = params
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            if query.len() > 200 {
+                return Err("search query is too long".to_owned());
+            }
+            suffix.push_str("?q=");
+            suffix.push_str(&urlencoding(query));
+        }
+        self.get(&suffix).await
+    }
+
+    async fn install_mcp_connector(
+        &self,
+        params: &InstallMcpConnectorParams,
+    ) -> Result<Value, String> {
+        let registry_name = params.registry_name.trim();
+        if registry_name.is_empty() || registry_name.len() > 400 {
+            return Err("registryName is required".to_owned());
+        }
+        let mut body = serde_json::Map::new();
+        body.insert(
+            "registry_name".into(),
+            Value::String(registry_name.to_owned()),
+        );
+        if let Some(connector_key) = params
+            .connector_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            body.insert(
+                "connector_key".into(),
+                Value::String(validate_connector_key(connector_key)?),
+            );
+        }
+        if let Some(credential_ref) = params
+            .credential_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            body.insert(
+                "credential_ref".into(),
+                Value::String(validate_credential_ref(credential_ref)?),
+            );
+        }
+        if let Some(protocol_version) = params
+            .protocol_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            body.insert(
+                "protocol_version".into(),
+                Value::String(validate_protocol_version(protocol_version)?),
+            );
+        }
+        self.post_company_json("connectors/registry/install", Value::Object(body))
+            .await
+    }
+
+    async fn trust_mcp_connector(&self, params: &TrustMcpConnectorParams) -> Result<Value, String> {
+        let connector_key = validate_connector_key(&params.connector_key)?;
+        let source_digest = params.source_digest.trim();
+        let valid_digest = source_digest.len() == 71
+            && source_digest.starts_with("sha256:")
+            && source_digest[7..]
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit());
+        if !valid_digest {
+            return Err("sourceDigest must be a SHA-256 digest".to_owned());
+        }
+        self.post_company_json(
+            &format!("connectors/registry/{connector_key}/trust"),
+            serde_json::json!({"source_digest":source_digest}),
+        )
+        .await
+    }
+
+    async fn authenticate_mcp_connector(
+        &self,
+        params: &ConnectorLifecycleParams,
+    ) -> Result<Value, String> {
+        let connector_key = validate_connector_key(&params.connector_key)?;
+        self.post_company_json(
+            &format!("connectors/registry/{connector_key}/authenticate"),
+            Value::Object(serde_json::Map::new()),
+        )
+        .await
+    }
+
+    async fn connect_mcp_connector(
+        &self,
+        params: &ConnectorLifecycleParams,
+    ) -> Result<Value, String> {
+        let connector_key = validate_connector_key(&params.connector_key)?;
+        self.post_company_json(
+            &format!("connectors/registry/{connector_key}/connect"),
+            Value::Object(serde_json::Map::new()),
+        )
+        .await
+    }
+
+    async fn discover_mcp_tools(&self, params: &DiscoverMcpToolsParams) -> Result<Value, String> {
+        let connector_key = validate_connector_key(&params.connector_key)?;
+        self.post_company_json(
+            &format!("connectors/registry/{connector_key}/discover"),
+            Value::Object(serde_json::Map::new()),
+        )
+        .await
+    }
+
+    async fn promote_mcp_tool(&self, params: &PromoteMcpToolParams) -> Result<Value, String> {
+        let connector_key = validate_connector_key(&params.connector_key)?;
+        let tool_name = params.tool_name.trim();
+        if tool_name.is_empty() || tool_name.len() > 200 || tool_name.contains('/') {
+            return Err("toolName must be the discovered tool name".to_owned());
+        }
+        let governance_state = params.governance_state.trim().to_ascii_lowercase();
+        if !matches!(
+            governance_state.as_str(),
+            "promoted" | "blocked" | "unvetted"
+        ) {
+            return Err("governanceState must be promoted, blocked, or unvetted".to_owned());
+        }
+        let mut body = serde_json::Map::new();
+        body.insert(
+            "governance_state".into(),
+            Value::String(governance_state.clone()),
+        );
+        if let Some(effect_class) = params
+            .effect_class
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let effect_class = effect_class.to_ascii_lowercase();
+            if !matches!(
+                effect_class.as_str(),
+                "propose_only" | "read_only" | "effectful"
+            ) {
+                return Err("effectClass must be propose_only, read_only, or effectful".to_owned());
+            }
+            body.insert("effect_class".into(), Value::String(effect_class));
+        }
+        self.post_company_json(
+            &format!(
+                "connectors/registry/{connector_key}/tools/{}/promote",
+                urlencoding(tool_name)
+            ),
+            Value::Object(body),
+        )
+        .await
+    }
+
+    /// POSTs one JSON body to a company-scoped Company OS route.
+    async fn post_company_json(&self, suffix: &str, body: Value) -> Result<Value, String> {
+        let response = self
+            .auth(
+                self.http
+                    .post(self.url(suffix))
+                    .header("content-type", "application/json")
+                    .json(&body),
+            )
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        let text = response.text().await.map_err(|error| error.to_string())?;
+        if let Some(failure) = mutation_failure(status, &text) {
+            return Err(failure);
+        }
+        serde_json::from_str(&text).map_err(|error| format!("invalid Company OS JSON: {error}"))
+    }
+
     async fn activity_value(&self, chat_id: Option<&str>, limit: usize) -> Result<Value, String> {
         let mut value = self.get("governance/events").await?;
         if let Some(events) = value.get_mut("events").and_then(Value::as_array_mut) {
@@ -825,6 +2023,329 @@ impl CompanySurfacesClient {
             .await?;
         Ok(parse_activity(&value))
     }
+}
+
+fn parse_debug_uuid(value: &str, label: &str) -> Result<uuid::Uuid, String> {
+    uuid::Uuid::parse_str(value.trim()).map_err(|_| format!("{label} must be a UUID"))
+}
+
+fn validate_relative_workspace_path(value: &str) -> Result<String, String> {
+    let path = value.trim().replace('\\', "/");
+    if path.len() > 1_024 || path.chars().any(char::is_control) {
+        return Err("workspace path is invalid".into());
+    }
+    if path.starts_with('/')
+        || path.split('/').any(|component| component == "..")
+        || path.contains("://")
+    {
+        return Err("workspace path must be a relative workspace path".into());
+    }
+    Ok(path.trim_matches('/').to_owned())
+}
+
+fn public_workspace_listing_projection(
+    value: &Value,
+    expected_company_id: &str,
+) -> Result<Value, String> {
+    let path = value
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Company OS workspace listing is missing its path".to_owned())?;
+    let path = validate_relative_workspace_path(path)?;
+    let source_entries = value
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Company OS workspace listing is missing entries".to_owned())?;
+    if source_entries.len() > 800 {
+        return Err("Company OS workspace listing exceeds the 800-entry limit".into());
+    }
+    let mut entries = Vec::with_capacity(source_entries.len());
+    for source in source_entries {
+        let name = source
+            .get("name")
+            .and_then(Value::as_str)
+            .map(sanitize_public_text)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| "Company OS workspace entry is missing its name".to_owned())?;
+        let entry_path = source
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Company OS workspace entry is missing its path".to_owned())?;
+        let entry_path = validate_relative_workspace_path(entry_path)?;
+        let kind = source
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|kind| matches!(*kind, "file" | "dir"))
+            .ok_or_else(|| "Company OS workspace entry has an invalid kind".to_owned())?;
+        entries.push(serde_json::json!({
+            "name": name,
+            "path": entry_path,
+            "kind": kind,
+            "sizeBytes": source.get("size_bytes").and_then(Value::as_u64),
+            "modifiedAt": source
+                .get("modified_at")
+                .and_then(Value::as_str)
+                .map(sanitize_public_text),
+        }));
+    }
+    Ok(serde_json::json!({
+        "schema": "hsm.company_os.workspace_listing.v1",
+        "companyId": expected_company_id,
+        "path": path,
+        "truncated": source_entries.len() == 800,
+        "entries": entries,
+    }))
+}
+
+fn public_run_debug_projection(
+    value: Value,
+    expected_company_id: &str,
+    expected_run_id: &str,
+    kind: &str,
+    expected_schema: &str,
+) -> Result<Value, String> {
+    if value.get("schema").and_then(Value::as_str) != Some(expected_schema) {
+        return Err("Company OS returned unsupported run-debug evidence".into());
+    }
+
+    let company_id = value
+        .pointer("/scope/company_id")
+        .or_else(|| value.get("company_id"))
+        .and_then(Value::as_str);
+    if company_id.is_some_and(|company_id| company_id != expected_company_id) {
+        return Err("Company OS returned run-debug evidence for another company".into());
+    }
+    let run_id = value
+        .pointer("/scope/run_id")
+        .or_else(|| value.pointer("/run/id"))
+        .or_else(|| value.get("run_id"))
+        .or_else(|| value.pointer("/source/run_id"))
+        .and_then(Value::as_str);
+    if run_id.is_some_and(|run_id| run_id != expected_run_id) {
+        return Err("Company OS returned run-debug evidence for another run".into());
+    }
+
+    Ok(serde_json::json!({
+        "schema": "hsm.company_os.desktop_run_debug_evidence.v1",
+        "companyId": expected_company_id,
+        "runId": expected_run_id,
+        "kind": kind,
+        "historyMutated": false,
+        "evidence": redact_run_debug_evidence(value),
+    }))
+}
+
+fn redact_run_debug_evidence(value: Value) -> Value {
+    fn strip_raw_model_fields(value: Value) -> Value {
+        match value {
+            Value::Object(object) => Value::Object(
+                object
+                    .into_iter()
+                    .map(|(key, value)| {
+                        let normalized = key
+                            .chars()
+                            .filter(|character| character.is_ascii_alphanumeric())
+                            .collect::<String>()
+                            .to_ascii_lowercase();
+                        let value = if matches!(
+                            normalized.as_str(),
+                            "rawprompt"
+                                | "rawrequest"
+                                | "rawresponse"
+                                | "privatereasoning"
+                                | "chainofthought"
+                        ) {
+                            Value::String("[REDACTED]".into())
+                        } else {
+                            strip_raw_model_fields(value)
+                        };
+                        (key, value)
+                    })
+                    .collect(),
+            ),
+            Value::Array(values) => {
+                Value::Array(values.into_iter().map(strip_raw_model_fields).collect())
+            }
+            other => other,
+        }
+    }
+
+    strip_raw_model_fields(redact_json(value))
+}
+
+fn public_trace_query_projection(
+    value: &Value,
+    expected_company_id: &str,
+) -> Result<Value, String> {
+    const SCHEMA: &str = "hsm.company_os.trace_query.v1";
+    const SOURCE: &str = "otel-v1-apm-span-*";
+
+    if value.get("schema").and_then(Value::as_str) != Some(SCHEMA) {
+        return Err("Company OS returned an unsupported trace projection".to_owned());
+    }
+    if value.get("company_id").and_then(Value::as_str) != Some(expected_company_id) {
+        return Err("Company OS returned a trace projection for another company".to_owned());
+    }
+    if value.get("source").and_then(Value::as_str) != Some(SOURCE) {
+        return Err("Company OS returned an unsupported trace source".to_owned());
+    }
+    let limit = value
+        .get("limit")
+        .and_then(Value::as_u64)
+        .filter(|limit| (1..=200).contains(limit))
+        .ok_or_else(|| "Company OS returned an invalid trace limit".to_owned())?;
+    let columns = value
+        .get("columns")
+        .and_then(Value::as_array)
+        .filter(|columns| columns.len() <= 64)
+        .cloned()
+        .ok_or_else(|| "Company OS returned invalid trace columns".to_owned())?;
+    let rows = value
+        .get("rows")
+        .and_then(Value::as_array)
+        .filter(|rows| rows.len() <= limit as usize && rows.len() <= 200)
+        .cloned()
+        .ok_or_else(|| "Company OS returned an unbounded trace result".to_owned())?;
+    let observed_at = value
+        .get("observed_at")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Company OS returned no trace observation time".to_owned())?;
+
+    Ok(serde_json::json!({
+        "schema": SCHEMA,
+        "companyId": expected_company_id,
+        "source": SOURCE,
+        "limit": limit,
+        "rowCount": rows.len(),
+        "total": value.get("total").and_then(Value::as_u64),
+        "truncated": value.get("truncated").and_then(Value::as_bool).unwrap_or(false),
+        "observedAt": observed_at,
+        "columns": columns,
+        "rows": rows,
+    }))
+}
+
+fn trace_stream_error(company_id: &str, code: &str) -> Value {
+    serde_json::json!({
+        "schema": "hsm.company_os.trace_stream_event.v1",
+        "companyId": company_id,
+        "sequence": 0,
+        "observedAt": Utc::now().to_rfc3339(),
+        "kind": "error",
+        "errorCode": code,
+    })
+}
+
+fn public_trace_stream_projection(
+    value: &Value,
+    expected_company_id: &str,
+) -> Result<Value, String> {
+    const SCHEMA: &str = "hsm.company_os.trace_stream_event.v1";
+    if value.to_string().len() > 16 * 1024 {
+        return Err("Company OS returned an oversized trace stream event".into());
+    }
+    if value.get("schema").and_then(Value::as_str) != Some(SCHEMA) {
+        return Err("Company OS returned an unsupported trace stream schema".into());
+    }
+    if value.get("company_id").and_then(Value::as_str) != Some(expected_company_id) {
+        return Err("Company OS returned a trace stream event for another company".into());
+    }
+    let sequence = value
+        .get("sequence")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "Company OS returned an invalid trace stream sequence".to_owned())?;
+    let kind = value
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|kind| {
+            matches!(
+                *kind,
+                "reset"
+                    | "run_started"
+                    | "span_started"
+                    | "span_updated"
+                    | "span_ended"
+                    | "run_ended"
+                    | "heartbeat"
+                    | "error"
+            )
+        })
+        .ok_or_else(|| "Company OS returned an invalid trace stream kind".to_owned())?;
+    let observed_at = value
+        .get("observed_at")
+        .and_then(Value::as_str)
+        .filter(|value| value.len() <= 64)
+        .ok_or_else(|| "Company OS returned no trace stream observation time".to_owned())?;
+    let optional_string = |key: &str, maximum: usize| -> Result<Option<String>, String> {
+        match value.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) if text.len() <= maximum => {
+                Ok(Some(sanitize_public_text(text)))
+            }
+            _ => Err(format!("Company OS returned an invalid trace stream {key}")),
+        }
+    };
+    let run_id = optional_string("run_id", 36)?;
+    if run_id
+        .as_deref()
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_err())
+    {
+        return Err("Company OS returned an invalid trace stream run id".into());
+    }
+    let task_id = optional_string("task_id", 36)?;
+    if task_id
+        .as_deref()
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_err())
+    {
+        return Err("Company OS returned an invalid trace stream task id".into());
+    }
+    let trace_id = optional_string("trace_id", 32)?;
+    if trace_id
+        .as_deref()
+        .is_some_and(|id| id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err("Company OS returned an invalid live trace id".into());
+    }
+    let span_id = optional_string("span_id", 16)?;
+    if span_id
+        .as_deref()
+        .is_some_and(|id| id.len() != 16 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err("Company OS returned an invalid live span id".into());
+    }
+    let parent_span_id = optional_string("parent_span_id", 16)?;
+    if parent_span_id
+        .as_deref()
+        .is_some_and(|id| id.len() != 16 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err("Company OS returned an invalid live parent span id".into());
+    }
+    let duration = value
+        .get("duration_in_nanos")
+        .and_then(Value::as_i64)
+        .filter(|value| *value >= 0);
+
+    Ok(serde_json::json!({
+        "schema": SCHEMA,
+        "companyId": expected_company_id,
+        "sequence": sequence,
+        "observedAt": observed_at,
+        "kind": kind,
+        "runId": run_id,
+        "taskId": task_id,
+        "traceId": trace_id,
+        "spanId": span_id,
+        "parentSpanId": parent_span_id,
+        "name": optional_string("name", 120)?,
+        "agentName": optional_string("agent_name", 120)?,
+        "operation": optional_string("operation", 40)?,
+        "status": optional_string("status", 32)?,
+        "startedAt": optional_string("started_at", 64)?,
+        "endedAt": optional_string("ended_at", 64)?,
+        "durationInNanos": duration,
+        "toolName": optional_string("tool_name", 120)?,
+        "errorCode": optional_string("error_code", 120)?,
+    }))
 }
 
 fn validate_workflow_decision(
@@ -849,6 +2370,276 @@ fn urlencoding(value: &str) -> String {
             _ => format!("%{byte:02X}"),
         })
         .collect()
+}
+
+fn validate_executor_namespace(value: &str) -> Result<&str, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("Executor namespace is required".to_owned());
+    }
+    if value.len() > 128
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        return Err("Executor namespace contains unsupported characters".to_owned());
+    }
+    Ok(value)
+}
+
+/// Connector keys address a catalog row in a URL path, so they stay in the
+/// character set the server's own check constraint accepts.
+fn validate_connector_key(value: &str) -> Result<String, String> {
+    let value = value.trim().to_ascii_lowercase();
+    if value.is_empty() {
+        return Err("connectorKey is required".to_owned());
+    }
+    if value.len() > 64
+        || !value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+        })
+        || value
+            .bytes()
+            .next()
+            .is_some_and(|byte| !byte.is_ascii_alphanumeric())
+    {
+        return Err(
+            "connectorKey must be lowercase letters, digits, underscore or hyphen".to_owned(),
+        );
+    }
+    Ok(value)
+}
+
+/// An MCP endpoint the operator typed. Refused before it reaches Company OS
+/// when it carries URL credentials — a password in a URL is a secret in the
+/// one place everything logs.
+fn validate_mcp_endpoint(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("endpointUrl is required".to_owned());
+    }
+    if value.len() > 2000 || value.chars().any(char::is_control) {
+        return Err("endpointUrl is oversized or contains control characters".to_owned());
+    }
+    // Parsed the same way as the Executor handoff URL, so this crate keeps its
+    // dependency surface and both seams agree on what a URL is.
+    let (scheme, remainder) = value
+        .split_once("://")
+        .ok_or_else(|| "endpointUrl must use an HTTP scheme".to_owned())?;
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+        return Err("endpointUrl must use http or https".to_owned());
+    }
+    let authority = remainder
+        .split(['/', '?', '#'])
+        .next()
+        .filter(|authority| !authority.is_empty())
+        .ok_or_else(|| "endpointUrl has no host".to_owned())?;
+    if authority.contains('@') || authority.contains('\\') {
+        return Err("endpointUrl must carry no URL credentials or path escape".to_owned());
+    }
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.is_empty() || port.is_empty() || port.parse::<u16>().is_err() {
+            return Err("endpointUrl has an invalid host or port".to_owned());
+        }
+    }
+    Ok(value.to_owned())
+}
+
+/// An MCP protocol revision is a dated version string such as `2024-11-05`.
+///
+/// Servers pin different revisions, and the transport offers exactly one, so a
+/// mistyped value here surfaces as a negotiation refusal much later. Checking
+/// the shape at the point of entry keeps that failure legible.
+fn validate_protocol_version(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    let shaped = value.len() == 10
+        && value.bytes().enumerate().all(|(index, byte)| {
+            if index == 4 || index == 7 {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            }
+        });
+    if shaped {
+        Ok(value.to_owned())
+    } else {
+        Err("protocolVersion must be an MCP revision date such as 2024-11-05".to_owned())
+    }
+}
+
+/// A stdio command is an executable, not a shell line.
+///
+/// The desktop refuses spaces, operators, substitutions and path escapes here
+/// so a pasted shell line never reaches a spawn — the server enforces the same
+/// shape, and the database refuses the row on top of that.
+fn validate_stdio_command(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("command is required".to_owned());
+    }
+    if value.len() > 512 {
+        return Err("command is too long".to_owned());
+    }
+    if value.contains("..") {
+        return Err("command cannot contain a path escape".to_owned());
+    }
+    if !value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'/' | b'@' | b'+' | b'-')
+    }) {
+        return Err(
+            "command must be an executable name or path — put flags in args, not the command"
+                .to_owned(),
+        );
+    }
+    Ok(value.to_owned())
+}
+
+/// A credential *reference* is an environment-variable name. Anything that
+/// looks like a value — punctuation, whitespace, length — is refused here so a
+/// pasted secret never leaves the desktop.
+fn validate_credential_ref(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("credentialRef is required".to_owned());
+    }
+    if value.len() > 128
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        || value
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        return Err(
+            "credentialRef must name an environment variable, not carry a secret value".to_owned(),
+        );
+    }
+    Ok(value.to_owned())
+}
+
+fn validate_executor_display_name(value: &str) -> Result<&str, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("Executor display name cannot be empty".to_owned());
+    }
+    if value.chars().count() > 128 || value.chars().any(char::is_control) {
+        return Err("Executor display name is too long or contains control characters".to_owned());
+    }
+    Ok(value)
+}
+
+/// Browser handoffs are deliberately constrained to the local Executor. The
+/// URL comes from Company OS, but validating the returned authority here keeps
+/// a compromised or misconfigured Company OS response from turning a desktop
+/// connector button into an arbitrary external navigation.
+fn validate_executor_browser_url(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 8 * 1024 || value.chars().any(char::is_control) {
+        return Err(
+            "Executor connect URL is empty, oversized, or contains control characters".into(),
+        );
+    }
+    let (scheme, remainder) = value
+        .split_once("://")
+        .ok_or_else(|| "Executor connect URL must use an HTTP scheme".to_owned())?;
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+        return Err("Executor connect URL must use http or https".to_owned());
+    }
+    let authority = remainder
+        .split(['/', '?', '#'])
+        .next()
+        .filter(|authority| !authority.is_empty())
+        .ok_or_else(|| "Executor connect URL has no host".to_owned())?;
+    if authority.contains('@') || authority.contains('\\') {
+        return Err("Executor connect URL cannot contain credentials or a path escape".into());
+    }
+    let host = if let Some((host, port)) = authority.rsplit_once(':') {
+        if port.is_empty() || port.parse::<u16>().is_err() {
+            return Err("Executor connect URL has an invalid port".into());
+        }
+        host
+    } else {
+        authority
+    };
+    if !matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost"
+    ) {
+        return Err("Executor connect URL must target the local Executor".into());
+    }
+    Ok(value.to_owned())
+}
+
+fn executor_origin(value: &str) -> String {
+    let (scheme, remainder) = value
+        .split_once("://")
+        .expect("executor_origin is only called after URL validation");
+    let authority = remainder
+        .split(['/', '?', '#'])
+        .next()
+        .expect("validated Executor URL always has an authority");
+    format!(
+        "{}://{}",
+        scheme.to_ascii_lowercase(),
+        authority.to_ascii_lowercase()
+    )
+}
+
+fn public_executor_sync_summary(value: &Value) -> Value {
+    let sync = value.get("sync").unwrap_or(value);
+    let count = |snake: &str, camel: &str| {
+        sync.get(snake)
+            .or_else(|| sync.get(camel))
+            .and_then(Value::as_u64)
+            .unwrap_or_default()
+    };
+    let list =
+        |snake: &str, camel: &str| public_string_list(sync.get(snake).or_else(|| sync.get(camel)));
+    serde_json::json!({
+        "toolCount": count("tool_count", "toolCount"),
+        "toolsSynced": count("tools_synced", "toolsSynced"),
+        "namespacesFound": list("namespaces_found", "namespacesFound"),
+        "connectorsUpserted": list("connectors_upserted", "connectorsUpserted"),
+        "accountsUpserted": list("accounts_upserted", "accountsUpserted"),
+        "skippedNamespaces": list("skipped_namespaces", "skippedNamespaces"),
+    })
+}
+
+fn parse_company_chat_thread_id(value: &str) -> Result<uuid::Uuid, String> {
+    uuid::Uuid::parse_str(value.trim())
+        .map_err(|_| "thread id is not a Company OS chat thread UUID".to_owned())
+}
+
+fn validate_chat_input_kind(kind: &str) -> Result<(), String> {
+    if matches!(
+        kind.trim(),
+        "user" | "tool" | "webhook" | "timer" | "context"
+    ) {
+        Ok(())
+    } else {
+        Err("AgentChat input kind must be user, tool, webhook, timer, or context".to_owned())
+    }
+}
+
+fn validate_chat_content(content: &str) -> Result<(), String> {
+    if content.trim().is_empty() {
+        return Err("AgentChat content is required".to_owned());
+    }
+    if content.len() > 256 * 1024 {
+        return Err("AgentChat content exceeds the 256 KiB desktop limit".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_idempotency_key(key: &str) -> Result<(), String> {
+    if key.trim().is_empty() {
+        return Err("AgentChat idempotency key is required".to_owned());
+    }
+    if key.len() > 256 {
+        return Err("AgentChat idempotency key exceeds the 256 byte desktop limit".to_owned());
+    }
+    Ok(())
 }
 
 fn string_field(value: &Value, key: &str) -> Option<String> {
@@ -1026,6 +2817,11 @@ fn parse_connectors(value: &Value) -> Vec<CompanyConnectorProjection> {
                     .and_then(Value::as_str)
                     .map(sanitize_public_text)
                     .unwrap_or_default(),
+                executor_namespace: row
+                    .get("executor_namespace")
+                    .and_then(Value::as_str)
+                    .map(sanitize_public_text)
+                    .filter(|value| !value.is_empty()),
                 notes: row
                     .get("notes")
                     .and_then(Value::as_str)
@@ -1042,6 +2838,10 @@ fn parse_connectors(value: &Value) -> Vec<CompanyConnectorProjection> {
                     .unwrap_or_default(),
                 catalog_tools: row
                     .get("catalog_tools")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default(),
+                native_tool_count: row
+                    .get("native_tool_count")
                     .and_then(Value::as_i64)
                     .unwrap_or_default(),
             })
@@ -1333,12 +3133,17 @@ fn parse_activity(value: &Value) -> Vec<ActivityProjection> {
                 "workspace_file_trashed" => "Workspace file moved to recycle".into(),
                 "goal_created" | "goal_updated" => "Company OS goal changed".into(),
                 "task_created" | "task_updated" => "Company OS task changed".into(),
-                _ if let Some(tool_name) = tool_name.as_deref() => {
-                    format!("Tool call recorded: {}", sanitize_public_text(tool_name))
+                _ => {
+                    if let Some(tool_name) = tool_name.as_deref() {
+                        format!("Tool call recorded: {}", sanitize_public_text(tool_name))
+                    } else if kind == "evidence" {
+                        "Evidence recorded".into()
+                    } else if kind == "trace" {
+                        "Trace recorded".into()
+                    } else {
+                        format!("Company OS recorded {}", sanitize_public_text(&action))
+                    }
                 }
-                _ if kind == "evidence" => "Evidence recorded".into(),
-                _ if kind == "trace" => "Trace recorded".into(),
-                _ => format!("Company OS recorded {}", sanitize_public_text(&action)),
             };
             let receipt = (row.get("origin").and_then(Value::as_str) == Some("system"))
                 .then(|| event_id.clone());
@@ -1471,18 +3276,24 @@ fn workflow_watch_stream(
 
 pub struct CompanySurfacesRpc {
     client: Result<CompanySurfacesClient, String>,
+    connector_sign_in: connector_sign_in::ConnectorSignIn,
+    agent_builder: agent_builder::AgentBuilder,
 }
 
 impl CompanySurfacesRpc {
     pub fn from_env() -> Self {
         Self {
             client: CompanySurfacesConfig::from_env().map(CompanySurfacesClient::new),
+            connector_sign_in: Default::default(),
+            agent_builder: Default::default(),
         }
     }
 
     pub fn new(config: CompanySurfacesConfig) -> Self {
         Self {
             client: Ok(CompanySurfacesClient::new(config)),
+            connector_sign_in: Default::default(),
+            agent_builder: Default::default(),
         }
     }
 
@@ -1490,19 +3301,57 @@ impl CompanySurfacesRpc {
         matches!(
             method,
             methods::READ_COMPANY_HOME
+                | methods::READ_REPOSITORY_BEADS
+                | methods::READ_COMPANY_IDENTITY
+                | methods::READ_COMPANY_TASK_DETAIL
+                | methods::READ_COMPANY_PULSE
+                | methods::QUERY_COMPANY_TRACES
+                | methods::WATCH_COMPANY_TRACES
+                | methods::READ_COMPANY_RUN_STORY
+                | methods::READ_COMPANY_RUN_TIMELINE
+                | methods::READ_COMPANY_RUN_DIFF
+                | methods::PREVIEW_COMPANY_RUN_OPERATION
+                | methods::READ_COMPANY_RECURRING_OVERRIDES
                 | methods::READ_COMPANY_ACTIVITY
+                | methods::ENQUEUE_COMPANY_CHAT
+                | methods::OBTAIN_COMPANY_CHAT
                 | methods::WATCH_COMPANY_ACTIVITY
+                | methods::LIST_WORKSPACE_FILES
                 | methods::READ_WORKSPACE_FILE
                 | methods::READ_COMPANY_EVIDENCE
                 | methods::WRITE_WORKSPACE_FILE
                 | methods::ACCEPT_COMPANY_FOLLOW_UP
+                | methods::DECIDE_COMPANY_PULSE
                 | methods::READ_COMPANY_AGENTS
                 | methods::READ_COMPANY_SKILLS
+                | methods::GET_COMPANY_DESKTOP_CONTROL_STATUS
                 | methods::READ_COMPANY_CONNECTORS
+                | methods::START_COMPANY_CONNECTOR_SIGN_IN
+                | methods::READ_COMPANY_CONNECTOR_SIGN_IN_SETUP
+                | methods::READ_COMPANY_CONNECTOR_SIGN_IN
+                | methods::CANCEL_COMPANY_CONNECTOR_SIGN_IN
+                | methods::GET_COMPANY_EXECUTOR_CONNECT_URL
+                | methods::READ_COMPANY_EXECUTOR_CONNECTIONS
+                | methods::SYNC_COMPANY_EXECUTOR_CONNECTOR
+                | methods::READ_COMPANY_MCP_REGISTRY
+                | methods::ADD_COMPANY_CONNECTOR
+                | methods::SEARCH_COMPANY_MCP_DIRECTORY
+                | methods::INSTALL_COMPANY_MCP_CONNECTOR
+                | methods::TRUST_COMPANY_MCP_CONNECTOR
+                | methods::AUTHENTICATE_COMPANY_MCP_CONNECTOR
+                | methods::CONNECT_COMPANY_MCP_CONNECTOR
+                | methods::DISCOVER_COMPANY_MCP_TOOLS
+                | methods::PROMOTE_COMPANY_MCP_TOOL
                 | methods::READ_COMPANY_WORKFLOWS
                 | methods::WATCH_COMPANY_WORKFLOWS
                 | methods::DECIDE_COMPANY_WORKFLOW_APPROVAL
                 | methods::PATCH_COMPANY_AGENT
+                | methods::PROPOSE_COMPANY_AGENT_CHANGE
+                | methods::READ_COMPANY_AGENT_BUILDER
+                | methods::SAVE_COMPANY_AGENT_BUILDER_DRAFT
+                | methods::CHAT_COMPANY_AGENT_BUILDER
+                | methods::PREVIEW_COMPANY_AGENT_BUILDER
+                | methods::APPLY_COMPANY_AGENT_BUILDER
                 | methods::PATCH_COMPANY_AGENT_SKILLS
                 | methods::CREATE_COMPANY_AGENT
                 | methods::DELETE_COMPANY_AGENT
@@ -1513,20 +3362,159 @@ impl CompanySurfacesRpc {
 #[async_trait]
 impl RpcService for CompanySurfacesRpc {
     async fn handle(&self, method: &str, params: Value) -> Result<RpcReply, RpcError> {
+        // Repository work can be read before a Company OS tenant is connected.
+        if method == methods::READ_REPOSITORY_BEADS {
+            if !params.as_object().is_some_and(|object| object.is_empty()) {
+                return Err(RpcError::BadParams(
+                    "Repository Beads does not accept a repository override".into(),
+                ));
+            }
+            return RpcReply::value(
+                &beads::read_repository_beads()
+                    .await
+                    .map_err(RpcError::Failed)?,
+            );
+        }
         let client = self
             .client
             .as_ref()
             .map_err(|error| RpcError::Failed(error.clone()))?;
         match method {
+            methods::READ_COMPANY_IDENTITY => {
+                if !params.as_object().is_some_and(|object| object.is_empty()) {
+                    return Err(RpcError::BadParams(
+                        "Company identity does not accept a company override".into(),
+                    ));
+                }
+                RpcReply::value(
+                    &client
+                        .read_company_identity()
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::READ_COMPANY_TASK_DETAIL => {
+                let params: zeron_rpc::ReadCompanyTaskDetailParams = serde_json::from_value(params)
+                    .map_err(|_| {
+                        RpcError::BadParams("Task details require only a taskId UUID".into())
+                    })?;
+                records::record_uuid(&params.task_id).map_err(|_| {
+                    RpcError::BadParams("Task details require a taskId UUID".into())
+                })?;
+                RpcReply::value(
+                    &client
+                        .read_task_detail(&params.task_id)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
             methods::READ_COMPANY_HOME => {
                 let params: HomeParams = serde_json::from_value(params)
                     .map_err(|error| RpcError::BadParams(error.to_string()))?;
                 RpcReply::value(&client.home(&params).await.map_err(RpcError::Failed)?)
             }
+            methods::READ_COMPANY_PULSE => {
+                let params: PulseParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(&client.pulse(&params).await.map_err(RpcError::Failed)?)
+            }
+            methods::QUERY_COMPANY_TRACES => {
+                let params: TraceQueryParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .query_traces(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::WATCH_COMPANY_TRACES => {
+                if !params.as_object().is_some_and(|object| object.is_empty()) {
+                    return Err(RpcError::BadParams(
+                        "Live trace streaming does not accept a company override".into(),
+                    ));
+                }
+                Ok(RpcReply::Stream(
+                    client.watch_traces().await.map_err(RpcError::Failed)?,
+                ))
+            }
+            methods::READ_COMPANY_RUN_STORY => {
+                let params: RunEvidenceParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .read_run_story(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::READ_COMPANY_RUN_TIMELINE => {
+                let params: RunEvidenceParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .read_run_timeline(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::READ_COMPANY_RUN_DIFF => {
+                let params: RunDiffParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .read_run_diff(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::PREVIEW_COMPANY_RUN_OPERATION => {
+                let params: RunOperationPreviewParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .preview_run_operation(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::READ_COMPANY_RECURRING_OVERRIDES => {
+                if !params.as_object().is_some_and(|object| object.is_empty()) {
+                    return Err(RpcError::BadParams(
+                        "Recurring overrides does not accept a company override".into(),
+                    ));
+                }
+                RpcReply::value(
+                    &client
+                        .read_company_recurring_overrides()
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
             methods::READ_COMPANY_ACTIVITY | methods::WATCH_COMPANY_ACTIVITY => {
                 let params: ActivityParams = serde_json::from_value(params)
                     .map_err(|error| RpcError::BadParams(error.to_string()))?;
                 RpcReply::value(&client.activity(&params).await.map_err(RpcError::Failed)?)
+            }
+            methods::ENQUEUE_COMPANY_CHAT => {
+                let params: EnqueueCompanyChatParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .enqueue_company_chat(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::OBTAIN_COMPANY_CHAT => {
+                let params: ObtainCompanyChatParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .obtain_company_chat(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
             }
             methods::READ_WORKSPACE_FILE => {
                 let params: ReadWorkspaceParams = serde_json::from_value(params)
@@ -1534,6 +3522,16 @@ impl RpcService for CompanySurfacesRpc {
                 RpcReply::value(
                     &client
                         .read_workspace(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::LIST_WORKSPACE_FILES => {
+                let params: ListWorkspaceParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .list_workspace(&params)
                         .await
                         .map_err(RpcError::Failed)?,
                 )
@@ -1563,11 +3561,209 @@ impl RpcService for CompanySurfacesRpc {
                     .map_err(|error| RpcError::BadParams(error.to_string()))?;
                 RpcReply::value(&client.agents(&params).await.map_err(RpcError::Failed)?)
             }
+            methods::PROPOSE_COMPANY_AGENT_CHANGE => {
+                let params: zeron_rpc::ProposeCompanyAgentChangeParams =
+                    serde_json::from_value(params).map_err(|_| {
+                        RpcError::BadParams(
+                        "Agent adaptation accepts only the agent, request and configuration draft."
+                            .into(),
+                    )
+                    })?;
+                agent_adaptation::validate_request(&params).map_err(RpcError::BadParams)?;
+                RpcReply::value(
+                    &client
+                        .propose_agent_change(&params)
+                        .await
+                        .map_err(|message| {
+                            RpcError::Failed(format!("Agent adaptation: {message}"))
+                        })?,
+                )
+            }
+            methods::READ_COMPANY_AGENT_BUILDER
+            | methods::SAVE_COMPANY_AGENT_BUILDER_DRAFT
+            | methods::CHAT_COMPANY_AGENT_BUILDER
+            | methods::PREVIEW_COMPANY_AGENT_BUILDER
+            | methods::APPLY_COMPANY_AGENT_BUILDER => RpcReply::value(
+                &self
+                    .agent_builder
+                    .handle(client, method, params)
+                    .await
+                    .map_err(|message| RpcError::Failed(format!("Agent builder: {message}")))?,
+            ),
             methods::READ_COMPANY_SKILLS => {
                 RpcReply::value(&client.skills().await.map_err(RpcError::Failed)?)
             }
+            methods::GET_COMPANY_DESKTOP_CONTROL_STATUS => {
+                if !params.as_object().is_some_and(|object| object.is_empty()) {
+                    return Err(RpcError::BadParams(
+                        "Computer status does not accept target or company overrides".into(),
+                    ));
+                }
+                RpcReply::value(
+                    &desktop_control::read(client)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
             methods::READ_COMPANY_CONNECTORS => {
                 RpcReply::value(&client.connectors().await.map_err(RpcError::Failed)?)
+            }
+            methods::GET_COMPANY_EXECUTOR_CONNECT_URL => {
+                let params: ExecutorConnectUrlParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .executor_connect_url(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::READ_COMPANY_CONNECTOR_SIGN_IN_SETUP => {
+                let params = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &self
+                        .connector_sign_in
+                        .setup(client, params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::START_COMPANY_CONNECTOR_SIGN_IN => {
+                let params = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &self
+                        .connector_sign_in
+                        .start(client, params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::READ_COMPANY_CONNECTOR_SIGN_IN => {
+                let params = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &self
+                        .connector_sign_in
+                        .read(client, params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::CANCEL_COMPANY_CONNECTOR_SIGN_IN => {
+                let params = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &self
+                        .connector_sign_in
+                        .cancel(client, params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::READ_COMPANY_EXECUTOR_CONNECTIONS => {
+                let params: ExecutorConnectionsParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .executor_connections(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::SYNC_COMPANY_EXECUTOR_CONNECTOR => {
+                let params: ExecutorSyncParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .sync_executor_connector(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::READ_COMPANY_MCP_REGISTRY => {
+                RpcReply::value(&client.mcp_registry().await.map_err(RpcError::Failed)?)
+            }
+            methods::ADD_COMPANY_CONNECTOR => {
+                let params: AddConnectorParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .add_connector(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::SEARCH_COMPANY_MCP_DIRECTORY => {
+                let params: SearchMcpDirectoryParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .search_mcp_directory(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::INSTALL_COMPANY_MCP_CONNECTOR => {
+                let params: InstallMcpConnectorParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .install_mcp_connector(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::TRUST_COMPANY_MCP_CONNECTOR => {
+                let params: TrustMcpConnectorParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .trust_mcp_connector(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::AUTHENTICATE_COMPANY_MCP_CONNECTOR => {
+                let params: ConnectorLifecycleParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .authenticate_mcp_connector(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::CONNECT_COMPANY_MCP_CONNECTOR => {
+                let params: ConnectorLifecycleParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .connect_mcp_connector(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::DISCOVER_COMPANY_MCP_TOOLS => {
+                let params: DiscoverMcpToolsParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .discover_mcp_tools(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::PROMOTE_COMPANY_MCP_TOOL => {
+                let params: PromoteMcpToolParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .promote_mcp_tool(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
             }
             methods::READ_COMPANY_WORKFLOWS => {
                 let params: WorkflowDashboardParams = serde_json::from_value(params)
@@ -1642,6 +3838,16 @@ impl RpcService for CompanySurfacesRpc {
                         .map_err(RpcError::Failed)?,
                 )
             }
+            methods::DECIDE_COMPANY_PULSE => {
+                let params: PulseDecisionParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .decide_pulse(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
             _ => Err(RpcError::UnknownMethod(method.to_owned())),
         }
     }
@@ -1662,6 +3868,16 @@ mod tests {
 
     #[test]
     fn workflow_methods_are_registered() {
+        assert!(CompanySurfacesRpc::handles(methods::QUERY_COMPANY_TRACES));
+        assert!(CompanySurfacesRpc::handles(methods::WATCH_COMPANY_TRACES));
+        assert!(CompanySurfacesRpc::handles(methods::READ_COMPANY_RUN_STORY));
+        assert!(CompanySurfacesRpc::handles(
+            methods::READ_COMPANY_RUN_TIMELINE
+        ));
+        assert!(CompanySurfacesRpc::handles(methods::READ_COMPANY_RUN_DIFF));
+        assert!(CompanySurfacesRpc::handles(
+            methods::PREVIEW_COMPANY_RUN_OPERATION
+        ));
         assert!(CompanySurfacesRpc::handles(methods::READ_COMPANY_WORKFLOWS));
         assert!(CompanySurfacesRpc::handles(
             methods::WATCH_COMPANY_WORKFLOWS
@@ -1669,6 +3885,422 @@ mod tests {
         assert!(CompanySurfacesRpc::handles(
             methods::DECIDE_COMPANY_WORKFLOW_APPROVAL
         ));
+    }
+
+    #[tokio::test]
+    async fn workspace_listing_is_registered_and_rejects_path_escape_before_network_io() {
+        assert!(CompanySurfacesRpc::handles(methods::LIST_WORKSPACE_FILES));
+        let rpc = CompanySurfacesRpc::new(CompanySurfacesConfig {
+            api_base: "http://127.0.0.1:1".into(),
+            company_id: "00000000-0000-0000-0000-000000000001".into(),
+            api_bearer_token: None,
+            principal_token: None,
+        });
+        let result = rpc
+            .handle(
+                methods::LIST_WORKSPACE_FILES,
+                serde_json::json!({"path": "../another-company"}),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(RpcError::Failed(message)) if message.contains("relative")
+        ));
+    }
+
+    #[test]
+    fn workspace_listing_projection_is_bounded_and_secret_free() {
+        let company_id = "00000000-0000-0000-0000-000000000001";
+        let projected = public_workspace_listing_projection(
+            &serde_json::json!({
+                "hsmii_home": "/secret/remote/path",
+                "path": "src",
+                "entries": [
+                    {"name":"main.rs","path":"src/main.rs","kind":"file","size_bytes":42,"modified_at":"2026-09-15T12:00:00Z","secret":"no"},
+                    {"name":"nested","path":"src/nested","kind":"dir","size_bytes":null,"modified_at":null}
+                ]
+            }),
+            company_id,
+        )
+        .unwrap();
+        assert_eq!(projected["companyId"], company_id);
+        assert_eq!(projected["entries"].as_array().unwrap().len(), 2);
+        assert!(!projected.to_string().contains("/secret/remote/path"));
+        assert!(!projected.to_string().contains("\"secret\""));
+    }
+
+    #[test]
+    fn trace_projection_is_company_bound_bounded_and_drops_principal_identity() {
+        let company_id = "00000000-0000-0000-0000-000000000001";
+        let value = public_trace_query_projection(
+            &serde_json::json!({
+                "schema": "hsm.company_os.trace_query.v1",
+                "company_id": company_id,
+                "authenticated_principal": "must-not-cross",
+                "source": "otel-v1-apm-span-*",
+                "limit": 100,
+                "row_count": 1,
+                "total": 1,
+                "truncated": false,
+                "columns": [{"name": "traceId", "type": "string"}],
+                "rows": [{"traceId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],
+                "observed_at": "2026-09-15T12:00:00Z"
+            }),
+            company_id,
+        )
+        .unwrap();
+        assert_eq!(value["companyId"], company_id);
+        assert_eq!(value["rowCount"], 1);
+        assert!(!value.to_string().contains("must-not-cross"));
+
+        let wrong_company = serde_json::json!({
+            "schema": "hsm.company_os.trace_query.v1",
+            "company_id": "00000000-0000-0000-0000-000000000002",
+            "source": "otel-v1-apm-span-*",
+            "limit": 100,
+            "columns": [],
+            "rows": [],
+            "observed_at": "2026-09-15T12:00:00Z"
+        });
+        assert!(public_trace_query_projection(&wrong_company, company_id).is_err());
+    }
+
+    #[test]
+    fn live_trace_projection_is_company_bound_and_drops_unknown_payloads() {
+        let company_id = "00000000-0000-0000-0000-000000000001";
+        let value = public_trace_stream_projection(
+            &serde_json::json!({
+                "schema":"hsm.company_os.trace_stream_event.v1",
+                "company_id":company_id,
+                "sequence":4,
+                "observed_at":"2026-09-15T12:00:00Z",
+                "kind":"span_started",
+                "run_id":"11111111-1111-4111-8111-111111111111",
+                "trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "span_id":"bbbbbbbbbbbbbbbb",
+                "status":"running",
+                "raw_prompt":"must-not-cross",
+                "tool_payload":{"secret":"must-not-cross"}
+            }),
+            company_id,
+        )
+        .unwrap();
+        assert_eq!(value["kind"], "span_started");
+        assert_eq!(value["status"], "running");
+        assert!(!value.to_string().contains("must-not-cross"));
+
+        let mut wrong = serde_json::json!({
+            "schema":"hsm.company_os.trace_stream_event.v1",
+            "company_id":"00000000-0000-0000-0000-000000000002",
+            "sequence":0,
+            "observed_at":"2026-09-15T12:00:00Z",
+            "kind":"reset"
+        });
+        assert!(public_trace_stream_projection(&wrong, company_id).is_err());
+        wrong["company_id"] = serde_json::json!(company_id);
+        assert!(public_trace_stream_projection(&wrong, company_id).is_ok());
+    }
+
+    #[tokio::test]
+    async fn trace_query_refuses_unscoped_statements_before_network_io() {
+        let rpc = CompanySurfacesRpc::new(CompanySurfacesConfig {
+            api_base: "http://127.0.0.1:1".into(),
+            company_id: "00000000-0000-0000-0000-000000000001".into(),
+            api_bearer_token: None,
+            principal_token: None,
+        });
+        let result = rpc
+            .handle(
+                methods::QUERY_COMPANY_TRACES,
+                serde_json::json!({"statement": "source=another-index-* | head 1"}),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(RpcError::Failed(message)) if message.contains("otel-v1-apm-span-*")
+        ));
+    }
+
+    #[tokio::test]
+    async fn run_debug_methods_reject_invalid_ids_and_operations_before_network_io() {
+        let rpc = CompanySurfacesRpc::new(CompanySurfacesConfig {
+            api_base: "http://127.0.0.1:1".into(),
+            company_id: "00000000-0000-0000-0000-000000000001".into(),
+            api_bearer_token: None,
+            principal_token: None,
+        });
+
+        let invalid_story = rpc
+            .handle(
+                methods::READ_COMPANY_RUN_STORY,
+                serde_json::json!({"runId": "not-a-run"}),
+            )
+            .await;
+        assert!(matches!(
+            invalid_story,
+            Err(RpcError::Failed(message)) if message == "run id must be a UUID"
+        ));
+
+        let repeated_frame = rpc
+            .handle(
+                methods::READ_COMPANY_RUN_DIFF,
+                serde_json::json!({
+                    "runId": "11111111-1111-4111-8111-111111111111",
+                    "fromFrameId": "22222222-2222-4222-8222-222222222222",
+                    "toFrameId": "22222222-2222-4222-8222-222222222222"
+                }),
+            )
+            .await;
+        assert!(matches!(
+            repeated_frame,
+            Err(RpcError::Failed(message)) if message == "frame diff requires two distinct frame ids"
+        ));
+
+        let unsupported_operation = rpc
+            .handle(
+                methods::PREVIEW_COMPANY_RUN_OPERATION,
+                serde_json::json!({
+                    "runId": "11111111-1111-4111-8111-111111111111",
+                    "frameId": "22222222-2222-4222-8222-222222222222",
+                    "operation": "execute"
+                }),
+            )
+            .await;
+        assert!(matches!(
+            unsupported_operation,
+            Err(RpcError::Failed(message)) if message == "operation must be rewind, fork, or replay"
+        ));
+    }
+
+    #[test]
+    fn run_debug_projection_is_bound_to_company_and_run_and_never_mutates_history() {
+        let company_id = "00000000-0000-0000-0000-000000000001";
+        let run_id = "11111111-1111-4111-8111-111111111111";
+        let projected = public_run_debug_projection(
+            serde_json::json!({
+                "schema": "hsm.company_os.run_story.v1",
+                "scope": {"company_id": company_id, "run_id": run_id},
+                "run": {"id": run_id, "status": "error"},
+                "raw_prompt": "must-not-cross"
+            }),
+            company_id,
+            run_id,
+            "run_story",
+            "hsm.company_os.run_story.v1",
+        )
+        .unwrap();
+        assert_eq!(projected["historyMutated"], false);
+        assert_eq!(projected["companyId"], company_id);
+        assert_eq!(projected["runId"], run_id);
+        assert!(!projected.to_string().contains("must-not-cross"));
+
+        let wrong_company = serde_json::json!({
+            "schema": "hsm.company_os.run_story.v1",
+            "scope": {
+                "company_id": "00000000-0000-0000-0000-000000000002",
+                "run_id": run_id
+            }
+        });
+        assert!(
+            public_run_debug_projection(
+                wrong_company,
+                company_id,
+                run_id,
+                "run_story",
+                "hsm.company_os.run_story.v1"
+            )
+            .is_err()
+        );
+
+        let wrong_run = serde_json::json!({
+            "schema": "hsm.company_os.run_story.v1",
+            "scope": {
+                "company_id": company_id,
+                "run_id": "33333333-3333-4333-8333-333333333333"
+            }
+        });
+        assert!(
+            public_run_debug_projection(
+                wrong_run,
+                company_id,
+                run_id,
+                "run_story",
+                "hsm.company_os.run_story.v1"
+            )
+            .is_err()
+        );
+
+        let wrong_schema = serde_json::json!({
+            "schema": "hsm.company_os.run_story.v0",
+            "scope": {"company_id": company_id, "run_id": run_id}
+        });
+        assert!(
+            public_run_debug_projection(
+                wrong_schema,
+                company_id,
+                run_id,
+                "run_story",
+                "hsm.company_os.run_story.v1"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn executor_connector_methods_are_registered_and_validate_locally() {
+        assert!(CompanySurfacesRpc::handles(
+            methods::GET_COMPANY_EXECUTOR_CONNECT_URL
+        ));
+        assert!(CompanySurfacesRpc::handles(
+            methods::READ_COMPANY_EXECUTOR_CONNECTIONS
+        ));
+        assert!(CompanySurfacesRpc::handles(
+            methods::SYNC_COMPANY_EXECUTOR_CONNECTOR
+        ));
+        assert_eq!(
+            validate_executor_namespace(" google_drive ").unwrap(),
+            "google_drive"
+        );
+        assert!(CompanySurfacesRpc::handles(
+            methods::READ_COMPANY_MCP_REGISTRY
+        ));
+        assert!(CompanySurfacesRpc::handles(methods::ADD_COMPANY_CONNECTOR));
+        assert!(CompanySurfacesRpc::handles(
+            methods::DISCOVER_COMPANY_MCP_TOOLS
+        ));
+        assert!(CompanySurfacesRpc::handles(
+            methods::PROMOTE_COMPANY_MCP_TOOL
+        ));
+        assert!(CompanySurfacesRpc::handles(
+            methods::SEARCH_COMPANY_MCP_DIRECTORY
+        ));
+        assert!(CompanySurfacesRpc::handles(
+            methods::TRUST_COMPANY_MCP_CONNECTOR
+        ));
+        assert!(CompanySurfacesRpc::handles(
+            methods::AUTHENTICATE_COMPANY_MCP_CONNECTOR
+        ));
+        assert!(CompanySurfacesRpc::handles(
+            methods::CONNECT_COMPANY_MCP_CONNECTOR
+        ));
+        assert!(CompanySurfacesRpc::handles(
+            methods::INSTALL_COMPANY_MCP_CONNECTOR
+        ));
+        assert!(validate_executor_namespace(" ").is_err());
+        assert!(validate_executor_namespace("google/drive").is_err());
+        assert!(validate_executor_display_name("Google Drive").is_ok());
+        assert!(validate_executor_display_name("bad\nname").is_err());
+    }
+
+    #[test]
+    fn mcp_registry_add_is_validated_before_anything_leaves_the_desktop() {
+        assert_eq!(validate_connector_key(" Acme_MCP ").unwrap(), "acme_mcp");
+        assert!(validate_connector_key("acme/mcp").is_err());
+        assert!(validate_connector_key("").is_err());
+        assert!(validate_connector_key("-leading").is_err());
+
+        assert!(validate_mcp_endpoint("https://mcp.example.com/mcp").is_ok());
+        assert!(validate_mcp_endpoint("http://127.0.0.1:3849/mcp").is_ok());
+        assert!(validate_mcp_endpoint("ftp://mcp.example.com/mcp").is_err());
+        // URL credentials are a secret in the one place everything logs.
+        assert!(validate_mcp_endpoint("https://user:secret@mcp.example.com/mcp").is_err());
+
+        assert_eq!(
+            validate_credential_ref(" ACME_TOKEN ").unwrap(),
+            "ACME_TOKEN"
+        );
+
+        assert_eq!(
+            validate_protocol_version(" 2024-11-05 ").unwrap(),
+            "2024-11-05"
+        );
+        assert!(validate_protocol_version("2025-06-18").is_ok());
+        assert!(validate_protocol_version("latest").is_err());
+        assert!(validate_protocol_version("2024-11-5").is_err());
+        assert!(validate_protocol_version("").is_err());
+        // A pasted secret never gets past this seam.
+        assert!(validate_credential_ref("sk-live-abc.def").is_err());
+        assert!(validate_credential_ref("token with spaces").is_err());
+        assert!(validate_credential_ref("3TOKEN").is_err());
+    }
+
+    #[test]
+    fn executor_browser_handoff_is_loopback_only_and_origin_bound() {
+        assert_eq!(
+            validate_executor_browser_url(
+                "http://127.0.0.1:4788/connect/google_drive?tab=accounts&addAccount=1"
+            )
+            .unwrap(),
+            "http://127.0.0.1:4788/connect/google_drive?tab=accounts&addAccount=1"
+        );
+        assert_eq!(
+            executor_origin("http://127.0.0.1:4788/path?x=1"),
+            "http://127.0.0.1:4788"
+        );
+        for url in [
+            "https://accounts.google.com/oauth",
+            "http://user:pass@127.0.0.1:4788/",
+            "file:///tmp/executor",
+            "http://127.0.0.1:not-a-port/",
+        ] {
+            assert!(
+                validate_executor_browser_url(url).is_err(),
+                "unexpectedly accepted {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn executor_sync_summary_is_secret_free_and_whitelisted() {
+        let summary = public_executor_sync_summary(&serde_json::json!({
+            "sync": {
+                "tool_count": 4,
+                "namespaces_found": ["google_drive"],
+                "connectors_upserted": ["google_drive"],
+                "accounts_upserted": ["executor:google_drive"],
+                "tools_synced": 4,
+                "skipped_namespaces": [],
+                "access_token": "must-not-cross"
+            },
+            "secret": "must-not-cross"
+        }));
+        assert_eq!(summary["toolCount"], 4);
+        assert_eq!(summary["accountsUpserted"][0], "executor:google_drive");
+        assert!(!summary.to_string().contains("must-not-cross"));
+        assert!(!summary.to_string().contains("access_token"));
+    }
+
+    #[tokio::test]
+    async fn agent_chat_methods_are_registered_and_validate_before_network_io() {
+        assert!(CompanySurfacesRpc::handles(methods::ENQUEUE_COMPANY_CHAT));
+        assert!(CompanySurfacesRpc::handles(methods::OBTAIN_COMPANY_CHAT));
+        let rpc = CompanySurfacesRpc::new(CompanySurfacesConfig {
+            api_base: "http://127.0.0.1:3050".into(),
+            company_id: "00000000-0000-0000-0000-000000000001".into(),
+            api_bearer_token: None,
+            principal_token: None,
+        });
+        let invalid = rpc
+            .handle(
+                methods::ENQUEUE_COMPANY_CHAT,
+                serde_json::json!({
+                    "content": "",
+                    "idempotencyKey": "desktop-message-1"
+                }),
+            )
+            .await;
+        assert!(matches!(
+            invalid,
+            Err(RpcError::Failed(message)) if message == "AgentChat content is required"
+        ));
+        assert!(validate_chat_input_kind("tool").is_ok());
+        assert!(validate_chat_input_kind("model").is_err());
+        assert!(validate_chat_content("hello").is_ok());
+        assert!(validate_chat_content(" ").is_err());
+        assert!(validate_idempotency_key("desktop-message-1").is_ok());
+        assert!(validate_idempotency_key(" ").is_err());
+        assert!(parse_company_chat_thread_id("00000000-0000-0000-0000-000000000001").is_ok());
+        assert!(parse_company_chat_thread_id("local-chat-id").is_err());
     }
 
     #[test]
@@ -1910,6 +4542,7 @@ mod tests {
                 "key": "github", "label": "GitHub", "category": "dev",
                 "provider_key": "github", "auth_mode": "bearer",
                 "native_runtime": "native_or_mcp", "notes": "Code hosting.",
+                "executor_namespace": "github_rest",
                 "trigger_kinds": ["webhook", "poll"],
                 "configured_connectors": 1, "linked_accounts": 1, "catalog_tools": 12,
                 "token": "must-not-cross"
@@ -1926,6 +4559,10 @@ mod tests {
         }));
         assert_eq!(connectors.len(), 1);
         assert_eq!(connectors[0].catalog_tools, 12);
+        assert_eq!(
+            connectors[0].executor_namespace.as_deref(),
+            Some("github_rest")
+        );
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].account_ref, "octo");
         assert!(accounts[0].has_auth_state);

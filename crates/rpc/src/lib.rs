@@ -18,11 +18,20 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 
+mod agent_adaptation;
+mod agent_builder;
 mod client;
+mod desktop_control;
 pub mod device_room;
 mod server;
 
+pub use agent_adaptation::{
+    AgentAdaptMessage, AgentConfigurationDraft, CompanyAgentChangeProposal,
+    ProposeCompanyAgentChangeParams,
+};
+pub use agent_builder::*;
 pub use client::{RpcClient, connect_ws};
+pub use desktop_control::*;
 pub use device_room::{
     DeviceFrameHeader, DeviceLink, HostRelay, HostRelayConfig, LinkCache, LinkCacheConfig,
     NudgeHandler, StaticToken, TokenSource, decode_device_frame, device_room_ws_url,
@@ -66,25 +75,115 @@ pub mod methods {
     pub const REPORT_COMPANY_EXTENSION_CRASH: &str = "ReportCompanyExtensionCrash";
     /// Read the Company OS ledger projection used by the native home.
     pub const READ_COMPANY_HOME: &str = "ReadCompanyHome";
+    /// Read current priorities from the host-configured repository's Beads ledger.
+    pub const READ_REPOSITORY_BEADS: &str = "ReadRepositoryBeads";
+    /// Read only the configured company's verified identity. Company settings,
+    /// local paths, webhook URLs and credentials never cross this boundary.
+    pub const READ_COMPANY_IDENTITY: &str = "ReadCompanyIdentity";
+    /// Read one task through the authenticated company-scoped record route.
+    /// Returns bounded public fields and run status, never logs or tool payloads.
+    pub const READ_COMPANY_TASK_DETAIL: &str = "ReadCompanyTaskDetail";
+    /// Read the ranked, evidence-backed Outcome Radar used by the native
+    /// Company OS Pulse surface.
+    pub const READ_COMPANY_PULSE: &str = "ReadCompanyPulse";
+    /// Run one bounded, tenant-scoped, read-only PPL query against the
+    /// disposable Company OS trace projection. Authentication stays in the
+    /// native engine and never crosses into the GPUiX renderer.
+    pub const QUERY_COMPANY_TRACES: &str = "QueryCompanyTraces";
+    /// Stream bounded, sanitized in-progress span metadata for the configured
+    /// company. Credentials remain in the native engine.
+    pub const WATCH_COMPANY_TRACES: &str = "WatchCompanyTraces";
+    /// Read the server-authoritative, tenant-bound run story used by the
+    /// conversational trace debugger. This is evidence only and never mutates
+    /// run history.
+    pub const READ_COMPANY_RUN_STORY: &str = "ReadCompanyRunStory";
+    /// Read the ordered workflow-frame timeline for one Company OS run.
+    pub const READ_COMPANY_RUN_TIMELINE: &str = "ReadCompanyRunTimeline";
+    /// Compare two workflow frames from one run through the authoritative API.
+    pub const READ_COMPANY_RUN_DIFF: &str = "ReadCompanyRunDiff";
+    /// Preview a governed rewind, fork, or replay without executing it.
+    pub const PREVIEW_COMPANY_RUN_OPERATION: &str = "PreviewCompanyRunOperation";
+    /// Read repeated, enacted human decision overrides as a bounded,
+    /// evidence-only desktop projection. This method never proposes,
+    /// promotes, or changes policy.
+    pub const READ_COMPANY_RECURRING_OVERRIDES: &str = "ReadCompanyRecurringOverrides";
     /// Read the bounded, sanitized activity projection for one chat/run.
     pub const READ_COMPANY_ACTIVITY: &str = "ReadCompanyActivity";
+    /// Append one typed AgentChat input without invoking a model. The server
+    /// may create and return a thread when `threadId` is omitted.
+    pub const ENQUEUE_COMPANY_CHAT: &str = "EnqueueCompanyChat";
+    /// Obtain one response over the pending AgentChat inputs for `threadId`.
+    pub const OBTAIN_COMPANY_CHAT: &str = "ObtainCompanyChat";
     /// Stream sanitized activity rows; raw inputs and reasoning never cross.
     pub const WATCH_COMPANY_ACTIVITY: &str = "WatchCompanyActivity";
     /// Read one Company OS workspace file through the authenticated broker.
     pub const READ_WORKSPACE_FILE: &str = "ReadWorkspaceFile";
+    /// List one bounded directory beneath the server-configured company
+    /// workspace root. The renderer can never select an absolute host path.
+    pub const LIST_WORKSPACE_FILES: &str = "ListWorkspaceFiles";
     /// Read one bounded, digest-verified Company OS evidence artifact.
     pub const READ_COMPANY_EVIDENCE: &str = "ReadCompanyEvidence";
     /// Write a workspace file through Company OS authority and return a receipt.
     pub const WRITE_WORKSPACE_FILE: &str = "WriteWorkspaceFile";
     /// Accept an advisory follow-up through Company OS' task/action route.
     pub const ACCEPT_COMPANY_FOLLOW_UP: &str = "AcceptCompanyFollowUp";
+    /// Accept or dismiss one Pulse opportunity through canonical Company OS
+    /// task creation and decision routes.
+    pub const DECIDE_COMPANY_PULSE: &str = "DecideCompanyPulse";
     /// Read the sanitized Company OS workforce roster (`company_agents`).
     /// Read-only projection: adapter configs never cross.
     pub const READ_COMPANY_AGENTS: &str = "ReadCompanyAgents";
     /// Read the imported, secret-free Company OS skill catalog.
     pub const READ_COMPANY_SKILLS: &str = "ReadCompanySkills";
     /// Read connector templates and redacted linked-account identities.
+    /// Read the configured local computer adapter without performing input.
+    pub const GET_COMPANY_DESKTOP_CONTROL_STATUS: &str = "GetCompanyDesktopControlStatus";
     pub const READ_COMPANY_CONNECTORS: &str = "ReadCompanyConnectors";
+    /// Read sign-in availability without starting OAuth or allocating a callback.
+    pub const READ_COMPANY_CONNECTOR_SIGN_IN_SETUP: &str = "ReadCompanyConnectorSignInSetup";
+    /// Begin company-owned OAuth and return only the provider approval URL.
+    pub const START_COMPANY_CONNECTOR_SIGN_IN: &str = "StartCompanyConnectorSignIn";
+    /// Advance the native callback and return redacted connection progress.
+    pub const READ_COMPANY_CONNECTOR_SIGN_IN: &str = "ReadCompanyConnectorSignIn";
+    /// Cancel a pending company-owned OAuth session.
+    pub const CANCEL_COMPANY_CONNECTOR_SIGN_IN: &str = "CancelCompanyConnectorSignIn";
+    /// Ask Company OS for a provider-scoped, secret-free Executor browser URL.
+    /// The desktop opens the returned loopback URL; provider credentials never
+    /// cross the RPC boundary.
+    pub const GET_COMPANY_EXECUTOR_CONNECT_URL: &str = "GetCompanyExecutorConnectUrl";
+    /// Read the current count of Executor connections for one integration.
+    /// Zeron compares this with the handoff baseline and never receives
+    /// provider credentials or token material.
+    pub const READ_COMPANY_EXECUTOR_CONNECTIONS: &str = "ReadCompanyExecutorConnections";
+    /// Sync one provider namespace from Executor into the Company OS connector
+    /// projection, then return the fresh redacted connector snapshot.
+    pub const SYNC_COMPANY_EXECUTOR_CONNECTOR: &str = "SyncCompanyExecutorConnector";
+    /// Read the connector catalog as rows: platform built-ins plus the MCP
+    /// servers this company registered, each with its discovered tools and
+    /// their governance state.
+    pub const READ_COMPANY_MCP_REGISTRY: &str = "ReadCompanyMcpRegistry";
+    /// Register one MCP server in the company's connector catalog. The desktop
+    /// sends an endpoint and a credential *reference*; secret values never
+    /// cross this boundary.
+    pub const ADD_COMPANY_CONNECTOR: &str = "AddCompanyConnector";
+    /// Run `tools/list` against one registered MCP server. Everything it
+    /// advertises is recorded unvetted and propose-only.
+    pub const DISCOVER_COMPANY_MCP_TOOLS: &str = "DiscoverCompanyMcpTools";
+    /// Promote, block, or return one discovered tool to the unvetted default.
+    /// Promotion is the operator act that makes an MCP tool runnable.
+    pub const PROMOTE_COMPANY_MCP_TOOL: &str = "PromoteCompanyMcpTool";
+    /// Search the published MCP server directory. Read-only, and the desktop
+    /// never receives credentials — only what a server publishes about itself.
+    pub const SEARCH_COMPANY_MCP_DIRECTORY: &str = "SearchCompanyMcpDirectory";
+    /// Install one directory entry as a company connector. The desktop sends
+    /// the registry identifier; Company OS resolves where it connects.
+    pub const INSTALL_COMPANY_MCP_CONNECTOR: &str = "InstallCompanyMcpConnector";
+    /// Trust the exact pinned source digest for an installed MCP server.
+    pub const TRUST_COMPANY_MCP_CONNECTOR: &str = "TrustCompanyMcpConnector";
+    /// Resolve the connector's secret reference or start its external OAuth lane.
+    pub const AUTHENTICATE_COMPANY_MCP_CONNECTOR: &str = "AuthenticateCompanyMcpConnector";
+    /// Establish and retain a live MCP session after trust and authentication.
+    pub const CONNECT_COMPANY_MCP_CONNECTOR: &str = "ConnectCompanyMcpConnector";
     /// Read the bounded provider-neutral workflow catalog and one selected
     /// server-authoritative run story for the native graph/replay surface.
     pub const READ_COMPANY_WORKFLOWS: &str = "ReadCompanyWorkflows";
@@ -99,6 +198,13 @@ pub mod methods {
     /// receipt is recorded in the same transaction). Returns the fresh
     /// roster projection for that agent.
     pub const PATCH_COMPANY_AGENT: &str = "PatchCompanyAgent";
+    /// Generate a reviewable instruction draft without executing tools or saving changes.
+    pub const PROPOSE_COMPANY_AGENT_CHANGE: &str = "ProposeCompanyAgentChange";
+    pub const READ_COMPANY_AGENT_BUILDER: &str = "ReadCompanyAgentBuilder";
+    pub const SAVE_COMPANY_AGENT_BUILDER_DRAFT: &str = "SaveCompanyAgentBuilderDraft";
+    pub const CHAT_COMPANY_AGENT_BUILDER: &str = "ChatCompanyAgentBuilder";
+    pub const PREVIEW_COMPANY_AGENT_BUILDER: &str = "PreviewCompanyAgentBuilder";
+    pub const APPLY_COMPANY_AGENT_BUILDER: &str = "ApplyCompanyAgentBuilder";
     /// Replace one agent's governed skill refs without exposing or replacing
     /// the rest of its adapter configuration.
     pub const PATCH_COMPANY_AGENT_SKILLS: &str = "PatchCompanyAgentSkills";
@@ -119,6 +225,20 @@ pub mod methods {
     pub const LIST_MODELS: &str = "ListModels";
     pub const LIST_COMMANDS: &str = "ListCommands";
     pub const QUEUE_COMMAND: &str = "QueueCommand";
+    /// Pending chat messages issued by this desktop. These are the editable
+    /// composer queue, distinct from a harness's slash-command catalog.
+    pub const LIST_PENDING_CHAT_COMMANDS: &str = "ListPendingChatCommands";
+    /// Cancel one still-pending chat command issued by this desktop.
+    pub const CANCEL_PENDING_CHAT_COMMAND: &str = "CancelPendingChatCommand";
+    /// Replace this desktop's pending message rows in one authoritative order.
+    pub const REORDER_PENDING_CHAT_COMMANDS: &str = "ReorderPendingChatCommands";
+    /// Peer delivery fallback for commands whose synchronized rows cannot
+    /// reach the remote host through the edge.
+    pub const RELAY_COMMAND: &str = "RelayCommand";
+    /// Retry a failed or interrupted queued send. The engine mints a fresh
+    /// command attempt only when the original message never landed.
+    /// Params `{chatId}`; IPC-only.
+    pub const RETRY_DELIVERY: &str = "RetryDelivery";
     pub const WATCH_DOC_MESSAGES: &str = "WatchDocMessages";
     /// Nudge every open room client to verify liveness NOW (window focus,
     /// app foregrounded). No params; IPC-only. Each room ignores the hint
@@ -213,6 +333,108 @@ pub mod methods {
     pub const APPLY_UPDATE: &str = "ApplyUpdate";
 }
 
+/// Minimal identity for the company bound by the host, never a client-selected tenant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyIdentity {
+    pub company_id: String,
+    pub display_name: String,
+}
+
+/// Bounded read-only repository work, independent of Company OS task imports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepositoryBeadsSnapshot {
+    pub repository_name: String,
+    pub issues: Vec<RepositoryBead>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepositoryBead {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub priority: Option<u8>,
+    pub issue_type: String,
+    pub assignee: Option<String>,
+    pub description: Option<String>,
+}
+
+pub const COMPANY_TASK_DETAIL_SCHEMA: &str = "company-os.task-detail.v1";
+
+/// Requesting a task does not allow overriding the host's company binding.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReadCompanyTaskDetailParams {
+    pub task_id: String,
+}
+
+/// Allowlisted read-only task record shared by the native UI and host adapter.
+/// Timestamps are normalized RFC 3339; free text is sanitized and bounded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyTaskDetail {
+    pub schema: String,
+    pub company_id: String,
+    pub task_id: String,
+    pub display_number: Option<u32>,
+    pub title: String,
+    pub specification: Option<String>,
+    pub specification_truncated: bool,
+    pub owner: Option<String>,
+    pub state: String,
+    pub requires_human: bool,
+    pub due_at: Option<String>,
+    pub run: Option<CompanyTaskRunSummary>,
+}
+
+/// A run snapshot describes execution status; it is not a quality verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyTaskRunSummary {
+    pub run_id: Option<String>,
+    pub status: String,
+    pub updated_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+/// Versioned, evidence-only projection for the desktop Lessons surface.
+/// A pattern means the same human choice recurred across at least two distinct
+/// decision episodes. It is not a policy recommendation or a quality verdict.
+pub const COMPANY_RECURRING_OVERRIDES_SCHEMA: &str = "company-os.recurring-overrides.v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyRecurringOverridesProjection {
+    pub schema: String,
+    pub company_id: String,
+    pub patterns: Vec<CompanyRecurringOverridePattern>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyRecurringOverridePattern {
+    pub id: String,
+    pub decision_key: String,
+    pub recommended_option: String,
+    pub selected_option: String,
+    pub count: usize,
+    pub mature_outcome_episode_count: usize,
+    pub occurrences: Vec<CompanyRecurringOverrideOccurrence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyRecurringOverrideOccurrence {
+    pub episode_id: String,
+    pub question: String,
+    pub opened_at: String,
+    pub reason: String,
+    pub has_mature_outcome_evidence: bool,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RpcError {
     #[error("unknown method: {0}")]
@@ -305,6 +527,59 @@ mod tests {
         assert_eq!(methods::READ_COMPANY_AGENTS, "ReadCompanyAgents");
         assert_eq!(methods::READ_COMPANY_SKILLS, "ReadCompanySkills");
         assert_eq!(methods::READ_COMPANY_CONNECTORS, "ReadCompanyConnectors");
+        assert_eq!(methods::QUERY_COMPANY_TRACES, "QueryCompanyTraces");
+        assert_eq!(methods::WATCH_COMPANY_TRACES, "WatchCompanyTraces");
+        assert_eq!(methods::LIST_WORKSPACE_FILES, "ListWorkspaceFiles");
+        assert_eq!(methods::READ_COMPANY_RUN_STORY, "ReadCompanyRunStory");
+        assert_eq!(methods::READ_COMPANY_RUN_TIMELINE, "ReadCompanyRunTimeline");
+        assert_eq!(methods::READ_COMPANY_RUN_DIFF, "ReadCompanyRunDiff");
+        assert_eq!(
+            methods::PREVIEW_COMPANY_RUN_OPERATION,
+            "PreviewCompanyRunOperation"
+        );
+        assert_eq!(
+            methods::READ_COMPANY_RECURRING_OVERRIDES,
+            "ReadCompanyRecurringOverrides"
+        );
+        assert_eq!(
+            methods::GET_COMPANY_EXECUTOR_CONNECT_URL,
+            "GetCompanyExecutorConnectUrl"
+        );
+        assert_eq!(
+            methods::READ_COMPANY_EXECUTOR_CONNECTIONS,
+            "ReadCompanyExecutorConnections"
+        );
+        assert_eq!(
+            methods::SYNC_COMPANY_EXECUTOR_CONNECTOR,
+            "SyncCompanyExecutorConnector"
+        );
+        assert_eq!(methods::READ_COMPANY_MCP_REGISTRY, "ReadCompanyMcpRegistry");
+        assert_eq!(methods::ADD_COMPANY_CONNECTOR, "AddCompanyConnector");
+        assert_eq!(
+            methods::DISCOVER_COMPANY_MCP_TOOLS,
+            "DiscoverCompanyMcpTools"
+        );
+        assert_eq!(methods::PROMOTE_COMPANY_MCP_TOOL, "PromoteCompanyMcpTool");
+        assert_eq!(
+            methods::SEARCH_COMPANY_MCP_DIRECTORY,
+            "SearchCompanyMcpDirectory"
+        );
+        assert_eq!(
+            methods::INSTALL_COMPANY_MCP_CONNECTOR,
+            "InstallCompanyMcpConnector"
+        );
+        assert_eq!(
+            methods::TRUST_COMPANY_MCP_CONNECTOR,
+            "TrustCompanyMcpConnector"
+        );
+        assert_eq!(
+            methods::AUTHENTICATE_COMPANY_MCP_CONNECTOR,
+            "AuthenticateCompanyMcpConnector"
+        );
+        assert_eq!(
+            methods::CONNECT_COMPANY_MCP_CONNECTOR,
+            "ConnectCompanyMcpConnector"
+        );
         assert_eq!(methods::READ_COMPANY_WORKFLOWS, "ReadCompanyWorkflows");
         assert_eq!(methods::WATCH_COMPANY_WORKFLOWS, "WatchCompanyWorkflows");
         assert_eq!(

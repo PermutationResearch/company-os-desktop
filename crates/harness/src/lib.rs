@@ -143,6 +143,12 @@ pub trait Harness: Send + Sync {
     fn execution_lane(&self) -> HarnessExecutionLane {
         HarnessExecutionLane::LocalDevelopment
     }
+    /// Whether a user-prompted turn has an authoritative completion signal.
+    /// Prompted turns with this contract must never be parked merely because
+    /// their event stream is temporarily quiet.
+    fn authoritative_prompt_end(&self) -> bool {
+        false
+    }
     fn supports_steering(&self) -> bool;
     fn steering_mode(&self) -> SteeringMode;
     fn reasoning_levels(&self) -> &[ReasoningLevel];
@@ -309,6 +315,16 @@ pub(crate) fn crash_message(
     status: Option<std::process::ExitStatus>,
     stderr: &StderrTail,
 ) -> String {
+    if status.is_none() {
+        return match stderr.snapshot() {
+            Some(tail) => format!(
+                "{name} session ended unexpectedly while its process was still running: {tail}"
+            ),
+            None => {
+                format!("{name} session ended unexpectedly while its process was still running")
+            }
+        };
+    }
     let status = describe_exit(status);
     match stderr.snapshot() {
         Some(tail) => format!("{name} exited unexpectedly ({status}): {tail}"),
@@ -373,6 +389,16 @@ mod provider_error_class_tests {
             code: None,
             message: message.to_owned(),
         }
+    }
+
+    #[test]
+    fn live_child_failure_does_not_claim_the_process_exited() {
+        let stderr = StderrTail::default();
+
+        let message = crash_message("Oh My Pi", None, &stderr);
+
+        assert!(message.contains("process was still running"), "{message}");
+        assert!(!message.contains("exited unexpectedly"), "{message}");
     }
 
     /// Real-world wording from each adapter. Classification is

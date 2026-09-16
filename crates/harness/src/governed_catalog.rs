@@ -73,6 +73,12 @@ fn with_governed_options(mut model: Model) -> Model {
     model
 }
 
+/// Apply the Company OS-only run controls to a static provider catalog. Direct
+/// and development catalogs intentionally never call this helper.
+pub(crate) fn governed_static_catalog(models: Vec<Model>) -> Vec<Model> {
+    models.into_iter().map(with_governed_options).collect()
+}
+
 pub(crate) fn free_router_model(label: &str) -> Model {
     with_governed_options(Model {
         id: "openrouter/free".into(),
@@ -282,5 +288,36 @@ mod tests {
         assert_eq!(omp[0].id, "openrouter/openrouter/free");
         assert!(direct.iter().all(|model| !model.id.contains("ox-alpha")));
         assert!(omp.iter().all(|model| !model.id.contains("ox-alpha")));
+    }
+
+    #[test]
+    fn governed_subscription_catalogs_expose_delegation_off_by_default() {
+        let claude = governed_static_catalog(crate::claude::catalog::static_models());
+        let codex = governed_static_catalog(crate::codex::catalog::static_models());
+
+        for model in claude.iter().chain(codex.iter()) {
+            let option = model
+                .options
+                .iter()
+                .find(|option| option.id == "company_os_allow_subagents")
+                .expect("governed subscription model has delegation option");
+            assert_eq!(option.default_choice, "off");
+            assert!(option.choices.iter().any(|choice| choice.id == "on"));
+        }
+    }
+
+    #[test]
+    fn direct_subscription_catalogs_do_not_expose_company_os_controls() {
+        for model in crate::claude::catalog::static_models()
+            .into_iter()
+            .chain(crate::codex::catalog::static_models())
+        {
+            assert!(
+                model
+                    .options
+                    .iter()
+                    .all(|option| option.id != "company_os_allow_subagents")
+            );
+        }
     }
 }

@@ -185,9 +185,7 @@ fn model_readiness_presentation(
                 None => message.clone(),
             }),
         ),
-        ModelReadiness::Unknown { message } => {
-            ("Check", ReadinessTone::Warning, Some(message.clone()))
-        }
+        ModelReadiness::Unknown { .. } => ("Check", ReadinessTone::Warning, None),
     }
 }
 
@@ -523,7 +521,8 @@ impl Pickers {
             | ComposerInputEvent::ViewportChanged
             | ComposerInputEvent::MentionNavigate(_)
             | ComposerInputEvent::MentionAccept
-            | ComposerInputEvent::MentionDismiss => {}
+            | ComposerInputEvent::MentionDismiss
+            | ComposerInputEvent::Escape => {}
         });
         // Chat selection / config changes must re-render the chips (child views
         // only re-render on their own notify). A selection change also drops
@@ -648,6 +647,29 @@ impl Pickers {
 
     pub fn draft(&self) -> &DraftConfig {
         &self.config
+    }
+
+    /// A new request from Company Home starts at the company boundary. This
+    /// is a draft selection, not a change to saved provider preferences or an
+    /// existing conversation's configuration.
+    pub(crate) fn prepare_company_work(&mut self, cx: &mut Context<Self>) {
+        if self.state.read(cx).selected_chat.is_some() {
+            return;
+        }
+        self.draft_owner = None;
+        if self.config.harness != Some(HarnessId::CompanyOs) {
+            self.config.model = None;
+            self.config.reasoning = None;
+            self.config.model_options.clear();
+        }
+        self.config.harness = Some(HarnessId::CompanyOs);
+        self.ensure_harnesses(false, cx);
+        self.ensure_models(HarnessId::CompanyOs, false, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn is_company_work(&self, cx: &App) -> bool {
+        self.effective_harness(cx) == Some(HarnessId::CompanyOs)
     }
 
     /// Keep the committed harness stable while its chat is actively running,
@@ -998,24 +1020,14 @@ impl Pickers {
         }));
     }
 
-    /// Kick a model load for the effective harness AND every offered one, in
-    /// parallel — by the time the user opens the picker (or switches rail
-    /// tabs) the lists are already there, instead of a per-selection
-    /// "Loading models…" round-trip. Each `ensure_models` call is guarded by
-    /// its slot state, so re-running this every catalog load/render is free.
+    /// Kick a model load for the effective harness only. Loading every offered
+    /// provider at once made a fresh desktop start several broker builds and
+    /// tenant checks in parallel, so the picker could report timeouts before
+    /// the managed Company OS API had finished starting. Other catalogs load
+    /// when their rail is selected and retain the same stale-while-revalidate
+    /// behavior.
     fn prefetch_models(&mut self, cx: &mut Context<Self>) {
-        let mut targets: Vec<HarnessId> = match self.harnesses.ready() {
-            Some(list) => offered_harnesses(list).iter().map(|d| d.id).collect(),
-            None => Vec::new(),
-        };
-        // The committed chat's harness may be outside the offered set (e.g.
-        // disabled after the chat was created) — its models still matter.
-        if let Some(effective) = self.effective_harness(cx)
-            && !targets.contains(&effective)
-        {
-            targets.push(effective);
-        }
-        for harness in targets {
+        if let Some(harness) = self.effective_harness(cx) {
             self.ensure_models(harness, false, cx);
         }
     }
@@ -2487,6 +2499,9 @@ impl Pickers {
     fn popover_frame(&self, width: f32, content: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).clone();
         popover::popover_card(&theme)
+            .id("composer-picker")
+            .role(gpui::Role::Dialog)
+            .aria_label("Choose work settings")
             .w(px(width))
             // zeron caps its tallest picker at min(640px, 75vh).
             .max_h(px(640.0))
@@ -2512,6 +2527,9 @@ impl Pickers {
     ) -> AnyElement {
         let theme = Theme::of(cx).clone();
         popover::popover_card_flush(&theme)
+            .id("composer-model-picker")
+            .role(gpui::Role::Dialog)
+            .aria_label("Choose agent and model")
             .w(px(width))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -4169,6 +4187,13 @@ mod tests {
                 message: "Probe unavailable".into()
             }
             .selectable()
+        );
+        assert_eq!(
+            model_readiness_presentation(&ModelReadiness::Unknown {
+                message: "company-os-command-runner: command registry validation failed: [".into(),
+            }),
+            ("Check", ReadinessTone::Warning, None),
+            "internal readiness diagnostics must never be repeated on model cards"
         );
     }
 

@@ -61,6 +61,13 @@ const DOC_RESIDENT_FLOOR_BYTES: usize = 512 * 1024;
 /// watcher on a roomless doc that renders once and never updates again.
 const EVICT_MIN_IDLE_MS: i64 = 30_000;
 
+const RELAY_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+const RELAY_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+const RELAY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+const RELAY_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_secs(30);
+const RELAY_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+const RELAY_GIVE_UP: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 /// Edge connection config. The bearer is a **provider**, never a snapshot:
 /// every room (re)connect and HTTP request re-reads it, so WorkOS access-token
 /// refreshes (~1h expiry) take effect without an engine restart. Dev bearers
@@ -187,6 +194,14 @@ struct DocHostInner {
     /// on every registry change, and a long run would stack a tick loop per
     /// change without this.
     seed_waiting: Mutex<HashSet<String>>,
+    /// Command ids between processed-ledger claim and outcome resolution.
+    /// This distinguishes a live execution from a command left pending by a
+    /// process crash after the exactly-once claim was persisted.
+    executing: Mutex<HashSet<String>>,
+    /// Peer links used when a remote chat's synchronized rows cannot reach the
+    /// edge. The command remains in the local doc, so relay is a second road,
+    /// not a replacement for durable storage.
+    links: OnceLock<Arc<zeron_rpc::LinkCache>>,
     /// Shared client for sidecar blob PUT/GET (30s timeout, uploads.rs
     /// discipline — diff_sync's untimed client hung on dead links).
     http: reqwest::Client,
@@ -394,6 +409,8 @@ impl DocHost {
                 handles: Mutex::new(HashMap::new()),
                 seeding: Mutex::new(HashSet::new()),
                 seed_waiting: Mutex::new(HashSet::new()),
+                executing: Mutex::new(HashSet::new()),
+                links: OnceLock::new(),
                 http: reqwest::Client::builder()
                     .timeout(std::time::Duration::from_secs(30))
                     .build()
@@ -1856,7 +1873,7 @@ impl DocHost {
             payload,
             SessionCommandPayload::Run { .. } | SessionCommandPayload::Steer { .. }
         );
-        handle.doc.queue_command(&SessionCommandEntry {
+        let entry = SessionCommandEntry {
             id: id.clone(),
             payload,
             issued_by: self.inner.config.device_id.clone(),
@@ -1865,7 +1882,8 @@ impl DocHost {
             expires_at: Some(now + COMMAND_DEFAULT_TTL_MS),
             status: SessionCommandStatus::Pending,
             resolution: None,
-        })?;
+        };
+        handle.doc.queue_command(&entry)?;
         // Sending a message revives an archived chat: the user is acting in it
         // again, so the LWW row flips back to active on every device. Best-
         // effort — the command itself is durable regardless.
@@ -1886,7 +1904,257 @@ impl DocHost {
         // the command is durable in the doc either way (a host that opens the chat
         // for any other reason still executes it).
         self.nudge_remote_host(chat_id);
+        self.spawn_command_delivery(chat_id, entry);
         Ok(id)
+    }
+
+    /// Commands this desktop can still change through the composer. The doc
+    /// remains the shared authority: another viewport sees the same rows, and
+    /// a crash/reconnect simply re-reads them. Host outcomes and commands from
+    /// another device are deliberately excluded.
+    pub fn pending_chat_commands(
+        &self,
+        chat_id: &str,
+    ) -> Result<Vec<SessionCommandEntry>, EngineError> {
+        let handle = self.open(chat_id)?;
+        let executing = lock(&self.inner.executing).clone();
+        Ok(handle
+            .doc
+            .read_commands()?
+            .into_iter()
+            .filter(|entry| {
+                zeron_doc::can_composer_cancel(entry, &self.inner.config.device_id)
+                    && !executing.contains(&entry.id)
+                    && matches!(
+                        &entry.payload,
+                        SessionCommandPayload::Run { .. } | SessionCommandPayload::Steer { .. }
+                    )
+            })
+            .collect())
+    }
+
+    pub fn cancel_pending_chat_command(
+        &self,
+        chat_id: &str,
+        command_id: &str,
+    ) -> Result<(), EngineError> {
+        let handle = self.open(chat_id)?;
+        let command = handle
+            .doc
+            .read_commands()?
+            .into_iter()
+            .find(|entry| entry.id == command_id)
+            .ok_or_else(|| EngineError::Other("pending chat command was not found".into()))?;
+        if lock(&self.inner.executing).contains(command_id) {
+            return Err(EngineError::Other(
+                "queued command is already being processed".into(),
+            ));
+        }
+        if !zeron_doc::can_composer_cancel(&command, &self.inner.config.device_id) {
+            return Err(EngineError::Other(
+                "only this desktop can cancel its own pending command".into(),
+            ));
+        }
+        handle.doc.set_command_status(
+            command_id,
+            SessionCommandStatus::Cancelled,
+            Some("cancelled by composer"),
+        )?;
+        self.save_snapshot(&handle);
+        Ok(())
+    }
+
+    /// Reorder the editable queue without mutating immutable command payloads.
+    /// The old rows receive terminal `cancelled` outcomes and fresh pending
+    /// rows are appended in the requested order. The replacement is durable,
+    /// sync-visible, and still protected by the normal exactly-once ids.
+    pub fn reorder_pending_chat_commands(
+        &self,
+        chat_id: &str,
+        command_ids: &[String],
+    ) -> Result<Vec<SessionCommandEntry>, EngineError> {
+        let handle = self.open(chat_id)?;
+        let executing = lock(&self.inner.executing).clone();
+        let current: Vec<SessionCommandEntry> = handle
+            .doc
+            .read_commands()?
+            .into_iter()
+            .filter(|entry| {
+                zeron_doc::can_composer_cancel(entry, &self.inner.config.device_id)
+                    && !executing.contains(&entry.id)
+                    && matches!(
+                        &entry.payload,
+                        SessionCommandPayload::Run { .. } | SessionCommandPayload::Steer { .. }
+                    )
+            })
+            .collect();
+        if current.len() != command_ids.len() {
+            return Err(EngineError::Other(
+                "queued messages changed; refresh before reordering".into(),
+            ));
+        }
+        let by_id: HashMap<&str, &SessionCommandEntry> = current
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry))
+            .collect();
+        let unique: HashSet<&str> = command_ids.iter().map(String::as_str).collect();
+        if unique.len() != command_ids.len()
+            || command_ids
+                .iter()
+                .any(|id| !by_id.contains_key(id.as_str()))
+        {
+            return Err(EngineError::Other(
+                "reorder must contain every editable queued message exactly once".into(),
+            ));
+        }
+        if current
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .eq(command_ids.iter().map(String::as_str))
+        {
+            return Ok(current);
+        }
+
+        for entry in &current {
+            handle.doc.set_command_status(
+                &entry.id,
+                SessionCommandStatus::Cancelled,
+                Some("reordered by composer"),
+            )?;
+        }
+        let base = now_ms();
+        let mut replacements = Vec::with_capacity(command_ids.len());
+        for (index, old_id) in command_ids.iter().enumerate() {
+            let old = by_id[old_id.as_str()];
+            let issued_at = base.saturating_add(index as i64);
+            let replacement = SessionCommandEntry {
+                id: new_id(),
+                payload: old.payload.clone(),
+                issued_by: self.inner.config.device_id.clone(),
+                issued_at,
+                based_on: old.based_on.clone(),
+                expires_at: Some(issued_at + COMMAND_DEFAULT_TTL_MS),
+                status: SessionCommandStatus::Pending,
+                resolution: None,
+            };
+            handle.doc.queue_command(&replacement)?;
+            replacements.push(replacement);
+        }
+        self.save_snapshot(&handle);
+        self.nudge_remote_host(chat_id);
+        for entry in replacements.iter().cloned() {
+            self.spawn_command_delivery(chat_id, entry);
+        }
+        Ok(replacements)
+    }
+
+    pub fn set_links(&self, links: Arc<zeron_rpc::LinkCache>) {
+        let _ = self.inner.links.set(links);
+    }
+
+    fn remote_host_for(&self, chat_id: &str) -> Option<String> {
+        let workspace = self.workspace()?;
+        let host = workspace.chat(chat_id).ok().flatten()?.device_id;
+        (host != self.inner.config.device_id).then_some(host)
+    }
+
+    fn rows_flushed(&self, chat_id: &str) -> bool {
+        let handle = lock(&self.inner.handles).get(chat_id).cloned();
+        let Some(handle) = handle else { return false };
+        if let Some(chat2) = lock(&handle.chat2).as_ref() {
+            let stats = chat2.stats();
+            return stats.connected && stats.pending_pushes == 0;
+        }
+        lock(&handle.room)
+            .as_ref()
+            .is_some_and(|room| room.stats().connected)
+    }
+
+    fn spawn_command_delivery(&self, chat_id: &str, entry: SessionCommandEntry) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let host = self.clone();
+        let chat = chat_id.to_string();
+        self.spawn_worker_on(&runtime, async move {
+            let Some(target) = host.remote_host_for(&chat) else { return };
+            let grace_end = tokio::time::Instant::now() + RELAY_GRACE;
+            while tokio::time::Instant::now() < grace_end {
+                if host.rows_flushed(&chat) { return; }
+                tokio::time::sleep(RELAY_POLL).await;
+            }
+            let deadline = tokio::time::Instant::now() + RELAY_GIVE_UP;
+            let mut backoff = RELAY_BACKOFF;
+            loop {
+                if host.rows_flushed(&chat) { return; }
+                match host.relay_command(&target, &chat, &entry).await {
+                    Ok(_) => return,
+                    Err(error) => tracing::warn!(chat = %chat, device = %target, %error, "peer relay retrying"),
+                }
+                if tokio::time::Instant::now() >= deadline { return; }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(RELAY_BACKOFF_CAP);
+            }
+        });
+    }
+
+    async fn relay_command(
+        &self,
+        target: &str,
+        chat_id: &str,
+        entry: &SessionCommandEntry,
+    ) -> Result<(), String> {
+        let links = self
+            .inner
+            .links
+            .get()
+            .ok_or_else(|| "peer links unavailable".to_string())?;
+        let client = links
+            .client(target)
+            .await
+            .map_err(|error| format!("peer link: {error}"))?;
+        let call = client.call(
+            zeron_rpc::methods::RELAY_COMMAND,
+            serde_json::json!({
+                "chatId": chat_id,
+                "entry": entry,
+            }),
+        );
+        match tokio::time::timeout(RELAY_CALL_TIMEOUT, call).await {
+            Err(_) => {
+                links.invalidate(target);
+                Err("relay call timed out".into())
+            }
+            Ok(Err(error)) => {
+                links.invalidate(target);
+                Err(format!("relay call failed: {error}"))
+            }
+            Ok(Ok(_)) => Ok(()),
+        }
+    }
+
+    pub async fn ingest_relayed_command(
+        &self,
+        chat_id: &str,
+        entry: SessionCommandEntry,
+    ) -> Result<(), EngineError> {
+        let handle = self.open(chat_id)?;
+        let sessions = self
+            .sessions()
+            .ok_or_else(|| EngineError::Other("executor unavailable".into()))?;
+        if self.inner.store.is_processed(&entry.id).unwrap_or(false) {
+            return Ok(());
+        }
+        if !self.inner.store.mark_processed(&entry.id)? {
+            return Ok(());
+        }
+        let result = self.execute(&sessions, &handle, &entry).await;
+        let (status, resolution) = match result {
+            Ok(outcome) => outcome,
+            Err(error) => (SessionCommandStatus::Rejected, Some(error.to_string())),
+        };
+        self.resolve_command(&handle, &entry.id, status, resolution.as_deref());
+        Ok(())
     }
 
     /// POST `{edge}/device/{host}/nudge {chatId}` when the chat's workspace row names
@@ -1941,6 +2209,114 @@ impl DocHost {
                 }
             }
         });
+    }
+
+    /// Retry a failed or interrupted send without mutating the original
+    /// command. Exactly-once is keyed by command id, so a retry receives a
+    /// fresh id while retaining the client message id used to deduplicate the
+    /// transcript entry. A delivered message is never reissued.
+    pub fn retry_delivery(&self, chat_id: &str) -> Result<(), EngineError> {
+        let handle = self.open(chat_id)?;
+        if let Some(chat2) = lock(&handle.chat2).as_ref() {
+            chat2.redial();
+        }
+        self.nudge_remote_host(chat_id);
+
+        let commands = handle.doc.read_commands()?;
+        let messages = handle.doc.read_entries().unwrap_or_default();
+        let message_landed = |message_id: &str| messages.iter().any(|m| m.id == message_id);
+        let mut latest_dead: HashMap<String, &SessionCommandEntry> = HashMap::new();
+
+        for command in &commands {
+            let Some(message_id) = (match &command.payload {
+                SessionCommandPayload::Run { message_id, .. } => Some(message_id.as_str()),
+                SessionCommandPayload::Steer { message_id, .. } => message_id.as_deref(),
+                _ => None,
+            }) else {
+                continue;
+            };
+            if message_landed(message_id) {
+                continue;
+            }
+
+            let dead = match command.status {
+                SessionCommandStatus::Rejected => true,
+                SessionCommandStatus::Pending => {
+                    self.inner.store.is_processed(&command.id).unwrap_or(false)
+                        && !lock(&self.inner.executing).contains(&command.id)
+                }
+                _ => false,
+            };
+            if !dead {
+                continue;
+            }
+
+            let live_attempt = commands.iter().any(|other| {
+                other.id != command.id
+                    && other.status == SessionCommandStatus::Pending
+                    && !self.inner.store.is_processed(&other.id).unwrap_or(false)
+                    && match (&other.payload, &command.payload) {
+                        (
+                            SessionCommandPayload::Run { message_id: a, .. },
+                            SessionCommandPayload::Run { message_id: b, .. },
+                        ) => a == b,
+                        (
+                            SessionCommandPayload::Steer { message_id: a, .. },
+                            SessionCommandPayload::Steer { message_id: b, .. },
+                        ) => a == b,
+                        _ => false,
+                    }
+            });
+            if live_attempt {
+                continue;
+            }
+
+            match latest_dead.entry(message_id.to_string()) {
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    if command.issued_at > slot.get().issued_at {
+                        slot.insert(command);
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(command);
+                }
+            }
+        }
+
+        for old in latest_dead.values() {
+            if old.status == SessionCommandStatus::Pending {
+                self.resolve_command(
+                    &handle,
+                    &old.id,
+                    SessionCommandStatus::Rejected,
+                    Some("interrupted before completion — superseded by retry"),
+                );
+            }
+            let now = now_ms();
+            let retry = SessionCommandEntry {
+                id: new_id(),
+                payload: old.payload.clone(),
+                issued_by: self.inner.config.device_id.clone(),
+                issued_at: now,
+                based_on: messages.last().map(|message| CommandBasedOn {
+                    turn_id: Some(message.id.clone()),
+                    frontier: None,
+                }),
+                expires_at: Some(now + COMMAND_DEFAULT_TTL_MS),
+                status: SessionCommandStatus::Pending,
+                resolution: None,
+            };
+            tracing::info!(chat = %chat_id, old = %old.id, new = %retry.id,
+                "retry re-issued a dead send attempt");
+            handle.doc.queue_command(&retry)?;
+        }
+
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let host = self.clone();
+            let handle = handle.clone();
+            self.spawn_worker(async move { host.drain_commands(&handle).await });
+        }
+        Ok(())
     }
 
     /// Upload a tool result's full output/diff to the R2 sidecar
@@ -2101,6 +2477,24 @@ impl DocHost {
                 }
             };
             let is_processed = |id: &str| self.inner.store.is_processed(id).unwrap_or(false);
+            // A command can survive a crash after its exactly-once claim but
+            // before its outcome write. It cannot execute again under the old
+            // id, so make the failure explicit and retryable.
+            for command in &commands {
+                if command.status == SessionCommandStatus::Pending
+                    && !skipped.contains(&command.id)
+                    && is_processed(&command.id)
+                    && !lock(&self.inner.executing).contains(&command.id)
+                {
+                    self.resolve_command(
+                        handle,
+                        &command.id,
+                        SessionCommandStatus::Rejected,
+                        Some("interrupted before completion — retry to send again"),
+                    );
+                    skipped.insert(command.id.clone());
+                }
+            }
             let Some(entry) = commands
                 .iter()
                 .find(|c| {
@@ -2125,10 +2519,15 @@ impl DocHost {
                     turn_is_past: &turn_is_past,
                 },
             );
+            if !lock(&self.inner.executing).insert(entry.id.clone()) {
+                skipped.insert(entry.id.clone());
+                continue;
+            }
             // Mark BEFORE executing: a crash mid-execution must never double-run a
             // command whose side effect may already have happened.
             if let Err(err) = self.inner.store.mark_processed(&entry.id) {
                 tracing::error!(chat = %handle.chat_id, error = %err, "processed-ledger write failed; halting drain");
+                lock(&self.inner.executing).remove(&entry.id);
                 return;
             }
             match disposition {
@@ -2149,6 +2548,7 @@ impl DocHost {
                     self.resolve_command(handle, &entry.id, status, resolution.as_deref());
                 }
             }
+            lock(&self.inner.executing).remove(&entry.id);
         }
     }
 

@@ -104,6 +104,27 @@ struct QueueCommandParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct CancelPendingCommandParams {
+    chat_id: String,
+    command_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReorderPendingCommandsParams {
+    chat_id: String,
+    command_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayCommandParams {
+    chat_id: String,
+    entry: zeron_doc::SessionCommandEntry,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RepoPathParams {
     /// `repoPath` per §3.5 (the §2.1 shorthand `repo` is accepted as an alias).
     #[serde(alias = "repo")]
@@ -1078,6 +1099,44 @@ impl RpcService for EngineRpc {
                     .queue_command(&p.chat_id, p.command)
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&serde_json::json!({ "commandId": command_id }))
+            }
+            methods::LIST_PENDING_CHAT_COMMANDS => {
+                let p: ChatParams = parse_params(params)?;
+                let commands = self
+                    .doc_host
+                    .pending_chat_commands(&p.chat_id)
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&commands)
+            }
+            methods::CANCEL_PENDING_CHAT_COMMAND => {
+                let p: CancelPendingCommandParams = parse_params(params)?;
+                self.doc_host
+                    .cancel_pending_chat_command(&p.chat_id, &p.command_id)
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&serde_json::json!({ "ok": true }))
+            }
+            methods::REORDER_PENDING_CHAT_COMMANDS => {
+                let p: ReorderPendingCommandsParams = parse_params(params)?;
+                let commands = self
+                    .doc_host
+                    .reorder_pending_chat_commands(&p.chat_id, &p.command_ids)
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&commands)
+            }
+            methods::RELAY_COMMAND => {
+                let p: RelayCommandParams = parse_params(params)?;
+                self.doc_host
+                    .ingest_relayed_command(&p.chat_id, p.entry)
+                    .await
+                    .map_err(|error| RpcError::Failed(error.to_string()))?;
+                RpcReply::value(&serde_json::json!({ "ok": true }))
+            }
+            methods::RETRY_DELIVERY => {
+                let p: ChatParams = parse_params(params)?;
+                self.doc_host
+                    .retry_delivery(&p.chat_id)
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&serde_json::json!({}))
             }
             methods::WATCH_DOC_MESSAGES => {
                 let p: ChatParams = parse_params(params)?;

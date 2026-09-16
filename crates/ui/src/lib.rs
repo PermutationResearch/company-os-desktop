@@ -15,6 +15,7 @@
 pub mod app_menus;
 pub mod appearance;
 pub mod attachments;
+pub mod background;
 pub mod changes;
 pub mod company;
 pub mod composer;
@@ -153,11 +154,9 @@ pub fn run_app(config: UiConfig, app_quit_hook: Option<AppQuitHook>) {
         // final one on the very first frame, or the window flashes the wrong
         // palette while settings load.
         let data_dir = config.boot().data_dir.clone();
-        appearance::init(
-            settings::UiSettings::load(&data_dir).appearance,
-            data_dir,
-            cx,
-        );
+        let ui_settings = settings::UiSettings::load(&data_dir);
+        appearance::init(ui_settings.appearance, data_dir.clone(), cx);
+        background::init(ui_settings.chat_background, data_dir, cx);
         composer::init(cx);
         terminal::panel::init(cx);
         app_menus::init(cx);

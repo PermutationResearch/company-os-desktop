@@ -1,5 +1,11 @@
 # Packaging
 
+> The existing package scripts still assemble the raw-GPUI donor binary and
+> are not the self-serve release path. The canonical customer bundle must use
+> `apps/gpuix/dist/company-os-desktop` as its UI executable and package the
+> headless Rust engine separately as `company-os-runtime`, together with
+> `hsm_console`, PostgreSQL, pgvector, migrations, and lifecycle helpers.
+
 ## Linux (implemented)
 
 ```sh

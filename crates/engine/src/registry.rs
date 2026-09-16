@@ -1,6 +1,6 @@
-//! HarnessRegistry — the engine's harness catalog: eager instances (mock) plus lazy
-//! slots resolved on first use (claude-code spawns subprocess discovery; codex/cursor
-//! later). Lazy slots carry a static descriptor so `ListHarnesses` never forces a spawn.
+//! HarnessRegistry — the engine's harness catalog: eager instances (mock) plus
+//! lazy Company OS broker adapters resolved on first use. Lazy slots carry a
+//! static descriptor so `ListHarnesses` never forces a spawn.
 //!
 //! Also owns the device's harness ENABLEMENT (Settings → Agents): which harnesses
 //! this device's composer offers, persisted in `{data_dir}/harness-prefs.json`.
@@ -13,9 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use zeron_harness::{
-    Harness, HarnessError, compatible::OpenAiCompatibleHarness, mock::MockHarness,
-};
+use zeron_harness::{Harness, HarnessError, mock::MockHarness};
 use zeron_proto::{AgentEvent, DoneStatus, HarnessId, ReasoningLevel, SteeringMode};
 
 /// What `ListHarnesses` reports per harness.
@@ -43,9 +41,9 @@ fn default_installed() -> bool {
     true
 }
 
-/// Company OS Desktop defaults to the governed Company OS boundary. Direct
-/// model harnesses remain available for explicit local/dev opt-in, but cannot
-/// become a source of Company OS business truth.
+/// Company OS Desktop defaults to the governed Company OS boundary. Provider
+/// and model choices are adapters within that boundary, never alternate
+/// sources of business authority.
 pub fn default_enabled() -> Vec<HarnessId> {
     vec![HarnessId::CompanyOs]
 }
@@ -71,35 +69,9 @@ fn describe(harness: &dyn Harness) -> HarnessDescriptor {
 }
 
 fn provider_harness(id: HarnessId) -> Result<Arc<dyn Harness>, HarnessError> {
-    let lane = zeron_harness::runtime_policy::provider_lane(
-        id,
-        zeron_harness::runtime_policy::configured_lane(),
-    );
-    match lane {
-        zeron_harness::HarnessExecutionLane::CompanyOsBroker => {
-            zeron_harness::AcpHarness::governed(id)
-                .map(|harness| Arc::new(harness) as Arc<dyn Harness>)
-                .ok_or_else(|| HarnessError::Protocol(format!("{id:?} has no governed lane")))
-        }
-        zeron_harness::HarnessExecutionLane::LocalDevelopment => {
-            if id == HarnessId::OpenRouter {
-                return OpenAiCompatibleHarness::openrouter_from_env()
-                    .map(|harness| Arc::new(harness) as Arc<dyn Harness>);
-            }
-            let harness = match id {
-                HarnessId::ClaudeCode => zeron_harness::AcpHarness::claude(),
-                HarnessId::Codex => zeron_harness::AcpHarness::codex(),
-                HarnessId::Pi => zeron_harness::AcpHarness::pi(),
-                HarnessId::Omp => zeron_harness::AcpHarness::omp(),
-                _ => {
-                    return Err(HarnessError::Protocol(format!(
-                        "{id:?} is not a brokered provider"
-                    )));
-                }
-            };
-            Ok(Arc::new(harness) as Arc<dyn Harness>)
-        }
-    }
+    zeron_harness::AcpHarness::governed(id)
+        .map(|harness| Arc::new(harness) as Arc<dyn Harness>)
+        .ok_or_else(|| HarnessError::Protocol(format!("{id:?} has no Company OS broker lane")))
 }
 
 fn provider_installed(id: HarnessId) -> bool {
@@ -108,11 +80,9 @@ fn provider_installed(id: HarnessId) -> bool {
         .unwrap_or(false)
 }
 
-/// Steering support for a provider's static descriptor. Must mirror what
-/// `provider_harness` will resolve (the descriptor-stability rule): governed
-/// broker sessions refuse persistent steering, local/direct sessions accept
-/// it. Computed from the configured lane at registry construction so the
-/// catalog entry never flips when the slot is first resolved.
+/// Steering support for a provider's static descriptor. Governed broker
+/// sessions refuse persistent steering; the catalog must never imply that a
+/// direct provider process is available from Company OS Desktop.
 fn provider_supports_steering(id: HarnessId) -> bool {
     zeron_harness::runtime_policy::provider_lane(
         id,
@@ -351,9 +321,8 @@ impl HarnessRegistry {
     }
 }
 
-/// The production registry: MockHarness (hidden from production pickers) plus lazy
-/// ACP slots and environment-configured OpenAI-compatible slots. Direct
-/// providers are never passed the Company OS ACP context or tools.
+/// The production registry: MockHarness (hidden from production pickers) plus
+/// only Company OS and broker-admitted provider adapters.
 pub fn default_registry() -> HarnessRegistry {
     // Warm the login-shell PATH snapshot in the background so the first
     // claude/codex resolve doesn't pay the shell-startup latency inline.
@@ -469,61 +438,6 @@ pub fn default_registry() -> HarnessRegistry {
         Box::new(|| provider_installed(HarnessId::Codex)),
         Box::new(|| provider_harness(HarnessId::Codex)),
     );
-    // Cursor Agent over ACP (`cursor-agent acp`), same lazy pattern: the
-    // static descriptor mirrors AcpHarness::cursor() exactly. No steering
-    // extension (turn boundaries) and no effort ladder — Cursor bakes effort
-    // into the model id's bracket suffix instead of a `thought_level` option.
-    registry.register_lazy(
-        HarnessDescriptor {
-            id: HarnessId::Cursor,
-            name: "Cursor".into(),
-            supports_steering: true,
-            steering_mode: SteeringMode::TurnBoundary,
-            reasoning_levels: Vec::new(),
-            installed: true,
-            enabled: None,
-        },
-        Box::new(|| zeron_harness::AcpHarness::cursor().installed()),
-        Box::new(|| Ok(Arc::new(zeron_harness::AcpHarness::cursor()) as Arc<dyn Harness>)),
-    );
-    // Grok Build over ACP, same lazy pattern: the static descriptor mirrors
-    // AcpHarness::grok() exactly. No `_session/steering` extension yet, so
-    // steers deliver at turn boundaries; the effort ladder applies per
-    // session via the `thought_level` config option.
-    registry.register_lazy(
-        HarnessDescriptor {
-            id: HarnessId::Grok,
-            name: "Grok".into(),
-            supports_steering: true,
-            steering_mode: SteeringMode::TurnBoundary,
-            reasoning_levels: vec![
-                ReasoningLevel::Low,
-                ReasoningLevel::Medium,
-                ReasoningLevel::High,
-            ],
-            installed: true,
-            enabled: None,
-        },
-        Box::new(|| zeron_harness::AcpHarness::grok().installed()),
-        Box::new(|| Ok(Arc::new(zeron_harness::AcpHarness::grok()) as Arc<dyn Harness>)),
-    );
-    // Hermes Agent over ACP (`hermes acp`), same lazy pattern: the static
-    // descriptor mirrors AcpHarness::hermes() exactly. No steering extension
-    // (turn boundaries) and no effort ladder — Hermes exposes no effort
-    // config over ACP today (hybrid reasoning is model-internal).
-    registry.register_lazy(
-        HarnessDescriptor {
-            id: HarnessId::Hermes,
-            name: "Hermes".into(),
-            supports_steering: true,
-            steering_mode: SteeringMode::TurnBoundary,
-            reasoning_levels: Vec::new(),
-            installed: true,
-            enabled: None,
-        },
-        Box::new(|| zeron_harness::AcpHarness::hermes().installed()),
-        Box::new(|| Ok(Arc::new(zeron_harness::AcpHarness::hermes()) as Arc<dyn Harness>)),
-    );
     // pi over ACP (community `pi-acp` adapter), same lazy pattern: the static
     // descriptor mirrors AcpHarness::pi() exactly — turn-boundary steering,
     // pi's thinking ladder minus its "off" tier.
@@ -547,10 +461,9 @@ pub fn default_registry() -> HarnessRegistry {
         Box::new(|| provider_installed(HarnessId::Pi)),
         Box::new(|| provider_harness(HarnessId::Pi)),
     );
-    // Oh My Pi ships its own native ACP server (`omp acp`). It is a distinct
-    // picker choice; in the default lane its run is admitted by Company OS
-    // through the provider broker, while COMPANY_OS_DESKTOP_RUNTIME=direct
-    // keeps the explicit local/development constructor available.
+    // Oh My Pi ships its own native ACP server (`omp acp`). It remains a
+    // distinct adapter choice, but every run is admitted by Company OS through
+    // the provider broker.
     registry.register_lazy(
         HarnessDescriptor {
             id: HarnessId::Omp,
@@ -583,19 +496,6 @@ pub fn default_registry() -> HarnessRegistry {
         },
         Box::new(|| provider_installed(HarnessId::OpenRouter)),
         Box::new(|| provider_harness(HarnessId::OpenRouter)),
-    );
-    registry.register_lazy(
-        HarnessDescriptor {
-            id: HarnessId::Local,
-            name: "Local models".into(),
-            supports_steering: false,
-            steering_mode: SteeringMode::TurnBoundary,
-            reasoning_levels: Vec::new(),
-            installed: false,
-            enabled: None,
-        },
-        Box::new(|| OpenAiCompatibleHarness::configured(HarnessId::Local)),
-        Box::new(|| Ok(Arc::new(OpenAiCompatibleHarness::local_from_env()?) as Arc<dyn Harness>)),
     );
     registry
 }
@@ -651,13 +551,9 @@ mod tests {
                 HarnessId::CompanyOs,
                 HarnessId::ClaudeCode,
                 HarnessId::Codex,
-                HarnessId::Cursor,
-                HarnessId::Grok,
-                HarnessId::Hermes,
                 HarnessId::Pi,
                 HarnessId::Omp,
                 HarnessId::OpenRouter,
-                HarnessId::Local,
             ]
         );
         assert!(registry.resolve(HarnessId::Mock).is_ok());
@@ -669,31 +565,6 @@ mod tests {
         // cheap; CLI discovery is deferred to models()/run()).
         let codex = registry.resolve(HarnessId::Codex).unwrap();
         assert_eq!(codex.id(), HarnessId::Codex);
-        // Grok resolves through the shared ACP harness; its descriptor must
-        // mirror the resolved harness (descriptor-stability rule).
-        let grok = registry.resolve(HarnessId::Grok).unwrap();
-        assert_eq!(grok.id(), HarnessId::Grok);
-        assert_eq!(grok.display_name(), "Grok");
-        assert_eq!(grok.steering_mode(), SteeringMode::TurnBoundary);
-        assert_eq!(
-            grok.reasoning_levels(),
-            &[
-                ReasoningLevel::Low,
-                ReasoningLevel::Medium,
-                ReasoningLevel::High
-            ]
-        );
-        // Cursor, Hermes and Pi mirror their specs the same way.
-        let cursor = registry.resolve(HarnessId::Cursor).unwrap();
-        assert_eq!(cursor.id(), HarnessId::Cursor);
-        assert_eq!(cursor.display_name(), "Cursor");
-        assert_eq!(cursor.steering_mode(), SteeringMode::TurnBoundary);
-        assert!(cursor.reasoning_levels().is_empty());
-        let hermes = registry.resolve(HarnessId::Hermes).unwrap();
-        assert_eq!(hermes.id(), HarnessId::Hermes);
-        assert_eq!(hermes.display_name(), "Hermes");
-        assert_eq!(hermes.steering_mode(), SteeringMode::TurnBoundary);
-        assert!(hermes.reasoning_levels().is_empty());
         let pi = registry.resolve(HarnessId::Pi).unwrap();
         assert_eq!(pi.id(), HarnessId::Pi);
         assert_eq!(pi.display_name(), "Pi");
@@ -714,10 +585,7 @@ mod tests {
         assert_eq!(omp.display_name(), "Oh My Pi");
         assert_eq!(omp.steering_mode(), SteeringMode::TurnBoundary);
         assert_eq!(omp.reasoning_levels(), pi.reasoning_levels());
-        // Direct slots are environment-backed; their factory may resolve in a
-        // configured developer environment and otherwise reports NotInstalled.
         let _ = registry.resolve(HarnessId::OpenRouter);
-        let _ = registry.resolve(HarnessId::Local);
     }
 
     #[test]
@@ -743,17 +611,17 @@ mod tests {
     #[test]
     fn default_registry_resolves_brokered_provider_slots_through_company_os() {
         let registry = default_registry();
-        for id in [
-            HarnessId::ClaudeCode,
-            HarnessId::Codex,
-            HarnessId::Pi,
-            HarnessId::Omp,
-        ] {
+        for id in registry
+            .descriptors()
+            .into_iter()
+            .map(|descriptor| descriptor.id)
+            .filter(|id| *id != HarnessId::Mock)
+        {
             let harness = registry.resolve(id).expect("provider slot resolves");
             assert_eq!(
                 harness.execution_lane(),
                 zeron_harness::HarnessExecutionLane::CompanyOsBroker,
-                "{id:?} must default to the Company OS broker"
+                "every production adapter, including {id:?}, must use Company OS authority"
             );
         }
     }

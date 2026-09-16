@@ -83,12 +83,55 @@ pub struct CompanyWorkflowStoryProjection {
     pub conversation: Vec<WorkflowInspectorItemProjection>,
     #[serde(default)]
     pub receipts: Vec<WorkflowInspectorItemProjection>,
+    #[serde(default)]
+    pub trust: WorkflowTrustVerdictProjection,
     pub controller: WorkflowControllerProjection,
     #[serde(default)]
     pub decisions: Vec<WorkflowDecisionProjection>,
     pub economics: WorkflowEconomicsProjection,
     #[serde(default)]
     pub replay_max_event_seq: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowTrustAxisProjection {
+    pub state: String,
+    pub label: String,
+    #[serde(default)]
+    pub reason_codes: Vec<String>,
+    #[serde(default)]
+    pub evidence_refs: Vec<WorkflowEvidenceRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowTrustVerdictProjection {
+    pub schema: String,
+    pub execution_integrity: WorkflowTrustAxisProjection,
+    pub outcome_quality: WorkflowTrustAxisProjection,
+    pub recommendation: String,
+}
+
+impl Default for WorkflowTrustVerdictProjection {
+    fn default() -> Self {
+        Self {
+            schema: "hsm.company_os.trust_verdict.v1".to_owned(),
+            execution_integrity: WorkflowTrustAxisProjection {
+                state: "unknown".to_owned(),
+                label: "Execution integrity is not available from this server revision".to_owned(),
+                reason_codes: vec!["trust_projection_missing".to_owned()],
+                evidence_refs: Vec::new(),
+            },
+            outcome_quality: WorkflowTrustAxisProjection {
+                state: "not_evaluated".to_owned(),
+                label: "Result quality has not been independently evaluated".to_owned(),
+                reason_codes: vec!["quality_evidence_missing".to_owned()],
+                evidence_refs: Vec::new(),
+            },
+            recommendation: "Treat execution integrity and result quality as unproven.".to_owned(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +277,8 @@ pub struct WorkflowDecisionProjection {
     pub presentation: Vec<WorkflowDecisionBlockProjection>,
     #[serde(default)]
     pub choices: Vec<WorkflowDecisionChoiceProjection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<WorkflowDecisionReceiptProjection>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,6 +296,19 @@ pub struct WorkflowDecisionChoiceProjection {
     pub id: String,
     pub label: String,
     pub effect: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowDecisionReceiptProjection {
+    pub schema: String,
+    pub event_id: String,
+    pub event_seq: i64,
+    pub decision: String,
+    pub decided_by: String,
+    pub decided_at: String,
+    pub source_channel: String,
+    pub idempotency_key: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

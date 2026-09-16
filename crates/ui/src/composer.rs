@@ -24,7 +24,9 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use zeron_doc::{MessagePart, MessageRole, SessionCommandPayload, SessionMessageEntry};
+use zeron_doc::{
+    MessagePart, MessageRole, SessionCommandEntry, SessionCommandPayload, SessionMessageEntry,
+};
 use zeron_proto::{
     FileSearchMatch, HarnessId, RunRequest, SandboxLevel, SlashCommand, UserInputAnswer,
     UserInputQuestion,
@@ -37,9 +39,79 @@ use crate::pickers::Pickers;
 use crate::state::{AppState, Indicator};
 use crate::theme::Theme;
 
+pub(crate) mod company_chrome;
+
 // ---------------------------------------------------------------------------
 // Constants + pure decision logic
 // ---------------------------------------------------------------------------
+
+/// The text to recover for a failed send and, only for the visible owner, the
+/// replacement to show in the editor. Kept pure so delayed responses can be
+/// tested independently of the transport and native window.
+pub(crate) struct SendDraftRecovery {
+    pub owner_text: String,
+    pub visible_text: Option<String>,
+}
+
+fn pending_command_prompt(command: &SessionCommandEntry) -> Option<&str> {
+    match &command.payload {
+        SessionCommandPayload::Run { request, .. } => Some(request.prompt.as_str()),
+        SessionCommandPayload::Steer { prompt, .. } => Some(prompt.as_str()),
+        SessionCommandPayload::Interrupt {} | SessionCommandPayload::RespondInput { .. } => None,
+    }
+}
+
+fn editable_pending_command(command: &SessionCommandEntry) -> Option<(String, Vec<String>)> {
+    let prompt = pending_command_prompt(command)?;
+    let parsed = attachments::parse_user_message_images(prompt);
+    let mut paths: Vec<String> = parsed
+        .attachments
+        .into_iter()
+        .map(|attachment| attachment.path)
+        .collect();
+    if let SessionCommandPayload::Run { request, .. } = &command.payload {
+        for path in &request.attachments {
+            if !paths.contains(path) {
+                paths.push(path.clone());
+            }
+        }
+    }
+    Some((parsed.text, paths))
+}
+
+fn merge_edited_prompt(queued: &str, current: &str) -> String {
+    match (queued.trim(), current.trim()) {
+        ("", current) => current.to_string(),
+        (queued, "") => queued.to_string(),
+        (queued, current) => format!("{queued}\n\n{current}"),
+    }
+}
+
+pub(crate) fn recover_send_draft(
+    failed_owner: &str,
+    visible_owner: &str,
+    failed_prompt: &str,
+    visible_draft: &str,
+    saved_owner_draft: Option<&str>,
+) -> SendDraftRecovery {
+    let visible = failed_owner == visible_owner;
+    let newer_text = if visible {
+        visible_draft
+    } else {
+        saved_owner_draft.unwrap_or_default()
+    };
+    let owner_text = if newer_text.is_empty() || newer_text == failed_prompt {
+        failed_prompt.to_owned()
+    } else if failed_prompt.is_empty() {
+        newer_text.to_owned()
+    } else {
+        format!("{failed_prompt}\n\n{newer_text}")
+    };
+    SendDraftRecovery {
+        visible_text: visible.then(|| owner_text.clone()),
+        owner_text,
+    }
+}
 
 /// Expanded-mode textarea vertical padding: `pt-4 pb-1` (zeron composer.tsx
 /// line 578) = 16 + 4.
@@ -1229,6 +1301,9 @@ pub enum ComposerInputEvent {
     MentionNavigate(isize),
     MentionAccept,
     MentionDismiss,
+    /// Escape outside a completion popup requests cancellation of the active
+    /// run. The wrapper decides whether a run is actually live.
+    Escape,
     /// Images pasted from the clipboard (screenshots / copied image data) —
     /// the wrapper stages them as attachments (use-attachments.ts onPaste).
     PastedImages(Vec<gpui::Image>),
@@ -1245,6 +1320,10 @@ pub struct ComposerInput {
     focus_handle: FocusHandle,
     content: String,
     placeholder: SharedString,
+    /// A company form can use a light surface while the surrounding shell is dark.
+    light_surface: bool,
+    /// The height limit for the scrollable text viewport.
+    max_content_height: f32,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -1312,6 +1391,24 @@ impl ComposerInput {
         Self::with_context(placeholder, "Composer", cx)
     }
 
+    pub fn on_light_surface(mut self) -> Self {
+        self.light_surface = true;
+        self
+    }
+
+    /// Set during the containing field's render so text scrolls within its well.
+    pub fn set_max_content_height(&mut self, height: f32) {
+        self.max_content_height = height.max(INPUT_LINE_HEIGHT);
+    }
+
+    fn input_theme(&self, cx: &App) -> Theme {
+        if self.light_surface {
+            Theme::light()
+        } else {
+            Theme::of(cx).clone()
+        }
+    }
+
     /// An input in a custom KEY context — palettes use `"PaletteSearch"`,
     /// whose keymap binds only text-editing keys so navigation keys bubble to
     /// the surrounding frame (see `init`).
@@ -1325,6 +1422,8 @@ impl ComposerInput {
             focus_handle: cx.focus_handle(),
             content: String::new(),
             placeholder: placeholder.into(),
+            light_surface: false,
+            max_content_height: TEXTAREA_MAX - TEXTAREA_PAD_V,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -2128,7 +2227,7 @@ impl ComposerInput {
         if self.mention_open {
             cx.emit(ComposerInputEvent::MentionDismiss);
         } else {
-            cx.propagate();
+            cx.emit(ComposerInputEvent::Escape);
         }
     }
 
@@ -2455,7 +2554,7 @@ impl ComposerInput {
         // Chips read as inline code: the markdown renderer's recipe (mono font
         // + `code_text` violet) over the rounded `code_wash` painted beneath.
         let (chip_font, chip_color) = {
-            let theme = Theme::of(cx);
+            let theme = self.input_theme(cx);
             (gpui::font(theme.font_mono.clone()), theme.code_text)
         };
         let run_for = |len: usize, underline: bool, chip: bool| TextRun {
@@ -2827,10 +2926,11 @@ impl gpui::Element for ComposerTextElement {
         let input = self.input.read(cx);
         let scroll = px(input.scroll_top);
         let origin = point(bounds.left(), bounds.top() - scroll);
-        let selection_color = Theme::of(cx).selection;
-        let caret_color = Theme::of(cx).caret;
+        let input_theme = input.input_theme(cx);
+        let selection_color = input_theme.selection;
+        let caret_color = input_theme.caret;
         // The inline-code recipe: chips wash violet like `code` spans do.
-        let mention_color = Theme::of(cx).code_wash;
+        let mention_color = input_theme.code_wash;
 
         let mut mention_quads = Vec::new();
         let mut mention_hits = Vec::new();
@@ -3040,7 +3140,7 @@ impl gpui::Element for ComposerTextElement {
                 let run = TextRun {
                     len: ghost.len(),
                     font: style.font(),
-                    color: Theme::of(cx).text_faint,
+                    color: self.input.read(cx).input_theme(cx).text_faint,
                     background_color: None,
                     underline: None,
                     strikethrough: None,
@@ -3077,13 +3177,16 @@ impl gpui::Element for ComposerTextElement {
 
 impl Render for ComposerInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(cx);
+        let theme = self.input_theme(cx);
         let text_color = if self.content.is_empty() {
             theme.text_faint
         } else {
             theme.text
         };
         div()
+            .id("composer-input")
+            .role(gpui::Role::MultilineTextInput)
+            .aria_label(self.placeholder.clone())
             .key_context(self.key_context)
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
@@ -3134,9 +3237,7 @@ impl Render for ComposerInput {
             .font_family(theme.font_sans.clone())
             .child(ComposerTextElement {
                 input: cx.entity(),
-                // Internal scrolling once content exceeds the 260px textarea
-                // box minus its `pt-4 pb-1` padding.
-                max_content_height: TEXTAREA_MAX - TEXTAREA_PAD_V,
+                max_content_height: self.max_content_height,
             })
     }
 }
@@ -3148,6 +3249,8 @@ impl Render for ComposerInput {
 /// Events the shell listens for.
 #[derive(Debug, Clone)]
 pub enum ComposerEvent {
+    /// Inspect company services without submitting or clearing the current draft.
+    OpenServices,
     /// A prompt was sent optimistically — give the transcript its exact row
     /// identity so it can anchor the prompt at the top with the reply's
     /// reserved space below it.
@@ -3284,6 +3387,34 @@ fn slash_error_message(err: &RpcError) -> SharedString {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn capture_appshot_file() -> Result<StagedAttachment, String> {
+    let path = std::env::temp_dir().join(format!("zeron-appshot-{}.png", uuid::Uuid::new_v4()));
+    let status = std::process::Command::new("/usr/sbin/screencapture")
+        .args(["-i", "-w", "-x"])
+        .arg(&path)
+        .status()
+        .map_err(|_| "Appshot could not start the macOS capture picker.".to_owned())?;
+    if !status.success() || !path.is_file() {
+        let _ = std::fs::remove_file(&path);
+        return Err("cancelled".into());
+    }
+    let staged = attachments::stage_file(&path);
+    let _ = std::fs::remove_file(&path);
+    staged.map(|mut attachment| {
+        attachment.name = format!(
+            "Appshot-{}.png",
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        );
+        attachment
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn capture_appshot_file() -> Result<StagedAttachment, String> {
+    Err("Appshots currently require Company OS Desktop on macOS.".into())
+}
+
 pub struct Composer {
     state: Entity<AppState>,
     input: Entity<ComposerInput>,
@@ -3291,11 +3422,20 @@ pub struct Composer {
     /// Shared with the shell's new-session canvas, which renders the
     /// device/project target selectors ([`Pickers::render_target_selectors`]).
     pickers: Entity<Pickers>,
+    company_options_open: bool,
     /// Draft text per chat key ("" = new-chat canvas), surviving navigation.
     drafts: HashMap<String, String>,
+    send_failures: HashMap<String, SharedString>,
     /// Staged-but-unsent attachments per chat key (use-attachments.ts `stash`):
     /// navigating away and back restores them; memory-only, like the original.
     attachments: HashMap<String, Vec<StagedAttachment>>,
+    /// Uploaded attachment refs restored by editing a durable queued command.
+    /// They stay paths (not copied bytes) and are included in the replacement
+    /// Run request when the operator sends the edited draft.
+    retained_attachment_paths: HashMap<String, Vec<String>>,
+    /// Authoritative pending Run/Steer rows issued by this desktop.
+    pending_commands: Vec<SessionCommandEntry>,
+    pending_queue_error: Option<SharedString>,
     /// The staged attachment being viewed full-size (click a thumbnail).
     preview: Option<attachments::PreviewImage>,
     /// Focused while the lightbox is open so Escape reaches it; the input
@@ -3323,6 +3463,8 @@ pub struct Composer {
     answered_requests: HashSet<String>,
     advance_task: Option<Task<()>>,
     send_task: Option<Task<()>>,
+    queue_action_task: Option<Task<()>>,
+    queue_watch_task: Option<Task<()>>,
     // -- compact/expanded flip state (hysteresis; see `composer_flip`) --
     /// Current layout mode (persisted across frames — never derived fresh).
     expanded_mode: bool,
@@ -3360,6 +3502,32 @@ pub struct Composer {
 impl EventEmitter<ComposerEvent> for Composer {}
 
 impl Composer {
+    /// Home uses this same composer and transcript pipeline. Synchronize the
+    /// selection first so returning Home preserves the previous chat's draft.
+    pub(crate) fn prepare_company_work(&mut self, cx: &mut Context<Self>) {
+        self.on_state_changed(cx);
+        self.pickers
+            .update(cx, |pickers, cx| pickers.prepare_company_work(cx));
+        self.input.update(cx, |input, cx| {
+            input.set_placeholder("Describe a task, ask a question, or share an idea…", cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn has_draft(&self, cx: &App) -> bool {
+        !self.input.read(cx).text().trim().is_empty() || !self.staged().is_empty()
+    }
+
+    /// Suggestions are drafts. They never send, replace existing text, or
+    /// become a message to an already selected conversation.
+    pub(crate) fn suggest_company_work(&mut self, prompt: String, cx: &mut Context<Self>) {
+        if self.state.read(cx).selected_chat.is_none() && !self.has_draft(cx) {
+            self.input
+                .update(cx, |input, cx| input.set_text(prompt, cx));
+            cx.notify();
+        }
+    }
+
     /// The picker entity, for the shell's canvas target selectors.
     pub fn pickers(&self) -> &Entity<Pickers> {
         &self.pickers
@@ -3407,6 +3575,11 @@ impl Composer {
                     this.dismiss_mention(cx)
                 }
             }
+            ComposerInputEvent::Escape => {
+                if this.run_live(cx) {
+                    this.interrupt(cx);
+                }
+            }
             ComposerInputEvent::PastedImages(images) => {
                 let staged = images
                     .iter()
@@ -3421,8 +3594,13 @@ impl Composer {
             state,
             input,
             pickers,
+            company_options_open: false,
             drafts: HashMap::new(),
+            send_failures: HashMap::new(),
             attachments: HashMap::new(),
+            retained_attachment_paths: HashMap::new(),
+            pending_commands: Vec::new(),
+            pending_queue_error: None,
             preview: None,
             preview_focus: cx.focus_handle(),
             preview_focus_pending: false,
@@ -3440,6 +3618,8 @@ impl Composer {
             answered_requests: HashSet::new(),
             advance_task: None,
             send_task: None,
+            queue_action_task: None,
+            queue_watch_task: None,
             expanded_mode: false,
             flip_epoch: 0,
             compact_capacity: 0.0,
@@ -3455,6 +3635,59 @@ impl Composer {
             _pickers_observe: pickers_observe,
             _input_events: input_events,
         };
+        composer.queue_watch_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let target = this
+                    .update(cx, |composer, cx| {
+                        let state = composer.state.read(cx);
+                        Some((state.engine()?.clone(), state.selected_chat.clone()?))
+                    })
+                    .ok()
+                    .flatten();
+                if let Some((engine, chat_id)) = target {
+                    let result = engine
+                        .client()
+                        .call(
+                            methods::LIST_PENDING_CHAT_COMMANDS,
+                            serde_json::json!({ "chatId": chat_id }),
+                        )
+                        .await
+                        .and_then(|value| {
+                            serde_json::from_value::<Vec<SessionCommandEntry>>(value)
+                                .map_err(|error| RpcError::Failed(error.to_string()))
+                        });
+                    this.update(cx, |composer, cx| {
+                        if composer.current_key != chat_id {
+                            return;
+                        }
+                        match result {
+                            Ok(commands) => {
+                                composer.pending_commands = commands;
+                                composer.pending_queue_error = None;
+                            }
+                            Err(error) => {
+                                composer.pending_queue_error =
+                                    Some(format!("Queued messages unavailable: {error}").into());
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                } else {
+                    this.update(cx, |composer, cx| {
+                        if !composer.pending_commands.is_empty() {
+                            composer.pending_commands.clear();
+                            composer.pending_queue_error = None;
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(750))
+                    .await;
+            }
+        }));
         // Dev knob: pre-stage attachments (drop/paste can't be synthesized on
         // a rig) — `ZERON_ATTACH=/path/a.png[,/path/b.png]`, and
         // `ZERON_ATTACH_PREVIEW=1` boots with the first one's lightbox open.
@@ -3511,6 +3744,13 @@ impl Composer {
             .get(&self.current_key)
             .map(|v| v.as_slice())
             .unwrap_or(&[])
+    }
+
+    fn retained_paths(&self) -> &[String] {
+        self.retained_attachment_paths
+            .get(&self.current_key)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     fn add_staged(&mut self, staged: Vec<StagedAttachment>, cx: &mut Context<Self>) {
@@ -3646,6 +3886,307 @@ impl Composer {
         Some(strip)
     }
 
+    fn cancel_pending_command(&mut self, command_id: String, edit: bool, cx: &mut Context<Self>) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        let chat_id = self.current_key.clone();
+        if chat_id.is_empty() {
+            return;
+        }
+        let editable = edit
+            .then(|| {
+                self.pending_commands
+                    .iter()
+                    .find(|command| command.id == command_id)
+                    .and_then(editable_pending_command)
+            })
+            .flatten();
+        self.queue_action_task = Some(cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(
+                    methods::CANCEL_PENDING_CHAT_COMMAND,
+                    serde_json::json!({
+                        "chatId": chat_id,
+                        "commandId": command_id,
+                    }),
+                )
+                .await;
+            this.update(cx, |composer, cx| match result {
+                Ok(_) => {
+                    composer
+                        .pending_commands
+                        .retain(|command| command.id != command_id);
+                    if let Some((prompt, paths)) = editable {
+                        let current = composer.input.read(cx).text().to_string();
+                        let merged = merge_edited_prompt(&prompt, &current);
+                        composer
+                            .input
+                            .update(cx, |input, cx| input.set_text(merged, cx));
+                        if !paths.is_empty() {
+                            let slot = composer
+                                .retained_attachment_paths
+                                .entry(chat_id.clone())
+                                .or_default();
+                            for path in paths {
+                                if !slot.contains(&path) {
+                                    slot.push(path);
+                                }
+                            }
+                        }
+                    }
+                    composer.pending_queue_error = None;
+                    cx.notify();
+                }
+                Err(error) => {
+                    composer.pending_queue_error =
+                        Some(format!("Queued message could not be changed: {error}").into());
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn move_pending_command(&mut self, index: usize, delta: isize, cx: &mut Context<Self>) {
+        let target = index as isize + delta;
+        if target < 0 || target >= self.pending_commands.len() as isize {
+            return;
+        }
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        let chat_id = self.current_key.clone();
+        let mut command_ids: Vec<String> = self
+            .pending_commands
+            .iter()
+            .map(|command| command.id.clone())
+            .collect();
+        command_ids.swap(index, target as usize);
+        self.queue_action_task = Some(cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(
+                    methods::REORDER_PENDING_CHAT_COMMANDS,
+                    serde_json::json!({
+                        "chatId": chat_id,
+                        "commandIds": command_ids,
+                    }),
+                )
+                .await
+                .and_then(|value| {
+                    serde_json::from_value::<Vec<SessionCommandEntry>>(value)
+                        .map_err(|error| RpcError::Failed(error.to_string()))
+                });
+            this.update(cx, |composer, cx| {
+                match result {
+                    Ok(commands) => {
+                        composer.pending_commands = commands;
+                        composer.pending_queue_error = None;
+                    }
+                    Err(error) => {
+                        composer.pending_queue_error =
+                            Some(format!("Queued messages could not be reordered: {error}").into());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn render_pending_queue(
+        &self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if self.pending_commands.is_empty() && self.pending_queue_error.is_none() {
+            return None;
+        }
+        let mut queue = div()
+            .id("composer-pending-queue")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .p(px(10.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.surface);
+        if !self.pending_commands.is_empty() {
+            queue = queue.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted)
+                    .child(format!(
+                        "Queued messages · shared across devices · {}",
+                        self.pending_commands.len()
+                    )),
+            );
+        }
+        for (index, command) in self.pending_commands.iter().enumerate() {
+            let command_id = command.id.clone();
+            let edit_id = command_id.clone();
+            let parsed =
+                pending_command_prompt(command).map(attachments::parse_user_message_images);
+            let label = parsed
+                .as_ref()
+                .map(|parsed| {
+                    if parsed.text.trim().is_empty() {
+                        "Attached image".to_string()
+                    } else {
+                        parsed.text.trim().replace('\n', " ")
+                    }
+                })
+                .unwrap_or_else(|| "Queued command".to_string());
+            let attachment_count = parsed
+                .as_ref()
+                .map(|parsed| parsed.attachments.len())
+                .unwrap_or_default();
+            queue = queue.child(
+                div()
+                    .id(("pending-command", index))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(8.0))
+                    .py(px(7.0))
+                    .rounded(px(7.0))
+                    .bg(theme.surface_card)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text)
+                                    .child(label),
+                            )
+                            .when(attachment_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(theme.text_muted)
+                                        .child(format!(
+                                            "{attachment_count} attachment{}",
+                                            if attachment_count == 1 { "" } else { "s" }
+                                        )),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(("move-up-pending-command", index))
+                            .role(gpui::Role::Button)
+                            .aria_label("Move queued message earlier")
+                            .size(px(26.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.0))
+                            .when(index == 0, |style| style.opacity(0.3))
+                            .when(index > 0, |el| {
+                                el.cursor_pointer()
+                                    .hover(|style| style.bg(theme.element_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.move_pending_command(index, -1, cx)
+                                    }))
+                            })
+                            .child(
+                                crate::icons::icon(crate::icons::ARROW_UP)
+                                    .size(px(13.0))
+                                    .text_color(theme.text_muted),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("move-down-pending-command", index))
+                            .role(gpui::Role::Button)
+                            .aria_label("Move queued message later")
+                            .size(px(26.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.0))
+                            .when(index + 1 == self.pending_commands.len(), |style| {
+                                style.opacity(0.3)
+                            })
+                            .when(index + 1 < self.pending_commands.len(), |el| {
+                                el.cursor_pointer()
+                                    .hover(|style| style.bg(theme.element_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.move_pending_command(index, 1, cx)
+                                    }))
+                            })
+                            .child(
+                                crate::icons::icon(crate::icons::ARROW_DOWN)
+                                    .size(px(13.0))
+                                    .text_color(theme.text_muted),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("edit-pending-command", index))
+                            .role(gpui::Role::Button)
+                            .aria_label("Edit queued message")
+                            .size(px(26.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.element_hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cancel_pending_command(edit_id.clone(), true, cx)
+                            }))
+                            .child(
+                                crate::icons::icon(crate::icons::PEN)
+                                    .size(px(14.0))
+                                    .text_color(theme.text_muted),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("cancel-pending-command", index))
+                            .role(gpui::Role::Button)
+                            .aria_label("Cancel queued message")
+                            .size(px(26.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.element_hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cancel_pending_command(command_id.clone(), false, cx)
+                            }))
+                            .child(
+                                crate::icons::icon(crate::icons::CLOSE_CIRCLE)
+                                    .size(px(14.0))
+                                    .text_color(theme.text_muted),
+                            ),
+                    ),
+            );
+        }
+        if let Some(error) = &self.pending_queue_error {
+            queue = queue.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.danger)
+                    .child(error.clone()),
+            );
+        }
+        Some(queue.into_any_element())
+    }
+
     /// Paperclip: the native image picker (the original's hidden
     /// `<input type=file accept=image/* multiple>`).
     fn open_file_picker(&mut self, cx: &mut Context<Self>) {
@@ -3660,6 +4201,27 @@ impl Composer {
                 this.update(cx, |composer, cx| composer.add_paths(paths, cx))
                     .ok();
             }
+        }));
+    }
+
+    /// Appshot intake: the operator explicitly selects one visible app window
+    /// through macOS' trusted system capture UI. The screenshot is staged as
+    /// an ordinary attachment, so it inherits the same preview, size limit,
+    /// remote upload, durable message, and failure-recovery path as pasted
+    /// images. No agent or model can trigger this method.
+    fn capture_appshot(&mut self, cx: &mut Context<Self>) {
+        let background = cx.background_executor().clone();
+        self.picker_task = Some(cx.spawn(async move |this, cx| {
+            let result = background.spawn(async { capture_appshot_file() }).await;
+            this.update(cx, |composer, cx| match result {
+                Ok(attachment) => composer.add_staged(vec![attachment], cx),
+                Err(message) if message == "cancelled" => {}
+                Err(message) => {
+                    composer.failure = Some(message.into());
+                    cx.notify();
+                }
+            })
+            .ok();
         }));
     }
 
@@ -4280,7 +4842,9 @@ impl Composer {
             }
             let draft = self.drafts.get(&key).cloned().unwrap_or_default();
             self.current_key = key;
-            self.failure = None;
+            self.pending_commands.clear();
+            self.pending_queue_error = None;
+            self.failure = self.send_failures.get(&self.current_key).cloned();
             self.wizard = None;
             // Attachments stay stashed under their chat key (the map swap IS
             // the navigation); only the transient chrome resets.
@@ -4359,7 +4923,7 @@ impl Composer {
     /// Existing chats carry their own project, so they always send.
     fn send_blocked(&self, cx: &App) -> bool {
         let state = self.state.read(cx);
-        state.selected_chat.is_none() && state.selected_space_row().is_none()
+        self.sending || (state.selected_chat.is_none() && state.selected_space_row().is_none())
     }
 
     fn button_mode(&self, cx: &App) -> SendButtonMode {
@@ -4370,6 +4934,9 @@ impl Composer {
     }
 
     fn on_submit(&mut self, cx: &mut Context<Self>) {
+        if self.sending {
+            return;
+        }
         if self.wizard.is_some() {
             // Enter inside the panel's free-text input submits the page.
             let typed = self.input.read(cx).text().trim().to_string();
@@ -4460,6 +5027,10 @@ impl Composer {
             .attachments
             .remove(&self.current_key)
             .unwrap_or_default();
+        let retained_paths = self
+            .retained_attachment_paths
+            .remove(&self.current_key)
+            .unwrap_or_default();
         self.preview = None;
         let message_id = uuid::Uuid::new_v4().to_string();
         let created_at = chrono::Utc::now().timestamp_millis();
@@ -4471,10 +5042,12 @@ impl Composer {
         // into the transcript cache under every device key the transcript
         // consults, and the synthetic paths never persist — the queued command
         // and the doc entry are built from `with_attachments` on real paths.
-        let echo_paths: Vec<String> = staged
-            .iter()
-            .map(|att| format!("pending/{}/{}", att.id, att.name))
-            .collect();
+        let mut echo_paths = retained_paths.clone();
+        echo_paths.extend(
+            staged
+                .iter()
+                .map(|att| format!("pending/{}/{}", att.id, att.name)),
+        );
         let echo_text = attachments::with_attachments(&text, &echo_paths);
         for (path, att) in echo_paths.iter().zip(&staged) {
             attachments::seed_attachment(&device_id, path, &att.name, att.image.clone());
@@ -4514,6 +5087,7 @@ impl Composer {
         self.input.update(cx, |input, cx| input.set_text("", cx));
         self.drafts.remove(&self.current_key);
         self.failure = None;
+        self.send_failures.remove(&chat_id);
         self.sending = true;
         cx.emit(ComposerEvent::Sent {
             chat_id: chat_id.clone(),
@@ -4640,8 +5214,7 @@ impl Composer {
                 // chunks share one channel), then thread the refs into the
                 // prompt text (`with_attachments`, the persisted transport)
                 // and the paths onto the Run request (inline image blocks).
-                let mut content = text.clone();
-                let mut attachment_paths: Vec<String> = Vec::new();
+                let mut attachment_paths = retained_paths.clone();
                 if !staged.is_empty() {
                     for att in &staged {
                         match attachments::upload_attachment(
@@ -4672,7 +5245,7 @@ impl Composer {
                             attachments::seed_attachment(&device_id, path, &att.name, att.image.clone());
                         }
                     }
-                    content = attachments::with_attachments(&text, &attachment_paths);
+                    let content = attachments::with_attachments(&text, &attachment_paths);
                     // Refresh the echo in place with the attachment refs
                     // (same id, same clock — the bubble grows its thumbnails
                     // without flickering).
@@ -4698,6 +5271,7 @@ impl Composer {
                     })
                     .ok();
                 }
+                let content = attachments::with_attachments(&text, &attachment_paths);
 
                 let command = if steer_cmd {
                     SessionCommandPayload::Steer {
@@ -4737,13 +5311,28 @@ impl Composer {
                 if let Err(message) = result {
                     // Failure: red banner, echo removed, prompt back in the
                     // draft, staged files back in the chat's stash.
-                    composer.failure = Some(message.into());
                     composer.state.update(cx, |s, cx| {
                         s.remove_echo(&err_chat_id, &err_message_id);
                         s.end_pending_send(&err_chat_id, &err_message_id);
                         cx.notify();
                     });
-                    composer.input.update(cx, |input, cx| input.set_text(restore_text, cx));
+                    composer.on_state_changed(cx);
+                    let message: SharedString = message.into();
+                    composer.send_failures.insert(err_chat_id.clone(), message.clone());
+                    if composer.current_key == err_chat_id {
+                        composer.failure = Some(message);
+                    }
+                    let recovery = recover_send_draft(
+                        &err_chat_id,
+                        &composer.current_key,
+                        &restore_text,
+                        composer.input.read(cx).text(),
+                        composer.drafts.get(&err_chat_id).map(String::as_str),
+                    );
+                    composer.drafts.insert(err_chat_id.clone(), recovery.owner_text);
+                    if let Some(text) = recovery.visible_text {
+                        composer.input.update(cx, |input, cx| input.set_text(text, cx));
+                    }
                     if !staged.is_empty() {
                         // Merge by id (stashAttachments): files the user staged
                         // while the send was in flight survive the hand-back.
@@ -4755,6 +5344,11 @@ impl Composer {
                         );
                         *slot = merged;
                     }
+                    if !retained_paths.is_empty() {
+                        composer
+                            .retained_attachment_paths
+                            .insert(err_chat_id.clone(), retained_paths.clone());
+                    }
                 }
                 cx.notify();
             })
@@ -4763,6 +5357,9 @@ impl Composer {
     }
 
     fn interrupt(&mut self, cx: &mut Context<Self>) {
+        if self.sending {
+            return;
+        }
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return;
         };
@@ -5022,6 +5619,8 @@ impl Composer {
 
         div()
             .id("question-panel")
+            .role(gpui::Role::Dialog)
+            .aria_label("Questions")
             .track_focus(&self.wizard_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.on_wizard_key(event, window, cx)
@@ -5144,6 +5743,21 @@ impl Composer {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let theme = Theme::of(cx);
+        if self.sending {
+            return div()
+                .id("composer-sending")
+                .aria_label("Sending request")
+                .size(px(28.0))
+                .flex_none()
+                .rounded_full()
+                .bg(theme.text.opacity(0.35))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme.bg)
+                .child("…")
+                .into_any_element();
+        }
         // Zeron composer-actions.tsx: a size-7 filled circle — up-arrow to
         // send/steer, a dark rounded square on the same light circle to stop.
         match mode {
@@ -5164,21 +5778,23 @@ impl Composer {
             SendButtonMode::Send | SendButtonMode::Steer => {
                 // Dimmed and inert while no project is picked (`send_blocked`
                 // also gates `on_submit`, so Enter is a no-op too).
-                let blocked = self.send_blocked(cx);
-                div()
+                let blocked = self.send_blocked(cx) || !self.has_draft(cx);
+                company_chrome::send_circle(&theme)
                     .id("composer-send")
-                    .size(px(28.0))
-                    .flex_none()
-                    .rounded_full()
-                    .bg(theme.text)
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                    .role(gpui::Role::Button)
+                    .aria_label("Send request")
+                    .tab_index(0)
                     .when(blocked, |el| el.opacity(0.35))
                     .when(!blocked, |el| {
                         el.cursor_pointer()
                             .hover(|s| s.opacity(0.85))
                             .on_click(cx.listener(|this, _, _, cx| this.on_submit(cx)))
+                            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                                    cx.stop_propagation();
+                                    this.on_submit(cx);
+                                }
+                            }))
                     })
                     .child(
                         crate::icons::icon(crate::icons::ARROW_UP)
@@ -5202,6 +5818,7 @@ impl Focusable for Composer {
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
+        let company_work = self.pickers.read(cx).is_company_work(cx);
         let wizard_active = self.wizard.is_some();
         if self.mention.token.is_some()
             && (wizard_active || !self.input.focus_handle(cx).is_focused(window))
@@ -5315,16 +5932,16 @@ impl Render for Composer {
         let expanded = self.expanded_mode;
 
         let failure = self.failure.clone();
-        // Centered composer column (zeron `mx-auto w-full max-w-3xl`).
+        // Home owns the company composer width; chat keeps its reading column.
         let container = div()
             .w_full()
-            .max_w(px(768.0))
+            .when(!company_work, |el| el.max_w(px(768.0)))
             .mx_auto()
             .flex()
             .flex_col()
             .gap(px(Theme::SPACE_SM))
-            .px(px(Theme::SPACE_LG))
-            .pb(px(Theme::SPACE_LG))
+            .px(px(if company_work { 0.0 } else { Theme::SPACE_LG }))
+            .pb(px(if company_work { 0.0 } else { Theme::SPACE_LG }))
             .when_some(failure, |el, message| {
                 // zeron composer.tsx `Notice` (matches the transcript
                 // ErrorChip palette): `flex items-start gap-2 rounded-xl
@@ -5410,7 +6027,7 @@ impl Render for Composer {
         // New chats always use the expanded layout: the repo/branch pickers
         // need the full-width actions row (zeron composer-actions.tsx
         // `mustExpand = isNew || …`).
-        let expanded = expanded || new_chat;
+        let expanded = expanded || new_chat || company_work;
 
         // Committed-height morph: the layout below is already the NEW mode's;
         // only the pill's height (and the entrance fade/text glide driven by
@@ -5421,7 +6038,7 @@ impl Render for Composer {
         let strip_width_hint = if last_width > 0.0 { last_width } else { 720.0 };
         let strip_h = attachment_strip_height(staged_count, strip_width_hint);
         let base_height = if expanded {
-            composer_total_height(content_height)
+            composer_total_height(content_height).max(if company_work { 152.0 } else { 0.0 })
         } else {
             COMPACT_TOTAL_HEIGHT
         };
@@ -5447,6 +6064,9 @@ impl Render for Composer {
         // 8px (4 gap + 4 margin) in BOTH modes.
         let attach = div()
             .id("composer-attach")
+            .role(gpui::Role::Button)
+            .aria_label("Attach files")
+            .tab_index(0)
             .ml(px(4.0))
             .size(px(28.0))
             .flex_none()
@@ -5463,8 +6083,44 @@ impl Render for Composer {
             ))
             .on_hover(motion::hover_listener("composer-attach"))
             .on_click(cx.listener(|this, _, _, cx| this.open_file_picker(cx)))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    cx.stop_propagation();
+                    this.open_file_picker(cx);
+                }
+            }))
             .child(
                 crate::icons::icon(crate::icons::PAPERCLIP)
+                    .size(px(16.0))
+                    .text_color(theme.text_muted),
+            );
+        let appshot = div()
+            .id("composer-appshot")
+            .role(gpui::Role::Button)
+            .aria_label("Capture an app window")
+            .tab_index(0)
+            .size(px(28.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .cursor_pointer()
+            .bg(motion::hover_blend(
+                "composer-appshot",
+                gpui::transparent_black(),
+                crate::theme::ink(0.10),
+            ))
+            .on_hover(motion::hover_listener("composer-appshot"))
+            .on_click(cx.listener(|this, _, _, cx| this.capture_appshot(cx)))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    cx.stop_propagation();
+                    this.capture_appshot(cx);
+                }
+            }))
+            .child(
+                crate::icons::icon(crate::icons::MONITOR)
                     .size(px(16.0))
                     .text_color(theme.text_muted),
             );
@@ -5480,19 +6136,104 @@ impl Render for Composer {
         // No drop shadow on glass: it paints BEHIND the translucent fill and
         // shows through as an inner glow (theme.rs's card_selected_shadows
         // lesson; user report).
-        let pill = div()
-            .rounded(px(26.0))
-            .bg(pill_bg)
-            .border_1()
-            .border_color(theme.border)
-            .when(!theme.is_glass(), |el| el.shadow_lg());
+        let pill = if company_work {
+            company_chrome::surface(&theme)
+        } else {
+            div()
+                .rounded(px(26.0))
+                .bg(pill_bg)
+                .border_1()
+                .border_color(theme.border)
+                .when(!theme.is_glass(), |el| el.shadow_lg())
+        };
         // The pill's bottom edge is stationary on screen (the composer sits at
         // the bottom of the shell column; growth moves the TOP edge), so the
         // controls pin to the bottom and only the text glides with the reveal
         // (round-9 follow-up: the send/attach/chips must not ride the height,
         // and none of them fade — the full cluster stays visible throughout).
         let cluster_dy = morph_cluster_dy(morph_t);
-        let body = if expanded {
+        let body = if company_work {
+            let work_settings = div()
+                .id("company-work-settings")
+                .role(gpui::Role::Button)
+                .aria_label("Work settings")
+                .tab_index(0)
+                .px(px(9.0))
+                .py(px(7.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.element_hover))
+                .focus_visible(|style| style.bg(theme.element_active))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.company_options_open = !this.company_options_open;
+                    cx.notify();
+                }))
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                        cx.stop_propagation();
+                        this.company_options_open = !this.company_options_open;
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    crate::icons::icon(crate::icons::TUNING)
+                        .size(px(14.0))
+                        .text_color(theme.text_muted),
+                )
+                .child("Work settings");
+            let services = div()
+                .id("composer-company-services")
+                .role(gpui::Role::Button)
+                .aria_label("Company connectors")
+                .tab_index(0)
+                .px(px(9.0))
+                .py(px(7.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.element_hover))
+                .focus_visible(|style| style.bg(theme.element_active))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::OpenServices)))
+                .on_key_down(cx.listener(|_, event: &gpui::KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                        cx.stop_propagation();
+                        cx.emit(ComposerEvent::OpenServices);
+                    }
+                }))
+                .child(
+                    crate::icons::icon(crate::icons::WIDGET)
+                        .size(px(14.0))
+                        .text_color(theme.text_muted),
+                )
+                .child("Connectors");
+            pill.h(px(pill_height))
+                .relative()
+                .flex()
+                .flex_col()
+                .children(strip)
+                .child(
+                    company_chrome::input_region()
+                        .child(self.render_input_with_completion(&theme, cx)),
+                )
+                .child(
+                    company_chrome::actions_row()
+                        .child(attach)
+                        .child(appshot)
+                        .child(services)
+                        .child(div().flex_1())
+                        .child(work_settings)
+                        .child(send_button),
+                )
+        } else if expanded {
             // Expanded: textarea on top (`px-4 pb-1 pt-4`), actions row
             // (`px-3 pb-2.5 pt-1`, h-8 chips → 46px) ABSOLUTE at the pill's
             // stationary bottom — constant screen-y through the morph, with
@@ -5540,6 +6281,7 @@ impl Render for Composer {
                         .pb(px(10.0))
                         .child(div().flex_1().min_w_0().child(self.pickers.clone()))
                         .child(attach)
+                        .child(appshot)
                         .child(send_button),
                 )
         } else {
@@ -5594,6 +6336,7 @@ impl Render for Composer {
                                 .top(px(-cluster_dy))
                                 .child(div().flex_none().child(self.pickers.clone()))
                                 .child(attach)
+                                .child(appshot)
                                 .child(send_button),
                         ),
                 )
@@ -5601,22 +6344,71 @@ impl Render for Composer {
         // The file dropzone lives in the shell (the whole conversation column,
         // not just the pill — shell.rs `chat-dropzone`); drops land back here
         // via `add_paths`.
+        let pending_queue = self.render_pending_queue(&theme, cx);
+        let retained_count = self.retained_paths().len();
+        let container = container
+            .when_some(pending_queue, |el, queue| el.child(queue))
+            .when(retained_count > 0, |el| {
+                el.child(
+                    div()
+                        .id("composer-retained-attachments")
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(theme.surface_card)
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child(format!(
+                            "Editing with {retained_count} uploaded attachment{}",
+                            if retained_count == 1 { "" } else { "s" }
+                        )),
+                )
+            });
         // Frosted: the pill backdrop-blurs the transcript scrolling under it
         // (the popover glass treatment; radius matches the pill's rounding).
         let container = container.child(crate::frost::frosted(
-            26.0,
+            if company_work { 16.0 } else { 26.0 },
             16.0,
             motion::fade_quick("composer-input", body),
         ));
-        // Branch/worktree toolbar under the pill (t3code BranchToolbar): the
-        // checkout-kind selector + ref picker for new sessions, read-only
-        // labels once the session exists. Git spaces only.
-        let footer = self
-            .pickers
-            .update(cx, |pickers, cx| pickers.render_footer(cx));
-        let container = match footer {
-            Some(footer) => container.child(footer),
-            None => container,
+        let needs_workspace = self.state.read(cx).selected_space_row().is_none();
+        let container = if company_work {
+            let show_settings = self.company_options_open || needs_workspace;
+            container.when(show_settings, |el| {
+                let targets = self
+                    .pickers
+                    .update(cx, |pickers, cx| pickers.render_target_selectors(cx));
+                let footer = self
+                    .pickers
+                    .update(cx, |pickers, cx| pickers.render_footer(cx));
+                el.child(
+                    div()
+                        .mt(px(4.0))
+                        .p(px(12.0))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .when(needs_workspace, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_muted)
+                                    .child("Choose a workspace to start your request."),
+                            )
+                        })
+                        .child(targets)
+                        .child(self.pickers.clone())
+                        .when_some(footer, |el, footer| el.child(footer)),
+                )
+            })
+        } else {
+            let footer = self
+                .pickers
+                .update(cx, |pickers, cx| pickers.render_footer(cx));
+            container.when_some(footer, |el, footer| el.child(footer))
         };
         // Full-size preview of a staged thumbnail (AttachmentPreviewDialog).
         if let Some(preview) = self.preview.clone() {
@@ -5648,6 +6440,85 @@ impl Render for Composer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn queued_run(prompt: &str, attachments: Vec<String>) -> SessionCommandEntry {
+        SessionCommandEntry {
+            id: "command-1".into(),
+            payload: SessionCommandPayload::Run {
+                request: RunRequest {
+                    prompt: prompt.into(),
+                    harness: Some(HarnessId::Mock),
+                    model: None,
+                    reasoning: None,
+                    model_options: Default::default(),
+                    cwd: "/workspace".into(),
+                    sandbox: SandboxLevel::WorkspaceWrite,
+                    auto_approve: false,
+                    attachments,
+                    resume: None,
+                },
+                message_id: "message-1".into(),
+            },
+            issued_by: "desktop-a".into(),
+            issued_at: 1,
+            based_on: None,
+            expires_at: None,
+            status: zeron_doc::SessionCommandStatus::Pending,
+            resolution: None,
+        }
+    }
+
+    #[test]
+    fn queued_message_edit_restores_visible_prompt_and_all_attachment_refs() {
+        let prompt = attachments::with_attachments(
+            "Inspect this failure",
+            &["/uploads/screenshot.png".into()],
+        );
+        let command = queued_run(&prompt, vec!["/uploads/trace.json".into()]);
+        let (text, paths) = editable_pending_command(&command).expect("editable run");
+        assert_eq!(text, "Inspect this failure");
+        assert_eq!(
+            paths,
+            vec!["/uploads/screenshot.png", "/uploads/trace.json"],
+            "text-carried and request-carried attachments both survive editing"
+        );
+    }
+
+    #[test]
+    fn queued_message_edit_does_not_destroy_a_newer_draft() {
+        assert_eq!(
+            merge_edited_prompt("queued prompt", "new follow-up"),
+            "queued prompt\n\nnew follow-up"
+        );
+        assert_eq!(merge_edited_prompt("queued prompt", ""), "queued prompt");
+    }
+
+    #[test]
+    fn failed_send_recovery_keeps_a_different_conversations_draft_untouched() {
+        let recovered = recover_send_draft("work-a", "", "Request A", "New request B", None);
+        assert_eq!(recovered.owner_text, "Request A");
+        assert!(
+            recovered.visible_text.is_none(),
+            "A delayed failure must not replace the new Home draft"
+        );
+    }
+
+    #[test]
+    fn failed_send_recovery_preserves_newer_text_in_its_own_conversation() {
+        let recovered = recover_send_draft("work-a", "work-a", "Request A", "A follow-up", None);
+        assert_eq!(
+            recovered.visible_text.as_deref(),
+            Some("Request A\n\nA follow-up")
+        );
+        let restored = recover_send_draft(
+            "work-a",
+            "work-b",
+            "Request A",
+            "Other work",
+            Some("A follow-up"),
+        );
+        assert_eq!(restored.owner_text, "Request A\n\nA follow-up");
+    }
 
     fn tooltip_target(range: Range<usize>, path: &str) -> MentionTooltipTarget {
         MentionTooltipTarget {

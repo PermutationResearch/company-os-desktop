@@ -117,14 +117,36 @@ fn models_with_cached_rows(
             .map(|model| qualify_static(model, ProviderKind::Claude))
             .collect();
     }
-    for model in cached_codex
+    for model in collapse_dated_alias_rows(cached_codex)
         .into_iter()
-        .chain(cached_claude)
+        .chain(collapse_dated_alias_rows(cached_claude))
         .chain(cached_local)
     {
         add_model(&mut rows, &mut seen, model);
     }
     rows
+}
+
+/// A subscription provider's cache may advertise the same model twice: once
+/// under its durable alias (`claude-haiku-4-5`) and once under the dated
+/// snapshot the alias currently resolves to (`claude-haiku-4-5-20251001`).
+/// Both ids are runnable, so this is not a discard of a distinct model — it
+/// keeps the durable alias and drops a dated row only when its alias twin is
+/// in the same provider bucket. A dated id with no alias row still renders.
+fn collapse_dated_alias_rows(models: Vec<Model>) -> Vec<Model> {
+    let ids: HashSet<String> = models.iter().map(|model| model.id.clone()).collect();
+    models
+        .into_iter()
+        .filter(|model| dated_snapshot_alias(&model.id).is_none_or(|alias| !ids.contains(&alias)))
+        .collect()
+}
+
+/// The durable alias for a `<alias>-YYYYMMDD` dated snapshot id, if the id
+/// has that shape.
+fn dated_snapshot_alias(id: &str) -> Option<String> {
+    let (base, suffix) = id.rsplit_once('-')?;
+    (!base.is_empty() && suffix.len() == 8 && suffix.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| base.to_owned())
 }
 
 fn add_model(rows: &mut Vec<Model>, seen: &mut HashSet<String>, model: Model) {
@@ -346,6 +368,34 @@ mod tests {
                 readiness: Default::default(),
             },
         }
+    }
+
+    #[test]
+    fn dated_snapshot_rows_collapse_into_their_alias_row() {
+        let models = models_with_cached_rows(
+            Vec::new(),
+            vec![
+                cached_row(ProviderKind::Claude, "anthropic/claude-haiku-4-5".into()),
+                cached_row(
+                    ProviderKind::Claude,
+                    "anthropic/claude-haiku-4-5-20251001".into(),
+                ),
+                cached_row(
+                    ProviderKind::Claude,
+                    "anthropic/claude-3-haiku-20240307".into(),
+                ),
+                cached_row(ProviderKind::Codex, "openai-codex/gpt-5.5".into()),
+            ],
+        );
+        let ids = models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>();
+        assert!(ids.contains(&"anthropic/claude-haiku-4-5"));
+        assert!(!ids.contains(&"anthropic/claude-haiku-4-5-20251001"));
+        // A dated id with no alias twin is a distinct model and still renders.
+        assert!(ids.contains(&"anthropic/claude-3-haiku-20240307"));
+        assert!(ids.contains(&"openai-codex/gpt-5.5"));
     }
 
     #[test]

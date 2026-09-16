@@ -6,14 +6,23 @@ use std::time::Duration;
 
 use company_os_viewport::{
     CompanyWorkflowDashboardProjection, CompanyWorkflowStoryProjection, WorkflowDecisionProjection,
-    WorkflowFrameProjection, WorkflowNodeProjection, inspector_items_at, layout_workflow_graph,
-    node_status_at,
+    WorkflowFrameProjection, WorkflowNodeProjection, WorkflowTrustAxisProjection,
+    inspector_items_at, layout_workflow_graph, node_status_at,
 };
 use gpui::{AnyElement, Context, Entity, Render, SharedString, Task, Window, div, prelude::*, px};
 use zeron_rpc::methods;
 
+use crate::company::tasks::{TaskDetailEvent, TaskDetailPage};
 use crate::state::AppState;
 use crate::theme::Theme;
+
+mod presentation;
+use presentation::{
+    check_label, display_provider, inspector_empty_message, needs_recovery, render_review_context,
+    render_run_fallback, render_run_result, runtime_label, workflow_decision_failure_message,
+    workflow_load_failure_message, workflow_reconnecting_message,
+};
+pub(crate) use presentation::{display_time, readable_label, run_title};
 
 pub struct WorkflowStoryPage {
     state: Entity<AppState>,
@@ -25,6 +34,7 @@ pub struct WorkflowStoryPage {
     playback_speed: u8,
     inspector_tab: InspectorTab,
     include_future_evidence: bool,
+    run_checks_open: bool,
     armed_decision: Option<(String, String)>,
     error: Option<SharedString>,
     status: Option<SharedString>,
@@ -33,6 +43,8 @@ pub struct WorkflowStoryPage {
     stream_task: Option<Task<()>>,
     playback_task: Option<Task<()>>,
     decision_task: Option<Task<()>>,
+    task_detail: Option<Entity<TaskDetailPage>>,
+    task_detail_event: Option<gpui::Subscription>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,16 +57,33 @@ enum InspectorTab {
 
 impl WorkflowStoryPage {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        Self::with_selected_run(state, None, cx)
+    }
+
+    pub(crate) fn new_for_run(
+        state: Entity<AppState>,
+        run_id: String,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_selected_run(state, Some(run_id), cx)
+    }
+
+    fn with_selected_run(
+        state: Entity<AppState>,
+        selected_run_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut page = Self {
             state,
             dashboard: None,
-            selected_run_id: None,
+            selected_run_id,
             selected_frame_id: None,
             replay_event_seq: None,
             playing: false,
             playback_speed: 1,
             inspector_tab: InspectorTab::Overview,
             include_future_evidence: false,
+            run_checks_open: false,
             armed_decision: None,
             error: None,
             status: None,
@@ -63,10 +92,31 @@ impl WorkflowStoryPage {
             stream_task: None,
             playback_task: None,
             decision_task: None,
+            task_detail: None,
+            task_detail_event: None,
         };
         page.load(cx);
         page.start_stream(cx);
         page
+    }
+
+    fn open_task(&mut self, task_id: String, cx: &mut Context<Self>) {
+        let state = self.state.clone();
+        let detail = cx
+            .new(|cx| TaskDetailPage::new(state, task_id, cx).with_back_label("Back to workflow"));
+        self.task_detail_event = Some(cx.subscribe(&detail, |this, _, event, cx| match event {
+            TaskDetailEvent::Back => {
+                this.task_detail = None;
+                cx.notify();
+            }
+            TaskDetailEvent::OpenRun(run_id) => {
+                this.task_detail = None;
+                this.select_run(run_id.clone(), cx);
+                cx.notify();
+            }
+        }));
+        self.task_detail = Some(detail);
+        cx.notify();
     }
 
     fn start_stream(&mut self, cx: &mut Context<Self>) {
@@ -86,14 +136,15 @@ impl WorkflowStoryPage {
                     .await
                 {
                     Ok(rx) => rx,
-                    Err(error) => {
+                    Err(_error) => {
                         if this
                             .update(cx, |page, cx| {
                                 if let Some(dashboard) = page.dashboard.as_mut() {
                                     dashboard.stale = true;
                                 }
-                                page.status =
-                                    Some(format!("Workflow stream reconnecting: {error}").into());
+                                page.status = Some(
+                                    workflow_reconnecting_message(page.dashboard.is_some()).into(),
+                                );
                                 cx.notify();
                             })
                             .is_err()
@@ -112,7 +163,11 @@ impl WorkflowStoryPage {
                     };
                     if this
                         .update(cx, |page, cx| {
+                            let previous_selection = page.selected_run_id.clone();
                             page.apply_dashboard(dashboard);
+                            if previous_selection != page.selected_run_id {
+                                page.start_stream(cx);
+                            }
                             cx.notify();
                         })
                         .is_err()
@@ -125,7 +180,8 @@ impl WorkflowStoryPage {
                         if let Some(dashboard) = page.dashboard.as_mut() {
                             dashboard.stale = true;
                         }
-                        page.status = Some("Workflow stream disconnected; reconnecting…".into());
+                        page.status =
+                            Some("Live updates paused. Reconnecting to Company OS…".into());
                         cx.notify();
                     })
                     .is_err()
@@ -138,12 +194,40 @@ impl WorkflowStoryPage {
     }
 
     fn apply_dashboard(&mut self, dashboard: CompanyWorkflowDashboardProjection) {
+        // A previous subscription may finish after the operator selects another run.
+        // Keep the details and approval controls bound to the requested run.
+        if let (Some(selected), Some(story)) = (
+            self.selected_run_id.as_deref(),
+            dashboard.selected_story.as_ref(),
+        ) && selected != story.run.run_id
+        {
+            return;
+        }
+        if let Some((approval_id, _)) = self.armed_decision.as_ref() {
+            let previous = self.story().and_then(|story| {
+                story
+                    .decisions
+                    .iter()
+                    .find(|item| &item.approval_id == approval_id)
+            });
+            let current = dashboard.selected_story.as_ref().and_then(|story| {
+                story
+                    .decisions
+                    .iter()
+                    .find(|item| &item.approval_id == approval_id)
+            });
+            if previous != current {
+                self.armed_decision = None;
+            }
+        }
         let prior_revision = self.dashboard.as_ref().map(|value| value.revision);
         let gap = dashboard.base_revision.is_some() && dashboard.base_revision != prior_revision;
         let selected_story = dashboard.selected_story.as_ref();
-        self.selected_run_id = selected_story
-            .map(|story| story.run.run_id.clone())
-            .or_else(|| dashboard.runs.first().map(|run| run.run_id.clone()));
+        if self.selected_run_id.is_none() {
+            self.selected_run_id = selected_story
+                .map(|story| story.run.run_id.clone())
+                .or_else(|| dashboard.runs.first().map(|run| run.run_id.clone()));
+        }
         if self.selected_frame_id.as_deref().is_none_or(|frame_id| {
             selected_story
                 .is_none_or(|story| !story.frames.iter().any(|frame| frame.frame_id == frame_id))
@@ -153,9 +237,9 @@ impl WorkflowStoryPage {
                 .map(|frame| frame.frame_id.clone());
         }
         self.status = if dashboard.stale {
-            Some("Showing cached workflow state while Company OS reconnects…".into())
+            Some("Showing the last received records while Company OS reconnects. Decisions are unavailable until the connection is current.".into())
         } else if gap {
-            Some("Workflow revision gap detected; replaced from a fresh snapshot.".into())
+            Some("The run details were refreshed after an interruption in live updates.".into())
         } else {
             None
         };
@@ -165,7 +249,13 @@ impl WorkflowStoryPage {
 
     fn load(&mut self, cx: &mut Context<Self>) {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
-            self.error = Some("Company OS engine is not connected".into());
+            self.loading = false;
+            if let Some(dashboard) = self.dashboard.as_mut() {
+                dashboard.stale = true;
+            }
+            self.error = Some(
+                "Company OS is not connected. Restore the connection, then choose Refresh.".into(),
+            );
             cx.notify();
             return;
         };
@@ -188,9 +278,19 @@ impl WorkflowStoryPage {
                 page.loading = false;
                 match result {
                     Ok(dashboard) => {
+                        let previous_selection = page.selected_run_id.clone();
                         page.apply_dashboard(dashboard);
+                        if previous_selection != page.selected_run_id {
+                            page.start_stream(cx);
+                        }
                     }
-                    Err(error) => page.error = Some(error.to_string().into()),
+                    Err(_error) => {
+                        if let Some(dashboard) = page.dashboard.as_mut() {
+                            dashboard.stale = true;
+                        }
+                        page.error =
+                            Some(workflow_load_failure_message(page.dashboard.is_some()).into());
+                    }
                 }
                 cx.notify();
             });
@@ -207,6 +307,10 @@ impl WorkflowStoryPage {
         self.replay_event_seq = None;
         self.armed_decision = None;
         self.playing = false;
+        self.playback_task = None;
+        self.include_future_evidence = false;
+        self.inspector_tab = InspectorTab::Overview;
+        self.run_checks_open = false;
         self.load(cx);
         self.start_stream(cx);
     }
@@ -226,12 +330,15 @@ impl WorkflowStoryPage {
             .unwrap_or(story.events.len() - 1);
         let next = (index as i64 + direction).clamp(0, story.events.len() as i64 - 1) as usize;
         self.replay_event_seq = Some(story.events[next].event_seq);
+        self.armed_decision = None;
         cx.notify();
     }
 
     fn follow_live(&mut self, cx: &mut Context<Self>) {
         self.replay_event_seq = None;
         self.playing = false;
+        self.playback_task = None;
+        self.include_future_evidence = false;
         cx.notify();
     }
 
@@ -241,6 +348,8 @@ impl WorkflowStoryPage {
             .and_then(|story| story.events.first())
             .map(|event| event.event_seq);
         self.playing = false;
+        self.playback_task = None;
+        self.armed_decision = None;
         cx.notify();
     }
 
@@ -255,15 +364,23 @@ impl WorkflowStoryPage {
     }
 
     fn toggle_playback(&mut self, cx: &mut Context<Self>) {
+        if self.story().is_none_or(|story| story.events.is_empty()) {
+            return;
+        }
         self.playing = !self.playing;
         if self.playing {
-            if self.replay_event_seq.is_none() {
+            self.armed_decision = None;
+            if self.replay_event_seq.is_none()
+                || self.replay_event_seq == self.story().map(|story| story.replay_max_event_seq)
+            {
                 self.replay_event_seq = self
                     .story()
                     .and_then(|story| story.events.first())
                     .map(|event| event.event_seq);
             }
             self.start_playback(cx);
+        } else {
+            self.playback_task = None;
         }
         cx.notify();
     }
@@ -271,7 +388,14 @@ impl WorkflowStoryPage {
     fn start_playback(&mut self, cx: &mut Context<Self>) {
         self.playback_task = Some(cx.spawn(async move |this, cx| {
             loop {
-                let delay = match this.update(cx, |page, _| page.next_playback_delay()) {
+                let delay = match this.update(cx, |page, cx| {
+                    let delay = page.next_playback_delay();
+                    if delay.is_none() && page.playing {
+                        page.playing = false;
+                        cx.notify();
+                    }
+                    delay
+                }) {
                     Ok(Some(delay)) => delay,
                     _ => return,
                 };
@@ -320,6 +444,12 @@ impl WorkflowStoryPage {
     }
 
     fn decide(&mut self, approval_id: String, decision: String, cx: &mut Context<Self>) {
+        if let Some(reason) = self.decision_unavailable_reason() {
+            self.armed_decision = None;
+            self.error = Some(reason.into());
+            cx.notify();
+            return;
+        }
         if self.armed_decision.as_ref() != Some(&(approval_id.clone(), decision.clone())) {
             self.armed_decision = Some((approval_id, decision));
             self.status =
@@ -342,16 +472,31 @@ impl WorkflowStoryPage {
             })
             .cloned()
         else {
-            self.error = Some("The displayed decision envelope is no longer available".into());
+            self.error = Some("This approval has changed or is no longer available. Refresh and review the current request.".into());
             cx.notify();
             return;
         };
+        if !decision_projection.can_decide
+            || decision_projection.status != "pending"
+            || !decision_projection
+                .choices
+                .iter()
+                .any(|choice| choice.id == decision)
+        {
+            self.armed_decision = None;
+            self.error = Some(
+                "This action is no longer available. Refresh and review the current approval."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         let idempotency_key = format!(
             "zeron:{}:{}:{}",
             approval_id, decision, decision_projection.request_digest
         );
         let selected_run_id = self.selected_run_id.clone();
-        self.status = Some("Submitting the governed workflow decision…".into());
+        self.status = Some("Submitting your decision. Company OS is rechecking permission and the approval request…".into());
         self.decision_task = Some(cx.spawn(async move |this, cx| {
             let result = engine
                 .client()
@@ -381,8 +526,8 @@ impl WorkflowStoryPage {
                         page.armed_decision = None;
                         page.status = Some("Company OS recorded the workflow decision.".into());
                     }
-                    Err(error) => {
-                        page.error = Some(error.to_string().into());
+                    Err(_error) => {
+                        page.error = Some(workflow_decision_failure_message().into());
                         page.status = None;
                     }
                 }
@@ -393,36 +538,58 @@ impl WorkflowStoryPage {
     }
 
     fn story(&self) -> Option<&CompanyWorkflowStoryProjection> {
-        self.dashboard.as_ref()?.selected_story.as_ref()
+        self.dashboard
+            .as_ref()?
+            .selected_story
+            .as_ref()
+            .filter(|story| self.selected_run_id.as_deref() == Some(story.run.run_id.as_str()))
+    }
+
+    fn decision_unavailable_reason(&self) -> Option<&'static str> {
+        if self.replay_event_seq.is_some() {
+            Some(
+                "Replay is read-only. Choose Back to latest to review and decide the current approval.",
+            )
+        } else if self.loading
+            || self
+                .dashboard
+                .as_ref()
+                .is_none_or(|dashboard| dashboard.stale)
+        {
+            Some("Waiting for current records. Refresh after reconnecting to review this approval.")
+        } else {
+            None
+        }
     }
 }
 
 impl Render for WorkflowStoryPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let paper: gpui::Hsla = gpui::rgb(0xdeddda).into();
-        let surface: gpui::Hsla = gpui::rgb(0xfafaf7).into();
-        let wash: gpui::Hsla = gpui::rgb(0xf3f3ee).into();
-        let ink: gpui::Hsla = gpui::rgb(0x1b1b19).into();
-        let muted: gpui::Hsla = gpui::rgb(0x6f706a).into();
-        let faint: gpui::Hsla = gpui::rgb(0xa0a099).into();
-        let border: gpui::Hsla = gpui::rgb(0xe2e1da).into();
-        let blue: gpui::Hsla = gpui::rgb(0x536b7a).into();
-        let green: gpui::Hsla = gpui::rgb(0x6f8d68).into();
-        let amber: gpui::Hsla = gpui::rgb(0xb07b3d).into();
-        let red: gpui::Hsla = gpui::rgb(0xb85d52).into();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(detail) = &self.task_detail {
+            return detail.clone().into_any_element();
+        }
+        let theme = Theme::of(cx).clone();
+        let paper = theme.bg;
+        let surface = theme.surface_card;
+        let wash = theme.surface;
+        let ink = theme.text;
+        let muted = theme.text_muted;
+        let faint = theme.text_faint;
+        let border = theme.border;
+        let blue = theme.accent;
+        let green = theme.success;
+        let amber = theme.warning;
+        let red = theme.danger;
 
+        let width = f32::from(window.viewport_size().width);
+        let wide = width >= 1500.0;
+        let compact = width < 1020.0;
         let dashboard = self.dashboard.clone();
-        let story = dashboard
-            .as_ref()
-            .and_then(|dashboard| dashboard.selected_story.clone());
-        let refresh = cx.listener(|this, _, _, cx| this.load(cx));
-        let home = cx.listener(|this, _, _, cx| this.replay_home(cx));
-        let previous = cx.listener(|this, _, _, cx| this.step_replay(-1, cx));
-        let play = cx.listener(|this, _, _, cx| this.toggle_playback(cx));
-        let next = cx.listener(|this, _, _, cx| this.step_replay(1, cx));
-        let live = cx.listener(|this, _, _, cx| this.follow_live(cx));
-        let speed = cx.listener(|this, _, _, cx| this.cycle_playback_speed(cx));
+        let story = self.story().cloned();
         let replay_seq = self.replay_event_seq;
+        let has_events = story.as_ref().is_some_and(|story| !story.events.is_empty());
+        let stale = dashboard.as_ref().is_some_and(|dashboard| dashboard.stale);
+        let decision_unavailable = self.decision_unavailable_reason();
 
         let run_rows: Vec<AnyElement> = dashboard
             .as_ref()
@@ -436,8 +603,8 @@ impl Render for WorkflowStoryPage {
                         let tone = status_tone(&run.status, green, amber, red, blue, faint);
                         div()
                             .id(SharedString::from(format!("workflow-run-{}", run.run_id)))
-                            .px(px(12.0))
-                            .py(px(11.0))
+                            .px(px(14.0))
+                            .py(px(13.0))
                             .border_b_1()
                             .border_color(border)
                             .bg(if selected { wash } else { surface })
@@ -449,93 +616,77 @@ impl Render for WorkflowStoryPage {
                             .child(
                                 div()
                                     .flex()
-                                    .items_center()
-                                    .gap(px(7.0))
-                                    .child(div().size(px(7.0)).rounded_full().bg(tone))
+                                    .items_start()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .mt(px(6.0))
+                                            .size(px(7.0))
+                                            .flex_none()
+                                            .rounded_full()
+                                            .bg(tone),
+                                    )
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .truncate()
-                                            .text_size(px(11.0))
+                                            .text_size(px(13.0))
+                                            .line_height(px(18.0))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(ink)
-                                            .child(SharedString::from(run.title.clone())),
+                                            .child(SharedString::from(run_title(run))),
                                     ),
                             )
                             .child(
                                 div()
-                                    .mt(px(5.0))
+                                    .mt(px(7.0))
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_size(px(8.5))
-                                    .text_color(muted)
-                                    .child(SharedString::from(run.provider.clone()))
-                                    .child(SharedString::from(run.status.to_ascii_uppercase())),
+                                    .flex_wrap()
+                                    .gap(px(8.0))
+                                    .text_size(px(12.0))
+                                    .text_color(tone)
+                                    .child(SharedString::from(readable_label(&run.status)))
+                                    .when(run.needs_human, |el| {
+                                        el.child(div().text_color(amber).child("Needs attention"))
+                                    }),
                             )
-                            .when_some(run.model.clone(), |el, model| {
-                                el.child(
-                                    div()
-                                        .mt(px(3.0))
-                                        .truncate()
-                                        .text_size(px(8.0))
-                                        .text_color(faint)
-                                        .child(SharedString::from(model)),
-                                )
-                            })
+                            .child(
+                                div()
+                                    .mt(px(4.0))
+                                    .text_size(px(13.0))
+                                    .text_color(muted)
+                                    .child(SharedString::from(display_time(&run.started_at))),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(3.0))
+                                    .text_size(px(13.0))
+                                    .text_color(muted)
+                                    .child(SharedString::from(display_provider(run))),
+                            )
                             .into_any_element()
                     })
                     .collect()
             })
             .unwrap_or_default();
 
-        let graph = story
-            .as_ref()
-            .map(|story| {
-                render_graph(
-                    story,
-                    self.selected_frame_id.as_deref(),
-                    replay_seq,
-                    surface,
-                    wash,
-                    ink,
-                    muted,
-                    faint,
-                    border,
-                    blue,
-                    green,
-                    amber,
-                    red,
-                    cx,
-                )
-            })
-            .unwrap_or_else(|| empty_panel("No workflow run selected", muted, wash, border));
-        let inspector = story
-            .as_ref()
-            .map(|story| {
-                render_inspector(
-                    story,
-                    self.selected_frame_id.as_deref(),
-                    replay_seq,
-                    self.armed_decision.as_ref(),
-                    self.inspector_tab,
-                    self.include_future_evidence,
-                    surface,
-                    wash,
-                    ink,
-                    muted,
-                    faint,
-                    border,
-                    green,
-                    amber,
-                    red,
-                    cx,
-                )
-            })
-            .unwrap_or_else(|| {
-                empty_panel("Select a run to inspect its nodes", muted, wash, border)
-            });
+        let graph = story.as_ref().map(|story| render_graph(
+            story, self.selected_frame_id.as_deref(), replay_seq,
+            surface, wash, ink, muted, faint, border, blue, green, amber, red, cx,
+        )).unwrap_or_else(|| empty_panel(
+            if self.loading { "Loading the selected run…" }
+            else { "Select a run from Recent runs to review its progress and available records." },
+            muted, wash, border,
+        ));
+        let inspector = story.as_ref().map(|story| render_inspector(
+            story, self.selected_frame_id.as_deref(), replay_seq,
+            self.armed_decision.as_ref(), decision_unavailable, self.inspector_tab,
+            self.include_future_evidence, surface, wash, ink, muted, faint,
+            border, green, amber, red, cx,
+        )).unwrap_or_else(|| empty_panel(
+            "Run details will appear here. If a selected run does not load, choose Refresh.",
+            muted, wash, border,
+        ));
         let decision = story
             .as_ref()
             .and_then(|story| {
@@ -545,192 +696,393 @@ impl Render for WorkflowStoryPage {
                     .find(|decision| decision.status == "pending")
             })
             .cloned();
+        let mode_label = if let Some(seq) = replay_seq {
+            format!("Replay · event {seq}")
+        } else if stale {
+            "Offline · last received records".into()
+        } else if story.as_ref().is_some_and(|story| story.run.terminal) {
+            "Latest · finished run".into()
+        } else if story.is_some() {
+            "Live · following updates".into()
+        } else {
+            "Run history".into()
+        };
         let header_title = story
             .as_ref()
-            .map(|story| story.run.title.clone())
-            .unwrap_or_else(|| "Workflow control".into());
-        let header_subtitle = story
+            .map(|story| run_title(&story.run))
+            .unwrap_or_else(|| "Your company’s workflow activity".into());
+        let has_step_map = story
             .as_ref()
-            .map(|story| {
-                format!(
-                    "{} · {}{}",
-                    story.run.provider,
-                    story.run.status,
-                    story
-                        .run
-                        .model
-                        .as_deref()
-                        .map(|model| format!(" · {model}"))
-                        .unwrap_or_default()
-                )
-            })
-            .unwrap_or_else(|| "Provider-neutral Company OS runs".into());
+            .is_none_or(|story| !story.nodes.is_empty() || !story.branches.is_empty());
 
-        div()
-            .id("company-os-workflows")
-            .size_full()
-            .overflow_y_scroll()
-            .bg(paper)
-            .pt(px(Theme::TITLEBAR_HEIGHT + 22.0))
-            .pb(px(34.0))
-            .px(px(34.0))
+        let catalog = div().id("workflow-run-catalog")
+            .when(compact, |el| el.w_full().h(px(220.0)))
+            .when(!compact, |el| el.w(px(250.0)).h(px(640.0)).flex_none())
+            .overflow_y_scroll().rounded(px(12.0)).border_1().border_color(border)
+            .child(div().p(px(14.0)).text_size(px(14.0)).font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(ink).child(SharedString::from(format!("Recent runs ({})", run_rows.len()))))
+            .children(if run_rows.is_empty() {
+                vec![empty_row(
+                    if self.loading { "Loading recent company work…" }
+                    else if self.error.is_some() { "Run history is unavailable. Check the connection and choose Refresh." }
+                    else { "No runs are available for this company. Start company work in Chat, then return here to review the recorded run." },
+                    muted,
+                )]
+            } else { run_rows });
+
+        // At normal desktop widths the details sit below the workflow, keeping both readable.
+        let workspace = div()
+            .flex_1()
+            .when(compact, |el| el.flex_none().w_full())
+            .min_w_0()
+            .flex()
+            .gap(px(14.0))
+            .when(!wide, |el| el.flex_col())
             .child(
                 div()
-                    .max_w(px(1320.0))
-                    .mx_auto()
-                    .min_h(px(720.0))
-                    .p(px(24.0))
-                    .rounded(px(24.0))
-                    .bg(surface)
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .justify_between()
-                            .mb(px(16.0))
-                            .child(
-                                div()
-                                    .child(
-                                        div()
-                                            .text_size(px(30.0))
-                                            .font_weight(gpui::FontWeight::LIGHT)
-                                            .text_color(ink)
-                                            .child(SharedString::from(header_title)),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt(px(4.0))
-                                            .text_size(px(10.5))
-                                            .text_color(muted)
-                                            .child(SharedString::from(header_subtitle)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(7.0))
-                                    .child(replay_button(
-                                        "workflow-replay-home",
-                                        "HOME",
-                                        home,
-                                        wash,
-                                        ink,
-                                    ))
-                                    .child(replay_button(
-                                        "workflow-replay-previous",
-                                        "←",
-                                        previous,
-                                        wash,
-                                        ink,
-                                    ))
-                                    .child(replay_button(
-                                        "workflow-replay-play",
-                                        if self.playing { "PAUSE" } else { "PLAY" },
-                                        play,
-                                        wash,
-                                        ink,
-                                    ))
-                                    .child(
-                                        div()
-                                            .px(px(9.0))
-                                            .py(px(5.0))
-                                            .rounded_full()
-                                            .bg(if replay_seq.is_none() {
-                                                green.opacity(0.12)
-                                            } else {
-                                                wash
-                                            })
-                                            .text_size(px(8.5))
-                                            .text_color(if replay_seq.is_none() {
-                                                green
-                                            } else {
-                                                muted
-                                            })
-                                            .child(SharedString::from(
-                                                replay_seq
-                                                    .map(|seq| format!("EVENT {seq}"))
-                                                    .unwrap_or_else(|| "LIVE".into()),
-                                            )),
-                                    )
-                                    .child(replay_button(
-                                        "workflow-replay-next",
-                                        "→",
-                                        next,
-                                        wash,
-                                        ink,
-                                    ))
-                                    .child(replay_button(
-                                        "workflow-replay-speed",
-                                        format!("{}×", self.playback_speed),
-                                        speed,
-                                        wash,
-                                        ink,
-                                    ))
-                                    .child(replay_button(
-                                        "workflow-replay-live",
-                                        "LIVE",
-                                        live,
-                                        wash,
-                                        ink,
-                                    ))
-                                    .child(replay_button(
-                                        "workflow-refresh",
-                                        if self.loading { "…" } else { "↻" },
-                                        refresh,
-                                        wash,
-                                        ink,
-                                    )),
-                            ),
-                    )
-                    .when_some(self.error.clone(), |el, error| {
-                        el.child(message_strip(error, red, red.opacity(0.08)))
+                    .min_w_0()
+                    .when(wide || has_step_map, |el| {
+                        el.h(px(if wide { 640.0 } else { 380.0 }))
                     })
-                    .when_some(self.status.clone(), |el, status| {
-                        el.child(message_strip(status, blue, blue.opacity(0.08)))
-                    })
-                    .when_some(decision, |el, decision| {
-                        el.child(render_decision_banner(
-                            decision,
-                            self.armed_decision.as_ref(),
-                            amber,
-                            red,
-                            green,
-                            ink,
-                            muted,
-                            border,
-                            cx,
-                        ))
-                    })
-                    .child(
-                        div()
-                            .mt(px(14.0))
-                            .h(px(575.0))
-                            .flex()
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .id("workflow-run-catalog")
-                                    .w(px(230.0))
-                                    .h_full()
-                                    .flex_none()
-                                    .overflow_y_scroll()
-                                    .rounded(px(12.0))
-                                    .border_1()
-                                    .border_color(border)
-                                    .children(if run_rows.is_empty() {
-                                        vec![empty_row("No Company OS runs yet", muted)]
-                                    } else {
-                                        run_rows
-                                    }),
-                            )
-                            .child(div().flex_1().min_w_0().h_full().child(graph))
-                            .child(div().w(px(310.0)).h_full().flex_none().child(inspector)),
-                    ),
+                    .when(wide, |el| el.flex_1())
+                    .when(!wide, |el| el.w_full().flex_none())
+                    .child(graph),
             )
+            .child(
+                div()
+                    .min_w_0()
+                    .h(px(if wide { 640.0 } else { 480.0 }))
+                    .when(wide, |el| el.w(px(340.0)).flex_none())
+                    .when(!wide, |el| el.w_full().flex_none())
+                    .child(inspector),
+            );
+
+        div().id("company-os-workflows").size_full().overflow_y_scroll().bg(paper)
+            .pt(px(Theme::TITLEBAR_HEIGHT + 18.0)).pb(px(28.0))
+            .px(px(if compact { 12.0 } else { 22.0 }))
+            .child(div().max_w(px(1440.0)).mx_auto()
+                .p(px(if compact { 16.0 } else { 22.0 }))
+                .rounded(px(20.0)).bg(surface).border_1().border_color(border)
+                .child(div().flex().flex_wrap().items_center().justify_between().gap(px(12.0))
+                    .child(div().text_size(px(28.0)).font_weight(gpui::FontWeight::LIGHT)
+                        .text_color(ink).child("Workflows"))
+                    .child(replay_button("workflow-refresh",
+                        if self.loading { "Refreshing…" } else { "Refresh" },
+                        cx.listener(|this, _, _, cx| this.load(cx)), wash, ink)))
+                .child(div().mt(px(5.0)).text_size(px(13.0)).line_height(px(19.0)).text_color(muted)
+                    .child("Follow company work, review the available records, and handle approvals."))
+                .child(div().mt(px(18.0)).text_size(px(20.0)).line_height(px(26.0))
+                    .font_weight(gpui::FontWeight::MEDIUM).text_color(ink)
+                    .child(SharedString::from(header_title)))
+                .when_some(story.as_ref(), |el, story| el.child(
+                    div().mt(px(5.0)).text_size(px(12.0)).text_color(muted)
+                        .child(SharedString::from(format!("{} · {} · {}",
+                            readable_label(&story.run.status), display_provider(&story.run),
+                            display_time(&story.run.started_at))))))
+                .when(replay_seq.is_none(), |el| el.when_some(story.as_ref(), |el, story| {
+                    el.child(render_run_result(story, ink, muted, red))
+                        .child(render_review_context(story, ink, muted, wash, cx))
+                }))
+                .child(div().mt(px(14.0)).flex().flex_wrap().items_center().gap(px(8.0))
+                    .child(div().px(px(10.0)).py(px(7.0)).rounded(px(7.0))
+                        .bg(if stale || replay_seq.is_some() { amber.opacity(0.09) } else { blue.opacity(0.08) })
+                        .text_size(px(12.0)).text_color(if stale || replay_seq.is_some() { amber } else { blue })
+                        .child(SharedString::from(mode_label)))
+                    .when(has_events, |el| el
+                        .child(replay_button("workflow-replay-home", "Start of replay",
+                            cx.listener(|this, _, _, cx| this.replay_home(cx)), wash, ink))
+                        .child(replay_button("workflow-replay-previous", "Previous",
+                            cx.listener(|this, _, _, cx| { this.playing = false; this.step_replay(-1, cx); }), wash, ink))
+                        .child(replay_button("workflow-replay-play",
+                            if self.playing { "Pause replay" } else { "Play replay" },
+                            cx.listener(|this, _, _, cx| this.toggle_playback(cx)), wash, ink))
+                        .child(replay_button("workflow-replay-next", "Next",
+                            cx.listener(|this, _, _, cx| { this.playing = false; this.step_replay(1, cx); }), wash, ink))
+                        .child(replay_button("workflow-replay-speed", format!("Speed {}×", self.playback_speed),
+                            cx.listener(|this, _, _, cx| this.cycle_playback_speed(cx)), wash, ink)))
+                    .when(replay_seq.is_some(), |el| el.child(replay_button("workflow-replay-live", "Back to latest",
+                        cx.listener(|this, _, _, cx| this.follow_live(cx)), blue.opacity(0.09), blue))))
+                .when(replay_seq.is_some(), |el| el.child(
+                    div().mt(px(7.0)).text_size(px(12.0)).line_height(px(18.0)).text_color(muted)
+                        .child("Replay shows recorded events; it does not rerun work. Run status and checks show the latest received state.")))
+                .when_some(self.error.clone(), |el, error| el.child(message_strip(error, red, red.opacity(0.08))))
+                .when_some(self.status.clone(), |el, status| el.child(message_strip(status, blue, blue.opacity(0.08))))
+                .when_some(decision, |el, decision| el.child(render_decision_banner(
+                    decision, self.armed_decision.as_ref(), decision_unavailable,
+                    amber, red, green, ink, muted, border, cx,
+                )))
+                .when_some(story.as_ref(), |el, story| el.child(render_run_checks(
+                    story, self.run_checks_open, surface, wash, ink, muted, border, green, amber, red, blue, cx,
+                )))
+                .child(div().mt(px(16.0)).flex().gap(px(14.0))
+                    .when(compact, |el| el.flex_col())
+                    .child(catalog)
+                    .child(workspace)))
+            .into_any_element()
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_run_checks(
+    story: &CompanyWorkflowStoryProjection,
+    open: bool,
+    surface: gpui::Hsla,
+    wash: gpui::Hsla,
+    ink: gpui::Hsla,
+    muted: gpui::Hsla,
+    border: gpui::Hsla,
+    green: gpui::Hsla,
+    amber: gpui::Hsla,
+    red: gpui::Hsla,
+    blue: gpui::Hsla,
+    cx: &mut Context<WorkflowStoryPage>,
+) -> AnyElement {
+    let unavailable = story.trust.execution_integrity.state == "unknown"
+        && matches!(
+            story.trust.outcome_quality.state.as_str(),
+            "unknown" | "not_evaluated"
+        );
+    let review_needed = [
+        &story.trust.execution_integrity,
+        &story.trust.outcome_quality,
+    ]
+    .iter()
+    .any(|axis| matches!(axis.state.as_str(), "fail" | "needs_review"));
+    div()
+        .id("workflow-run-checks")
+        .mt(px(12.0))
+        .child(
+            div()
+                .id("workflow-run-checks-toggle")
+                .role(gpui::Role::Button)
+                .aria_label(if open {
+                    "Collapse Run checks"
+                } else {
+                    "Expand Run checks"
+                })
+                .tab_index(0)
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.0))
+                .py(px(8.0))
+                .px(px(10.0))
+                .rounded(px(7.0))
+                .cursor_pointer()
+                .hover(|style| style.bg(wash))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.run_checks_open = !this.run_checks_open;
+                    cx.notify();
+                }))
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                        cx.stop_propagation();
+                        this.run_checks_open = !this.run_checks_open;
+                        cx.notify();
+                    }
+                }))
+                .text_size(px(13.0))
+                .text_color(ink)
+                .child(if open {
+                    "⌄ Run checks"
+                } else {
+                    "› Run checks"
+                })
+                .when(
+                    !open && (unavailable || review_needed || story.degraded),
+                    |el| {
+                        el.child(div().text_size(px(12.0)).text_color(muted).child(
+                            if review_needed {
+                                "Review needed"
+                            } else if unavailable {
+                                "Checks unavailable"
+                            } else {
+                                "Some records unavailable"
+                            },
+                        ))
+                    },
+                ),
+        )
+        .when(open, |el| {
+            el.child(render_trust_verdict(
+                story, surface, wash, ink, muted, border, green, amber, red, blue,
+            ))
+            .when(story.degraded, |el| {
+                el.child(label_value(
+                    "Record availability",
+                    "Some records were not supplied. Refresh to check for updates.",
+                    muted,
+                    muted,
+                ))
+                .when(!story.degraded_reasons.is_empty(), |el| {
+                    el.child(label_value(
+                        "Details",
+                        &story
+                            .degraded_reasons
+                            .iter()
+                            .map(|reason| readable_label(reason))
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                        muted,
+                        muted,
+                    ))
+                })
+            })
+        })
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_trust_verdict(
+    story: &CompanyWorkflowStoryProjection,
+    surface: gpui::Hsla,
+    wash: gpui::Hsla,
+    ink: gpui::Hsla,
+    muted: gpui::Hsla,
+    border: gpui::Hsla,
+    green: gpui::Hsla,
+    amber: gpui::Hsla,
+    red: gpui::Hsla,
+    blue: gpui::Hsla,
+) -> AnyElement {
+    div()
+        .id("workflow-two-part-trust-verdict")
+        .mt(px(12.0))
+        .p(px(12.0))
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(border)
+        .bg(wash)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(ink)
+                        .child("Latest received checks"),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(12.0))
+                        .text_color(muted)
+                        .child(SharedString::from(story.trust.recommendation.clone())),
+                ),
+        )
+        .child(
+            div()
+                .mt(px(8.0))
+                .flex()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(trust_axis_card(
+                    "Execution checks",
+                    &story.trust.execution_integrity,
+                    surface,
+                    ink,
+                    muted,
+                    border,
+                    green,
+                    amber,
+                    red,
+                    blue,
+                ))
+                .child(trust_axis_card(
+                    "Result quality",
+                    &story.trust.outcome_quality,
+                    surface,
+                    ink,
+                    muted,
+                    border,
+                    green,
+                    amber,
+                    red,
+                    blue,
+                )),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trust_axis_card(
+    title: &'static str,
+    axis: &WorkflowTrustAxisProjection,
+    surface: gpui::Hsla,
+    ink: gpui::Hsla,
+    muted: gpui::Hsla,
+    border: gpui::Hsla,
+    green: gpui::Hsla,
+    amber: gpui::Hsla,
+    red: gpui::Hsla,
+    blue: gpui::Hsla,
+) -> AnyElement {
+    let tone = match axis.state.as_str() {
+        "pass" => green,
+        "fail" => red,
+        "needs_review" => amber,
+        "not_evaluated" | "unknown" => blue,
+        _ => muted,
+    };
+    div()
+        .flex_1()
+        .min_w(px(240.0))
+        .p(px(9.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(border)
+        .bg(surface)
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(div().text_size(px(12.0)).text_color(muted).child(title))
+                .child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .rounded_full()
+                        .bg(tone.opacity(0.12))
+                        .text_size(px(12.0))
+                        .text_color(tone)
+                        .child(check_label(&axis.state)),
+                ),
+        )
+        .child(
+            div()
+                .mt(px(5.0))
+                .text_size(px(12.0))
+                .text_color(ink)
+                .child(SharedString::from(axis.label.clone())),
+        )
+        .child(
+            div()
+                .mt(px(3.0))
+                .text_size(px(12.0))
+                .text_color(muted)
+                .child(SharedString::from(format!(
+                    "{} · {} evidence reference{}",
+                    axis.reason_codes
+                        .iter()
+                        .map(|reason| readable_label(reason))
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                    axis.evidence_refs.len(),
+                    if axis.evidence_refs.len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                ))),
+        )
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -767,7 +1119,7 @@ fn render_graph(
                 })
                 .map(|placement| placement.lane)
                 .unwrap_or(node.depth.min(8));
-            let offset = (lane as f32) * 26.0;
+            let offset = (lane.min(3) as f32) * 14.0;
             let meta = node_meta(node);
             div()
                 .id(SharedString::from(format!(
@@ -812,33 +1164,34 @@ fn render_graph(
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
-                                .justify_between()
+                                .gap(px(8.0))
                                 .child(
                                     div()
                                         .min_w_0()
-                                        .truncate()
-                                        .text_size(px(11.5))
+                                        .text_size(px(13.0))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(ink)
-                                        .child(SharedString::from(node.node_id.clone())),
+                                        .child(SharedString::from(readable_label(&node.node_id))),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(8.0))
+                                        .text_size(px(12.0))
                                         .text_color(tone)
-                                        .child(SharedString::from(status.to_ascii_uppercase())),
+                                        .child(SharedString::from(readable_label(&status))),
                                 ),
                         )
                         .child(
                             div()
                                 .mt(px(5.0))
                                 .flex()
+                                .flex_wrap()
+                                .gap(px(6.0))
                                 .items_center()
-                                .justify_between()
-                                .text_size(px(8.5))
+                                .text_size(px(12.0))
                                 .text_color(muted)
-                                .child(SharedString::from(node.node_kind.clone()))
+                                .child(SharedString::from(readable_label(&node.node_kind)))
                                 .child(SharedString::from(meta)),
                         ),
                 )
@@ -851,7 +1204,7 @@ fn render_graph(
                 .fork_point_event_seq
                 .is_none_or(|seq| seq <= replay_seq.unwrap_or(i64::MAX))
     }) {
-        let offset = (branch.lane as f32) * 26.0;
+        let offset = (branch.lane.min(3) as f32) * 14.0;
         let tone = if branch.winner { green } else { blue };
         rows.push(
             div()
@@ -882,23 +1235,24 @@ fn render_graph(
                             div()
                                 .flex()
                                 .justify_between()
-                                .text_size(px(10.5))
+                                .text_size(px(12.0))
                                 .text_color(ink)
                                 .child(SharedString::from(branch.label.clone()))
                                 .child(SharedString::from(if branch.winner {
-                                    "TAKEN"
+                                    "Selected path"
                                 } else {
-                                    "BRANCH"
+                                    "Alternative path"
                                 })),
                         )
                         .child(
                             div()
                                 .mt(px(4.0))
-                                .text_size(px(8.0))
+                                .text_size(px(12.0))
                                 .text_color(muted)
                                 .child(SharedString::from(format!(
-                                    "lane {} · {}",
-                                    branch.lane, branch.state
+                                    "Path {} · {}",
+                                    branch.lane + 1,
+                                    readable_label(&branch.state)
                                 ))),
                         ),
                 )
@@ -907,7 +1261,8 @@ fn render_graph(
     }
     div()
         .id("workflow-live-graph")
-        .size_full()
+        .w_full()
+        .when(!rows.is_empty(), |el| el.h_full())
         .overflow_y_scroll()
         .rounded(px(12.0))
         .border_1()
@@ -922,24 +1277,36 @@ fn render_graph(
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(12.0))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(ink)
-                        .child("LIVE GRAPH"),
+                        .child(if story.nodes.is_empty() {
+                            "Run records"
+                        } else if replay_seq.is_some() {
+                            "Workflow steps · replay"
+                        } else {
+                            "Workflow steps"
+                        }),
                 )
-                .child(
-                    div()
-                        .text_size(px(8.5))
-                        .text_color(faint)
-                        .child(SharedString::from(format!(
-                            "{} NODES · {} LANES",
-                            story.nodes.len(),
-                            layout.lane_count
-                        ))),
-                ),
+                .when(!story.nodes.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(faint)
+                            .child(SharedString::from(format!(
+                                "{} steps · {} paths",
+                                story.nodes.len(),
+                                if story.nodes.is_empty() && story.branches.is_empty() {
+                                    0
+                                } else {
+                                    layout.lane_count
+                                }
+                            ))),
+                    )
+                }),
         )
         .children(if rows.is_empty() {
-            vec![empty_row("This run has no durable workflow frames", muted)]
+            vec![render_run_fallback(story, replay_seq, ink, muted, wash, cx)]
         } else {
             rows
         })
@@ -952,6 +1319,7 @@ fn render_inspector(
     selected_frame_id: Option<&str>,
     replay_seq: Option<i64>,
     armed_decision: Option<&(String, String)>,
+    decision_unavailable: Option<&'static str>,
     inspector_tab: InspectorTab,
     include_future_evidence: bool,
     surface: gpui::Hsla,
@@ -999,10 +1367,10 @@ fn render_inspector(
         .p(px(15.0))
         .child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(12.0))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(ink)
-                .child("NODE INSPECTOR"),
+                .child("Run details"),
         )
         .child(
             div()
@@ -1012,7 +1380,7 @@ fn render_inspector(
                 .gap(px(4.0))
                 .child(inspector_tab_button(
                     "inspector-overview",
-                    "OVERVIEW",
+                    "Overview",
                     inspector_tab == InspectorTab::Overview,
                     overview,
                     wash,
@@ -1021,7 +1389,7 @@ fn render_inspector(
                 ))
                 .child(inspector_tab_button(
                     "inspector-trace",
-                    "TRACE",
+                    "Activity",
                     inspector_tab == InspectorTab::Trace,
                     trace_tab,
                     wash,
@@ -1030,7 +1398,7 @@ fn render_inspector(
                 ))
                 .child(inspector_tab_button(
                     "inspector-conversation",
-                    "CONVERSATION",
+                    "Conversation",
                     inspector_tab == InspectorTab::Conversation,
                     conversation_tab,
                     wash,
@@ -1039,7 +1407,7 @@ fn render_inspector(
                 ))
                 .child(inspector_tab_button(
                     "inspector-receipts",
-                    "RECEIPTS / POLICY",
+                    "Receipts & approvals",
                     inspector_tab == InspectorTab::Receipts,
                     receipts_tab,
                     wash,
@@ -1055,34 +1423,57 @@ fn render_inspector(
             InspectorTab::Overview => unreachable!(),
         };
         let visible = inspector_items_at(items, replay_seq, include_future_evidence);
-        content = content.child(
-            div()
-                .id("inspector-spoiler")
-                .mt(px(9.0))
-                .px(px(8.0))
-                .py(px(6.0))
-                .rounded(px(7.0))
-                .bg(if include_future_evidence {
-                    amber.opacity(0.10)
-                } else {
-                    wash
-                })
-                .cursor_pointer()
-                .on_click(spoiler)
-                .text_size(px(8.0))
-                .text_color(if include_future_evidence {
-                    amber
-                } else {
-                    muted
-                })
-                .child(if include_future_evidence {
-                    "FULL RUN EVIDENCE · SPOILERS ON"
-                } else {
-                    "REPLAY-BOUNDED · SHOW FULL RUN"
-                }),
-        );
+        content = content.when(replay_seq.is_some(), |content| {
+            content.child(
+                div()
+                    .id("inspector-spoiler")
+                    .mt(px(9.0))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
+                    .bg(if include_future_evidence {
+                        amber.opacity(0.10)
+                    } else {
+                        wash
+                    })
+                    .cursor_pointer()
+                    .on_click(spoiler)
+                    .text_size(px(12.0))
+                    .text_color(if include_future_evidence {
+                        amber
+                    } else {
+                        muted
+                    })
+                    .child(if include_future_evidence {
+                        "Showing all records · Limit to replay point"
+                    } else {
+                        "Showing records up to this point · Show all records"
+                    }),
+            )
+        });
+        content = content.child(div().mt(px(9.0)).text_size(px(12.0)).line_height(px(18.0)).text_color(muted).child(
+            match inspector_tab {
+                InspectorTab::Conversation => "Conversation records supplied by Company OS. Some records describe messages without including the message text.",
+                InspectorTab::Trace => "Recorded execution activity. These events describe what ran; they do not establish the quality of the result.",
+                _ => "Recorded receipts, references and approval details. References are identifiers; opening their source is not available on this screen.",
+            }
+        ));
+        if replay_seq.is_some() && items.iter().any(|item| item.event_seq.is_none()) {
+            content = content.child(empty_row(
+                "Records without an event number have unknown replay timing.",
+                muted,
+            ));
+        }
         if visible.is_empty() {
-            content = content.child(empty_row("No evidence in the current replay scope", muted));
+            content = content.child(empty_row(
+                inspector_empty_message(
+                    inspector_tab,
+                    !items.is_empty(),
+                    replay_seq,
+                    include_future_evidence,
+                ),
+                muted,
+            ));
         } else {
             for item in visible {
                 content = content.child(
@@ -1092,7 +1483,12 @@ fn render_inspector(
                         .rounded(px(8.0))
                         .border_1()
                         .border_color(border)
-                        .child(label_value("Record", &item.title, ink, muted))
+                        .child(label_value(
+                            "Record",
+                            &readable_label(&item.title),
+                            ink,
+                            muted,
+                        ))
                         .child(label_value("Detail", &item.summary, ink, muted))
                         .when_some(item.event_seq, |el, seq| {
                             el.child(label_value("Event", &format!("#{seq}"), ink, muted))
@@ -1101,15 +1497,39 @@ fn render_inspector(
                             el.child(label_value("Digest", &short_digest(&digest), ink, muted))
                         })
                         .when_some(item.timestamp.clone(), |el, timestamp| {
-                            el.child(label_value("Time", &timestamp, ink, muted))
+                            el.child(label_value("Time", &display_time(&timestamp), ink, muted))
                         }),
                 );
             }
         }
         if inspector_tab == InspectorTab::Receipts {
+            let references: Vec<_> = story
+                .frames
+                .iter()
+                .flat_map(|frame| frame.evidence_refs.iter().chain(&frame.output_refs))
+                .filter(|reference| {
+                    include_future_evidence
+                        || replay_seq.is_none()
+                        || reference
+                            .event_seq
+                            .is_none_or(|seq| seq <= replay_seq.unwrap_or(i64::MAX))
+                })
+                .collect();
+            if !references.is_empty() {
+                content = content.child(section_title("Workflow evidence references", faint));
+                for reference in references {
+                    content = content.child(label_value(
+                        &readable_label(&reference.kind),
+                        &reference.id,
+                        ink,
+                        muted,
+                    ));
+                }
+            }
             if let Some(decision) = story.decisions.first() {
                 content = content
-                    .child(section_title("DECISION BINDING", faint))
+                    .child(section_title("Approval identity · latest state", faint))
+                    .child(label_value("Approval", &decision.approval_id, ink, muted))
                     .child(label_value(
                         "Revision",
                         &decision.presentation_revision.to_string(),
@@ -1138,37 +1558,69 @@ fn render_inspector(
         }
         return content.into_any_element();
     }
-    content = content.child(
-        div()
-            .mt(px(12.0))
-            .p(px(11.0))
-            .rounded(px(9.0))
-            .bg(wash)
-            .child(label_value(
-                "CONTROL",
-                &story.controller.next_action,
+    if !story.controller.terminal
+        && !matches!(
+            story.controller.next_action.trim(),
+            "" | "Observe run" | "Decide approval"
+        )
+    {
+        content = content.child(label_value(
+            "Next step · latest state",
+            &readable_label(&story.controller.next_action),
+            ink,
+            muted,
+        ));
+    }
+    if needs_recovery(&story.run.status) || story.controller.blocker.is_some() {
+        content = content.child(section_title("Continue this work", faint));
+        for action in story.controller.legal_actions.iter().filter(|action| {
+            !matches!(action.action_id.as_str(), "decide_approval" | "observe_run")
+        }) {
+            content = content.child(label_value(
+                "Company OS suggestion",
+                &readable_label(&action.label),
                 ink,
                 muted,
-            ))
-            .child(label_value(
-                "STATUS",
-                &format!(
-                    "{} · {}{}",
-                    story.controller.status,
-                    story.controller.outcome,
-                    if story.controller.terminal {
-                        " · terminal"
-                    } else {
-                        ""
+            ));
+        }
+        content = content.child(empty_row(
+            if story.run.task_id.is_some() {
+                "Review the task instructions and owner before deciding the next step."
+            } else {
+                "Review Activity for the recorded cause, then continue the original conversation."
+            },
+            muted,
+        ));
+    }
+    if let Some(task_id) = story.run.task_id.clone() {
+        let key_task_id = task_id.clone();
+        content = content.child(
+            div()
+                .id("workflow-open-task")
+                .role(gpui::Role::Button)
+                .aria_label("Open task details")
+                .tab_index(0)
+                .my(px(12.0))
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(px(7.0))
+                .bg(wash)
+                .text_size(px(13.0))
+                .text_color(ink)
+                .cursor_pointer()
+                .hover(|style| style.bg(ink.opacity(0.08)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_task(task_id.clone(), cx);
+                }))
+                .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                        cx.stop_propagation();
+                        this.open_task(key_task_id.clone(), cx);
                     }
-                ),
-                ink,
-                muted,
-            ))
-            .when_some(story.controller.blocker.clone(), |el, blocker| {
-                el.child(label_value("BLOCKER", &blocker, red, muted))
-            }),
-    );
+                }))
+                .child("Open task details →"),
+        );
+    }
     if let Some(replay_seq) = replay_seq
         && let Some(event) = story
             .events
@@ -1177,16 +1629,30 @@ fn render_inspector(
             .max_by_key(|event| event.event_seq)
     {
         content = content
-            .child(section_title("REPLAY EVENT", faint))
+            .child(section_title("Selected replay event", faint))
             .child(label_value(
                 "Event",
-                &format!("#{} · {}", event.event_seq, event.event_type),
+                &format!(
+                    "#{} · {}",
+                    event.event_seq,
+                    readable_label(&event.event_type)
+                ),
                 ink,
                 muted,
             ))
-            .child(label_value("Phase", &event.phase, ink, muted))
+            .child(label_value(
+                "Phase",
+                &readable_label(&event.phase),
+                ink,
+                muted,
+            ))
             .when_some(event.backend.clone(), |el, backend: String| {
-                el.child(label_value("Backend", &backend, ink, muted))
+                el.child(label_value(
+                    "Agent runtime",
+                    &runtime_label(&backend),
+                    ink,
+                    muted,
+                ))
             })
             .when_some(event.model.clone(), |el, model: String| {
                 el.child(label_value("Model", &model, ink, muted))
@@ -1197,14 +1663,34 @@ fn render_inspector(
             .when_some(event.error_code.clone(), |el, error: String| {
                 el.child(label_value("Error", &error, red, muted))
             })
-            .child(label_value("Time", &event.timestamp, ink, muted));
+            .child(label_value(
+                "Time",
+                &display_time(&event.timestamp),
+                ink,
+                muted,
+            ));
     }
     if let Some(frame) = frame {
         content = content
-            .child(section_title("FRAME", faint))
-            .child(label_value("Node", &frame.node_id, ink, muted))
-            .child(label_value("Kind", &frame.node_kind, ink, muted))
-            .child(label_value("Status", &frame.status, ink, muted))
+            .child(section_title("Selected step · latest state", faint))
+            .child(label_value(
+                "Step",
+                &readable_label(&frame.node_id),
+                ink,
+                muted,
+            ))
+            .child(label_value(
+                "Type",
+                &readable_label(&frame.node_kind),
+                ink,
+                muted,
+            ))
+            .child(label_value(
+                "Status",
+                &readable_label(&frame.status),
+                ink,
+                muted,
+            ))
             .child(label_value(
                 "Attempt",
                 &frame.attempt.to_string(),
@@ -1215,44 +1701,68 @@ fn render_inspector(
                 el.child(label_value("Iteration", &iteration.to_string(), ink, muted))
             })
             .when_some(frame.producer_actor.clone(), |el, actor: String| {
-                el.child(label_value("Producer", &actor, ink, muted))
+                el.child(label_value("Performed by", &actor, ink, muted))
             })
             .when_some(frame.reviewer_actor.clone(), |el, actor: String| {
                 el.child(label_value("Reviewer", &actor, ink, muted))
             })
             .when_some(frame.wait.clone(), |el, wait| {
-                el.child(section_title("WAIT", faint))
-                    .child(label_value("Predicate", &wait.predicate, amber, muted))
+                el.child(section_title("Waiting for", faint))
                     .child(label_value(
-                        "Checks",
+                        "Condition",
+                        &readable_label(&wait.predicate),
+                        amber,
+                        muted,
+                    ))
+                    .child(label_value(
+                        "Checks so far",
                         &wait.evaluation_count.to_string(),
                         ink,
                         muted,
                     ))
+                    .when_some(wait.next_evaluation_at.as_deref(), |el, time| {
+                        el.child(label_value("Next check", &display_time(time), ink, muted))
+                    })
+                    .when_some(wait.deadline_at.as_deref(), |el, time| {
+                        el.child(label_value("Deadline", &display_time(time), ink, muted))
+                    })
             })
-            .child(section_title("EVIDENCE", faint))
+            .child(section_title("Step evidence", faint))
             .child(label_value(
-                "References",
+                "References in Receipts & approvals",
                 &(frame.evidence_refs.len() + frame.output_refs.len()).to_string(),
                 ink,
                 muted,
             ));
     }
     content = content
-        .child(section_title("ECONOMICS", faint))
+        .child(section_title("Usage and cost · whole run", faint))
         .child(label_value(
             "Tokens",
-            &story.economics.total_tokens.to_string(),
+            &if story.economics.known {
+                story.economics.total_tokens.to_string()
+            } else {
+                "Not reported".into()
+            },
             ink,
             muted,
         ))
         .when_some(story.economics.cost_usd, |el, cost| {
             el.child(label_value("Cost", &format!("${cost:.4}"), green, muted))
         })
+        .when(story.economics.cost_usd.is_none(), |el| {
+            el.child(label_value("Cost", "Not reported", ink, muted))
+        })
         .when(!story.economics.providers.is_empty(), |el| {
             el.child(label_value(
                 "Providers",
-                &story.economics.providers.join(", "),
+                &story
+                    .economics
+                    .providers
+                    .iter()
+                    .map(|provider| runtime_label(provider))
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 ink,
                 muted,
             ))
@@ -1272,13 +1782,14 @@ fn render_inspector(
     {
         let decision = decision.clone();
         content = content
-            .child(section_title("HUMAN DECISION", faint))
+            .child(section_title("Current approval", faint))
             .child(label_value("Risk", &decision.risk_level, amber, muted))
             .child(label_value("Reason", &decision.policy_reason, ink, muted))
             .child(decision_envelope_summary(&decision, ink, muted, border))
             .child(decision_controls(
                 decision,
                 armed_decision,
+                decision_unavailable,
                 green,
                 red,
                 wash,
@@ -1287,12 +1798,78 @@ fn render_inspector(
                 cx,
             ));
     }
+    if let Some((decision, receipt)) = story
+        .decisions
+        .iter()
+        .rev()
+        .find_map(|decision| decision.receipt.as_ref().map(|receipt| (decision, receipt)))
+    {
+        content = content
+            .child(section_title("Latest recorded decision", faint))
+            .child(label_value(
+                "Decision",
+                &readable_label(&decision.status),
+                if decision.status == "approved" {
+                    green
+                } else {
+                    red
+                },
+                muted,
+            ))
+            .child(label_value("Decided by", &receipt.decided_by, ink, muted))
+            .child(label_value(
+                "Decided at",
+                &display_time(&receipt.decided_at),
+                ink,
+                muted,
+            ))
+            .child(label_value(
+                "Event sequence",
+                &receipt.event_seq.to_string(),
+                ink,
+                muted,
+            ))
+            .child(label_value(
+                "Source channel",
+                &readable_label(&receipt.source_channel),
+                ink,
+                muted,
+            ));
+    }
+    content = content
+        .child(section_title("Run identity", faint))
+        .child(label_value("Recorded title", &story.run.title, ink, muted))
+        .child(label_value("Run", &story.run.run_id, ink, muted))
+        .when_some(story.run.model.as_deref(), |el, model| {
+            el.child(label_value("Model", model, ink, muted))
+        })
+        .child(label_value(
+            "Started · local time",
+            &display_time(&story.run.started_at),
+            ink,
+            muted,
+        ))
+        .when_some(story.run.finished_at.as_deref(), |el, time| {
+            el.child(label_value(
+                "Finished · local time",
+                &display_time(time),
+                ink,
+                muted,
+            ))
+        })
+        .when_some(story.run.task_id.as_deref(), |el, task| {
+            el.child(label_value("Task reference", task, ink, muted))
+        })
+        .when_some(story.run.company_agent_id.as_deref(), |el, agent| {
+            el.child(label_value("Agent reference", agent, ink, muted))
+        });
     content.into_any_element()
 }
 
 fn render_decision_banner(
     decision: WorkflowDecisionProjection,
     armed: Option<&(String, String)>,
+    unavailable: Option<&'static str>,
     amber: gpui::Hsla,
     red: gpui::Hsla,
     green: gpui::Hsla,
@@ -1302,6 +1879,7 @@ fn render_decision_banner(
     cx: &mut Context<WorkflowStoryPage>,
 ) -> AnyElement {
     div()
+        .id("workflow-pending-approval")
         .mt(px(12.0))
         .p(px(12.0))
         .rounded(px(11.0))
@@ -1309,34 +1887,37 @@ fn render_decision_banner(
         .border_color(amber.opacity(0.45))
         .bg(amber.opacity(0.08))
         .flex()
-        .items_center()
+        .flex_col()
+        .items_start()
         .gap(px(12.0))
-        .child(div().size(px(8.0)).rounded_full().bg(amber))
         .child(
             div()
-                .flex_1()
+                .w_full()
                 .min_w_0()
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(13.0))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(ink)
                         .child(SharedString::from(format!(
-                            "Decision required · {} risk",
+                            "Approval needed · {} · {} risk",
+                            readable_label(&decision.action_type),
                             decision.risk_level
                         ))),
                 )
                 .child(
                     div()
                         .mt(px(3.0))
-                        .text_size(px(9.5))
+                        .text_size(px(12.0))
                         .text_color(muted)
                         .child(SharedString::from(decision.policy_reason.clone())),
-                ),
+                )
+                .child(decision_envelope_summary(&decision, ink, muted, border)),
         )
         .child(decision_controls(
             decision,
             armed,
+            unavailable,
             green,
             red,
             amber.opacity(0.1),
@@ -1351,6 +1932,7 @@ fn render_decision_banner(
 fn decision_controls(
     decision: WorkflowDecisionProjection,
     armed: Option<&(String, String)>,
+    unavailable: Option<&'static str>,
     green: gpui::Hsla,
     red: gpui::Hsla,
     wash: gpui::Hsla,
@@ -1358,66 +1940,96 @@ fn decision_controls(
     border: gpui::Hsla,
     cx: &mut Context<WorkflowStoryPage>,
 ) -> AnyElement {
+    if let Some(reason) = unavailable {
+        return empty_row(reason, ink);
+    }
     if !decision.can_decide {
         return div()
             .mt(px(8.0))
-            .text_size(px(8.5))
+            .text_size(px(12.0))
             .text_color(red)
-            .child("Company OS did not offer a legal decision action")
+            .child("This approval cannot be decided from this desktop. Use an authorized Company OS approval surface, then refresh to see the decision.")
+            .into_any_element();
+    }
+    let approve_choice = decision
+        .choices
+        .iter()
+        .find(|choice| choice.id == "approved")
+        .cloned();
+    let reject_choice = decision
+        .choices
+        .iter()
+        .find(|choice| choice.id == "rejected")
+        .cloned();
+    if approve_choice.is_none() && reject_choice.is_none() {
+        return div()
+            .mt(px(8.0))
+            .text_size(px(12.0))
+            .text_color(red)
+            .child("This approval has no action supported by the desktop. Review it through its owning Company OS surface.")
             .into_any_element();
     }
     let approve_armed = armed == Some(&(decision.approval_id.clone(), "approved".to_owned()));
     let reject_armed = armed == Some(&(decision.approval_id.clone(), "rejected".to_owned()));
-    let approve_label = decision
-        .choices
-        .iter()
-        .find(|choice| choice.id == "approved")
-        .map(|choice| choice.label.to_ascii_uppercase())
-        .unwrap_or_else(|| "APPROVE".into());
-    let reject_label = decision
-        .choices
-        .iter()
-        .find(|choice| choice.id == "rejected")
-        .map(|choice| choice.label.to_ascii_uppercase())
-        .unwrap_or_else(|| "REJECT".into());
     let approval_id = decision.approval_id.clone();
     let rejection_id = decision.approval_id.clone();
     div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap(px(6.0))
-        .child(
-            decision_button(
-                "workflow-approve",
-                if approve_armed {
-                    "CONFIRM APPROVE".into()
-                } else {
-                    approve_label
-                },
-                if approve_armed { green } else { ink },
-                wash,
-                border,
+        .when_some(approve_choice, |element, choice| {
+            element.child(
+                decision_button(
+                    "workflow-approve",
+                    if approve_armed {
+                        format!("Confirm {}", choice.label)
+                    } else {
+                        choice.label
+                    },
+                    if approve_armed { green } else { ink },
+                    wash,
+                    border,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.decide(approval_id.clone(), "approved".into(), cx)
+                })),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.decide(approval_id.clone(), "approved".into(), cx)
-            })),
-        )
-        .child(
-            decision_button(
-                "workflow-reject",
-                if reject_armed {
-                    "CONFIRM REJECT".into()
-                } else {
-                    reject_label
-                },
-                red,
-                wash,
-                border,
+        })
+        .when_some(reject_choice, |element, choice| {
+            element.child(
+                decision_button(
+                    "workflow-reject",
+                    if reject_armed {
+                        format!("Confirm {}", choice.label)
+                    } else {
+                        choice.label
+                    },
+                    red,
+                    wash,
+                    border,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.decide(rejection_id.clone(), "rejected".into(), cx)
+                })),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.decide(rejection_id.clone(), "rejected".into(), cx)
-            })),
-        )
+        })
+        .when(approve_armed || reject_armed, |el| {
+            el.child(
+                decision_button(
+                    "workflow-cancel-decision",
+                    "Cancel confirmation",
+                    ink,
+                    wash,
+                    border,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.armed_decision = None;
+                    this.status = None;
+                    cx.notify();
+                })),
+            )
+        })
         .into_any_element()
 }
 
@@ -1450,8 +2062,19 @@ fn status_tone(
 ) -> gpui::Hsla {
     match status.to_ascii_lowercase().as_str() {
         "success" | "succeeded" | "completed" | "done" => green,
-        "waiting" | "pending" | "paused" => amber,
-        "error" | "failed" | "cancelled" | "canceled" => red,
+        "waiting"
+        | "pending"
+        | "paused"
+        | "parked"
+        | "needs_human"
+        | "requires_human"
+        | "needs_review"
+        | "awaiting_approval"
+        | "approval_required"
+        | "waiting_for_approval" => amber,
+        "error" | "failed" | "cancelled" | "canceled" | "timed_out" | "timeout" | "interrupted" => {
+            red
+        }
         "running" | "active" | "in_progress" => blue,
         _ => faint,
     }
@@ -1467,14 +2090,14 @@ fn replay_button(
     let label = label.into();
     div()
         .id(id)
-        .px(px(8.0))
-        .py(px(5.0))
+        .px(px(10.0))
+        .py(px(8.0))
         .rounded(px(7.0))
         .bg(wash)
         .cursor_pointer()
         .hover(|style| style.opacity(0.75))
         .on_click(listener)
-        .text_size(px(8.5))
+        .text_size(px(12.0))
         .text_color(ink)
         .child(label)
         .into_any_element()
@@ -1491,13 +2114,13 @@ fn inspector_tab_button(
 ) -> AnyElement {
     div()
         .id(id)
-        .px(px(6.0))
-        .py(px(4.0))
+        .px(px(9.0))
+        .py(px(7.0))
         .rounded(px(6.0))
         .bg(if active { ink.opacity(0.08) } else { wash })
         .cursor_pointer()
         .on_click(listener)
-        .text_size(px(7.0))
+        .text_size(px(12.0))
         .text_color(if active { ink } else { muted })
         .child(label)
         .into_any_element()
@@ -1532,14 +2155,18 @@ fn decision_envelope_summary(
         .border_1()
         .border_color(border)
         .children(blocks)
+        .when(decision.presentation.is_empty(), |el| el.child(label_value("Request details", "No additional description was supplied. Review the action and policy reason before deciding.", ink, muted)))
+        .children(decision.choices.iter().filter(|choice| !choice.effect.is_empty()).map(|choice| {
+            label_value(&format!("{} would", choice.label), &choice.effect, ink, muted)
+        }))
         .child(label_value(
-            "Fingerprint",
+            "Approval request fingerprint",
             &short_digest(&decision.request_digest),
             ink,
             muted,
         ))
         .child(label_value(
-            "Audience",
+            "Intended reviewers",
             &decision.audience.join(", "),
             ink,
             muted,
@@ -1567,31 +2194,33 @@ fn decision_button(
     let label = label.into();
     div()
         .id(id)
-        .px(px(8.0))
-        .py(px(5.0))
+        .px(px(10.0))
+        .py(px(8.0))
         .rounded(px(7.0))
         .border_1()
         .border_color(border)
         .bg(wash)
         .cursor_pointer()
-        .text_size(px(8.0))
+        .text_size(px(12.0))
         .text_color(tone)
         .child(label)
 }
 
 fn label_value(label: &str, value: &str, ink: gpui::Hsla, muted: gpui::Hsla) -> AnyElement {
     div()
-        .mt(px(7.0))
+        .min_w_0()
+        .mt(px(10.0))
         .child(
             div()
-                .text_size(px(7.5))
+                .text_size(px(12.0))
                 .text_color(muted)
-                .child(SharedString::from(label.to_ascii_uppercase())),
+                .child(SharedString::from(label.to_owned())),
         )
         .child(
             div()
                 .mt(px(2.0))
-                .text_size(px(10.0))
+                .text_size(px(13.0))
+                .line_height(px(20.0))
                 .text_color(ink)
                 .child(SharedString::from(value.to_owned())),
         )
@@ -1604,7 +2233,7 @@ fn section_title(label: &'static str, faint: gpui::Hsla) -> AnyElement {
         .pt(px(10.0))
         .border_t_1()
         .border_color(faint.opacity(0.25))
-        .text_size(px(8.0))
+        .text_size(px(12.0))
         .text_color(faint)
         .child(label)
         .into_any_element()
@@ -1617,7 +2246,8 @@ fn message_strip(message: SharedString, tone: gpui::Hsla, wash: gpui::Hsla) -> A
         .py(px(8.0))
         .rounded(px(9.0))
         .bg(wash)
-        .text_size(px(9.5))
+        .text_size(px(12.0))
+        .line_height(px(19.0))
         .text_color(tone)
         .child(message)
         .into_any_element()
@@ -1631,6 +2261,7 @@ fn empty_panel(
 ) -> AnyElement {
     div()
         .size_full()
+        .p(px(20.0))
         .rounded(px(12.0))
         .border_1()
         .border_color(border)
@@ -1638,7 +2269,8 @@ fn empty_panel(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(11.0))
+        .text_size(px(13.0))
+        .line_height(px(20.0))
         .text_color(muted)
         .child(label)
         .into_any_element()
@@ -1647,7 +2279,8 @@ fn empty_panel(
 fn empty_row(label: &'static str, muted: gpui::Hsla) -> AnyElement {
     div()
         .p(px(14.0))
-        .text_size(px(10.0))
+        .text_size(px(12.0))
+        .line_height(px(20.0))
         .text_color(muted)
         .child(label)
         .into_any_element()

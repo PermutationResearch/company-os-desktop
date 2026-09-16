@@ -6,22 +6,26 @@
 //! The control itself is theme-agnostic; only the previews below know what a
 //! theme is.
 //!
-//! Stateless. The choice lives in the [`crate::appearance`] globals, and
-//! `set_mode` repaints every window, so this page has nothing of its own to hold.
+//! Theme and chat artwork are device-local preferences, applied to every window.
 
 use gpui::{
-    AnyElement, Context, Hsla, IntoElement, Render, SharedString, Window, div, prelude::*, px,
+    AnyElement, Context, Entity, Hsla, IntoElement, Render, SharedString, Window, div, prelude::*,
+    px,
 };
 
 use crate::appearance::{self, AppearanceMode};
 use crate::settings::widgets;
 use crate::theme::{Appearance, Theme};
 
-pub struct AppearancePage;
+pub struct AppearancePage {
+    backgrounds: Entity<super::backgrounds::BackgroundPicker>,
+}
 
 impl AppearancePage {
-    pub fn new(_cx: &mut Context<Self>) -> Self {
-        Self
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            backgrounds: cx.new(super::backgrounds::BackgroundPicker::new),
+        }
     }
 }
 
@@ -152,7 +156,7 @@ fn helper(mode: AppearanceMode, system: Appearance) -> SharedString {
         AppearanceMode::System => {
             let resolved = if system.is_dark() { "dark" } else { "light" };
             format!(
-                "Following the system appearance — currently {resolved}. Zeron switches with \
+                "Following the system appearance — currently {resolved}. Company OS switches with \
                  macOS, including scheduled changes."
             )
             .into()
@@ -188,14 +192,11 @@ impl Render for AppearancePage {
                 widgets::page_column()
                     .child(widgets::page_header(&theme, "Appearance", None))
                     .child(
-                        widgets::page_subtitle(
-                            &theme,
-                            "How zeron picks between light and dark. This setting stays on this \
-                             device.",
-                        )
-                        .max_w(px(512.0))
-                        .line_height(px(20.0)),
+                        widgets::page_subtitle(&theme, "Make Company OS feel like your workspace.")
+                            .max_w(px(512.0))
+                            .line_height(px(20.0)),
                     )
+                    .child(div().mt(px(28.0)).child(self.backgrounds.clone()))
                     .child(
                         div()
                             .mt(px(32.0))

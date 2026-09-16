@@ -22,8 +22,7 @@ inferred from a display label or an adapter default.
 | Company OS → OMP → OpenRouter, Codex, or Claude | Yes | Company OS provider broker | OMP is the harness; the provider-qualified model records which source powers the turn without creating a second ACP runtime. |
 | Company OS → Claude Code | Yes | Company OS provider broker | Same governed MCP/receipt contract as Codex and OMP; current live availability still depends on an active Claude Code login. |
 | Company OS → Pi → OpenRouter, Codex, or Claude | Yes | Company OS provider broker | Pi runs in an isolated home with one exact provider-qualified model and only that provider's access credential. The OpenRouter/Ox Alpha lane is live-proven by run `774a4bc2-3f1d-46e0-99c4-be17f0cd5f30`; Codex/Claude subscription rows fail closed when their local login is unavailable. |
-| Direct Codex | Yes, explicit | Local/development only | Select only with `COMPANY_OS_DESKTOP_RUNTIME=direct`; not Company OS business truth. |
-| Direct OMP | Yes, explicit | Local/development only | Same direct-lane limitation. |
+| Direct provider execution | No | — | The customer desktop ignores the legacy runtime-mode variable and registers only broker-backed adapters. |
 | Second ACP runtime nested inside Pi/OMP | No | — | Pi/OMP may select provider-qualified subscription models, but they do not launch another Codex or Claude ACP runtime inside themselves. |
 
 The picker crosses one model-catalog seam. It retains every discovered free
@@ -73,7 +72,7 @@ refresh tokens and unrelated profile credentials are never copied. Governed
 OpenRouter keeps its internal `hsm_acp` MCP
 bridge. All three paths enforce the same bounded read-only server scope without
 duplicate MCP processes. Direct/local constructors receive no Company OS MCP
-configuration.
+configuration and are never registered by Company OS Desktop.
 
 OpenRouter model discovery is credential-free metadata lookup. A failed lookup
 retains the known Ox Alpha policy row, and run admission independently refuses

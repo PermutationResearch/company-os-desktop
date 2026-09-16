@@ -6,6 +6,7 @@
 
 use std::path::{Component, Path};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -14,30 +15,35 @@ use chrono::{Local, Utc};
 use company_os_viewport::{
     ActivityProjection, CompanyAgentProjection, CompanyAgentsProjection,
     CompanyConnectorAccountProjection, CompanyConnectorProjection, CompanyConnectorsProjection,
-    CompanyHomeProjection, CompanySkillsProjection, EvidenceFileProjection, FollowUpProjection,
-    MemoryHealthProjection, WorkspaceEditReceiptProjection, WorkspaceFileProjection,
-    compact_follow_up_title, project_activity,
+    CompanyHomeProjection, CompanyPulseProjection, CompanySkillsProjection, EvidenceFileProjection,
+    FollowUpProjection, MemoryHealthProjection, PulseOpportunityProjection,
+    WorkspaceEditReceiptProjection, WorkspaceFileProjection, compact_follow_up_title,
+    project_activity,
 };
 use gpui::{
-    AnyElement, Context, Entity, Render, SharedString, Subscription, Task, Window, div, img,
-    prelude::*, px,
+    AnyElement, Context, Entity, Image, ImageFormat, ObjectFit, Render, SharedString,
+    StyledImage as _, Subscription, Task, Window, div, img, prelude::*, px,
 };
 use zeron_rpc::methods;
 
-use crate::composer::{ComposerInput, ComposerInputEvent};
+use crate::composer::{Composer, ComposerInput, ComposerInputEvent};
 use crate::markdown::parse_full;
 use crate::markdown::render::{RenderOptions, render_tree};
 use crate::state::AppState;
 use crate::theme::Theme;
+use crate::workflow_story::readable_label;
 
-/// Events emitted by the Company OS home to the shell. The shell owns the
-/// right-pane surface lifecycle; the home only reports which evidence row was
-/// selected.
+/// Home navigation belongs to the shell, including existing conversations and
+/// evidence tabs. Business records remain owned by Company OS.
 #[derive(Debug, Clone)]
 pub enum CompanyHomeEvent {
     OpenEvidence(ActivityProjection),
     OpenAgents,
     OpenSkills,
+    OpenWorkflows,
+    OpenRun(String),
+    OpenConnectors,
+    OpenConversation(String),
 }
 
 impl gpui::EventEmitter<CompanyHomeEvent> for CompanyHomePage {}
@@ -248,18 +254,122 @@ fn percent_encode_file_path(path: &Path) -> String {
         })
 }
 
-/// A read-only Company OS home plus the governed workspace editor.  The home
-/// is a cache of server projections only; it is refreshed independently from
-/// the local chat/session document.
+/// Company projections, the governed workspace editor, and the shell's shared
+/// work composer. Home owns no separate conversation or business ledger.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceListing {
+    schema: String,
+    company_id: String,
+    path: String,
+    #[serde(default)]
+    truncated: bool,
+    #[serde(default)]
+    entries: Vec<WorkspaceEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceEntry {
+    name: String,
+    path: String,
+    kind: String,
+    #[serde(default)]
+    size_bytes: Option<u64>,
+    #[serde(default)]
+    modified_at: Option<String>,
+}
+
+impl WorkspaceEntry {
+    fn is_dir(&self) -> bool {
+        self.kind == "dir"
+    }
+}
+
+fn workspace_parent(path: &str) -> Option<String> {
+    let path = path.trim_matches('/');
+    if path.is_empty() {
+        return None;
+    }
+    Some(
+        path.rsplit_once('/')
+            .map(|(parent, _)| parent)
+            .unwrap_or_default()
+            .to_owned(),
+    )
+}
+
+fn workspace_breadcrumbs(path: &str) -> Vec<(String, String)> {
+    let mut out = vec![("Workspace".to_owned(), String::new())];
+    let mut current = String::new();
+    for component in path.split('/').filter(|component| !component.is_empty()) {
+        if !current.is_empty() {
+            current.push('/');
+        }
+        current.push_str(component);
+        out.push((component.to_owned(), current.clone()));
+    }
+    out
+}
+
+fn filter_workspace_entries(entries: &[WorkspaceEntry], query: &str) -> Vec<WorkspaceEntry> {
+    let query = query.trim().to_lowercase();
+    let mut filtered: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            query.is_empty()
+                || entry.name.to_lowercase().contains(&query)
+                || entry.path.to_lowercase().contains(&query)
+        })
+        .cloned()
+        .collect();
+    filtered.sort_by(|left, right| {
+        right
+            .is_dir()
+            .cmp(&left.is_dir())
+            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+    });
+    filtered
+}
+
+fn workspace_image(file: &WorkspaceFileProjection) -> Option<Arc<Image>> {
+    let encoded = file.content_base64.as_deref()?;
+    let bytes = BASE64.decode(encoded).ok()?;
+    let format = match file.mime_type.as_deref().unwrap_or_default() {
+        "image/png" => ImageFormat::Png,
+        "image/jpeg" => ImageFormat::Jpeg,
+        "image/gif" => ImageFormat::Gif,
+        "image/webp" => ImageFormat::Webp,
+        "image/svg+xml" => ImageFormat::Svg,
+        "image/bmp" => ImageFormat::Bmp,
+        "image/tiff" => ImageFormat::Tiff,
+        _ => crate::attachments::format_by_extension(Path::new(&file.path))?,
+    };
+    Some(Arc::new(Image::from_bytes(format, bytes)))
+}
+
 pub struct CompanyHomePage {
     state: Entity<AppState>,
+    composer: Entity<Composer>,
     home: Option<CompanyHomeProjection>,
+    roster: Option<CompanyAgentsProjection>,
+    company_name: Option<SharedString>,
+    loading: bool,
+    work_goal: Option<String>,
+    work_attention_only: bool,
+    task_detail: Option<Entity<tasks::TaskDetailPage>>,
+    task_detail_event: Option<Subscription>,
+    pulse: Option<CompanyPulseProjection>,
     memory: Option<MemoryHealthProjection>,
     error: Option<SharedString>,
     status: Option<SharedString>,
     path_input: Entity<ComposerInput>,
     content_input: Entity<ComposerInput>,
     file: Option<WorkspaceFileProjection>,
+    workspace_listing: Option<WorkspaceListing>,
+    workspace_image: Option<Arc<Image>>,
+    workspace_preview: bool,
+    workspace_loading: bool,
     receipt: Option<WorkspaceEditReceiptProjection>,
     load_task: Option<Task<()>>,
     file_task: Option<Task<()>>,
@@ -268,6 +378,11 @@ pub struct CompanyHomePage {
     workspace_open: bool,
     memory_details_open: bool,
     work_details_open: bool,
+    overview_open: bool,
+    beads_open: bool,
+    traces_open: bool,
+    beads_panel: Option<Entity<beads::BeadsPanel>>,
+    traces_panel: Option<Entity<traces::TraceExplorerPage>>,
     _input_events: Vec<Subscription>,
 }
 
@@ -298,36 +413,111 @@ fn user_facing_title(title: &str) -> String {
 
 fn user_facing_state(state: &str) -> &'static str {
     match state.to_ascii_lowercase().as_str() {
-        "open" | "active" | "in_progress" => "In progress",
-        "cancelled" | "canceled" => "Paused",
-        "done" | "completed" | "complete" => "Complete",
-        "blocked" => "Needs attention",
-        _ => "Queued",
-    }
-}
-
-fn user_facing_pressure(pressure: &str) -> (&'static str, bool) {
-    match pressure.to_ascii_lowercase().as_str() {
-        "high" => ("Needs attention", false),
-        "elevated" => ("A little busy", false),
-        _ => ("All systems normal", true),
+        "active" | "in_progress" | "running" => "In progress",
+        "open" | "pending" | "queued" => "Queued",
+        "cancelled" | "canceled" => "Cancelled",
+        "paused" => "Paused",
+        "done" | "completed" | "complete" | "closed" => "Complete",
+        "blocked" => "Blocked",
+        "requires_human" | "awaiting_approval" => "Needs your review",
+        "waiting_admin" => "Waiting for administrator",
+        "close_pending" => "Completion pending review",
+        "failed" | "error" => "Failed",
+        _ => "Status unavailable",
     }
 }
 
 impl CompanyHomePage {
-    pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let path_input = cx.new(|cx| ComposerInput::new("workspace-relative path", cx));
-        let content_input = cx
-            .new(|cx| ComposerInput::new("File contents — writes are governed by Company OS", cx));
+    pub(crate) fn company_name(&self) -> Option<SharedString> {
+        self.company_name.clone()
+    }
+
+    fn select_home_tab(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.overview_open = id == "home-overview-tab";
+        self.beads_open = id == "home-beads-tab";
+        self.traces_open = id == "home-traces-tab";
+        if self.beads_open {
+            if let Some(panel) = &self.beads_panel {
+                panel.update(cx, |panel, cx| panel.refresh(cx));
+            } else {
+                let state = self.state.clone();
+                self.beads_panel = Some(cx.new(|cx| beads::BeadsPanel::new(state, cx)));
+            }
+        }
+        if self.traces_open {
+            if let Some(panel) = &self.traces_panel {
+                panel.update(cx, |panel, cx| panel.refresh(cx));
+            } else {
+                let state = self.state.clone();
+                self.traces_panel = Some(cx.new(|cx| traces::TraceExplorerPage::new(state, cx)));
+            }
+        }
+        cx.notify();
+    }
+
+    fn select_task(&mut self, task_id: String, cx: &mut Context<Self>) {
+        let state = self.state.clone();
+        let from_list = self.work_details_open;
+        let detail = cx.new(|cx| {
+            tasks::TaskDetailPage::new(state, task_id, cx).with_back_label(if from_list {
+                "Back to tasks"
+            } else {
+                "Back to Home"
+            })
+        });
+        self.task_detail_event = Some(cx.subscribe(
+            &detail,
+            move |this, _, event, cx| match event {
+                tasks::TaskDetailEvent::Back => {
+                    this.task_detail = None;
+                    this.work_details_open = from_list;
+                    cx.notify();
+                }
+                tasks::TaskDetailEvent::OpenRun(run_id) => {
+                    cx.emit(CompanyHomeEvent::OpenRun(run_id.clone()));
+                }
+            },
+        ));
+        self.task_detail = Some(detail);
+        cx.notify();
+    }
+
+    pub fn new(
+        state: Entity<AppState>,
+        composer: Entity<Composer>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input_events = vec![
+            cx.observe(&state, |_, _, cx| cx.notify()),
+            cx.observe(&composer, |_, _, cx| cx.notify()),
+        ];
+        let path_input = cx.new(|cx| ComposerInput::new("File path inside your workspace", cx));
+        let content_input = cx.new(|cx| ComposerInput::new("File contents", cx));
+        let mut input_events = input_events;
+        input_events.push(cx.observe(&path_input, |_, _, cx| cx.notify()));
+        input_events.push(cx.observe(&content_input, |_, _, cx| cx.notify()));
         let mut page = Self {
             state,
+            composer,
             home: None,
+            roster: None,
+            company_name: None,
+            loading: false,
+            work_goal: None,
+            work_attention_only: false,
+            task_detail: None,
+            task_detail_event: None,
+            pulse: None,
             memory: None,
             error: None,
             status: None,
             path_input,
             content_input,
             file: None,
+            workspace_listing: None,
+            workspace_image: None,
+            workspace_preview: false,
+            workspace_loading: false,
             receipt: None,
             load_task: None,
             file_task: None,
@@ -336,42 +526,18 @@ impl CompanyHomePage {
             workspace_open: false,
             memory_details_open: false,
             work_details_open: false,
-            _input_events: Vec::new(),
+            overview_open: false,
+            beads_open: false,
+            traces_open: false,
+            beads_panel: None,
+            traces_panel: None,
+            _input_events: input_events,
         };
         page.load(cx);
         page
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
-        let Some(engine) = self.state.read(cx).engine().cloned() else {
-            self.error = Some("Company OS engine is not connected".into());
-            cx.notify();
-            return;
-        };
-        self.error = None;
-        self.load_task = Some(cx.spawn(async move |this, cx| {
-            let home = engine
-                .client()
-                .call(methods::READ_COMPANY_HOME, serde_json::json!({}))
-                .await;
-            let memory = engine
-                .client()
-                .call(methods::READ_MEMORY_HEALTH, serde_json::json!({}))
-                .await;
-            this.update(cx, |page, cx| {
-                page.home = home
-                    .ok()
-                    .and_then(|value| serde_json::from_value::<CompanyHomeProjection>(value).ok());
-                page.memory = memory
-                    .ok()
-                    .and_then(|value| serde_json::from_value::<MemoryHealthProjection>(value).ok());
-                if page.home.is_none() {
-                    page.error = Some("Company OS home is unavailable".into());
-                }
-                cx.notify();
-            })
-            .ok();
-        }));
         // The watchdog is deliberately bounded and projection-based.  It does
         // not inspect allocator internals or create a second cache authority.
         if self.refresh_task.is_none() {
@@ -390,6 +556,50 @@ impl CompanyHomePage {
                 }
             }));
         }
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.error = Some("Connecting to Company OS… retrying automatically".into());
+            cx.notify();
+            return;
+        };
+        if self.loading {
+            return;
+        }
+        self.loading = true;
+        self.load_task = Some(cx.spawn(async move |this, cx| {
+            let client = engine.client();
+            let (home, memory, pulse, roster, identity) = futures::join!(
+                client.call(methods::READ_COMPANY_HOME, serde_json::json!({})),
+                client.call(methods::READ_MEMORY_HEALTH, serde_json::json!({})),
+                client.call(methods::READ_COMPANY_PULSE, serde_json::json!({})),
+                client.call(methods::READ_COMPANY_AGENTS, serde_json::json!({})),
+                client.call(methods::READ_COMPANY_IDENTITY, serde_json::json!({})),
+            );
+            this.update(cx, |page, cx| {
+                page.loading = false;
+                let mut unavailable = Vec::new();
+                match home.and_then(|v| serde_json::from_value::<CompanyHomeProjection>(v)
+                    .map_err(|e| zeron_rpc::RpcError::Failed(e.to_string()))) {
+                    Ok(home) => page.home = Some(home),
+                    Err(_) => unavailable.push("tasks and goals"),
+                }
+                match roster.and_then(|v| serde_json::from_value::<CompanyAgentsProjection>(v)
+                    .map_err(|e| zeron_rpc::RpcError::Failed(e.to_string()))) {
+                    Ok(roster) => page.roster = Some(roster),
+                    Err(_) => unavailable.push("team"),
+                }
+                match identity.ok().and_then(|v| v.get("displayName").and_then(serde_json::Value::as_str).map(str::to_owned)) {
+                    Some(name) => page.company_name = Some(name.into()),
+                    None => unavailable.push("company name"),
+                }
+                page.memory = memory.ok().and_then(|v| serde_json::from_value(v).ok());
+                page.pulse = pulse.ok().and_then(|v| serde_json::from_value(v).ok());
+                page.error = (!unavailable.is_empty()).then(|| format!(
+                    "Could not refresh {}. Previously loaded records may be out of date. Refresh to retry.",
+                    unavailable.join(", ")
+                ).into());
+                cx.notify();
+            }).ok();
+        }));
         cx.notify();
     }
 
@@ -421,15 +631,24 @@ impl CompanyHomePage {
             this.update(cx, |page, cx| {
                 match result {
                     Ok(file) => {
+                        page.workspace_image = workspace_image(&file);
                         let editable = file.content.is_some();
                         let content = file.content.clone().unwrap_or_else(|| {
-                            "[Binary workspace file — text editing is disabled]".to_owned()
+                            if page.workspace_image.is_some() {
+                                "[Image preview — binary editing is disabled]".to_owned()
+                            } else {
+                                "[Binary workspace file — text editing is disabled]".to_owned()
+                            }
                         });
                         page.path_input
                             .update(cx, |input, cx| input.set_text(file.path.clone(), cx));
                         page.content_input
                             .update(cx, |input, cx| input.set_text(content, cx));
                         page.file = Some(file);
+                        page.workspace_preview = page.workspace_image.is_some()
+                            || page.file.as_ref().is_some_and(|file| {
+                                file.path.to_ascii_lowercase().ends_with(".md")
+                            });
                         page.receipt = None;
                         page.status = Some(if editable {
                             "Loaded via Company OS workspace broker".into()
@@ -445,6 +664,67 @@ impl CompanyHomePage {
             .ok();
         }));
         cx.notify();
+    }
+
+    fn toggle_workspace(&mut self, cx: &mut Context<Self>) {
+        self.workspace_open = !self.workspace_open;
+        if self.workspace_open && self.workspace_listing.is_none() {
+            self.list_workspace(String::new(), cx);
+        }
+        cx.notify();
+    }
+
+    fn list_workspace(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.status = Some("Company OS engine is not connected".into());
+            cx.notify();
+            return;
+        };
+        if self.workspace_loading {
+            return;
+        }
+        self.workspace_loading = true;
+        self.status = Some("Loading workspace tree…".into());
+        self.file_task = Some(cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(
+                    methods::LIST_WORKSPACE_FILES,
+                    serde_json::json!({ "path": path }),
+                )
+                .await
+                .and_then(|value| {
+                    serde_json::from_value::<WorkspaceListing>(value)
+                        .map_err(|error| zeron_rpc::RpcError::Failed(error.to_string()))
+                });
+            this.update(cx, |page, cx| {
+                page.workspace_loading = false;
+                match result {
+                    Ok(listing) => {
+                        page.workspace_listing = Some(listing);
+                        page.path_input
+                            .update(cx, |input, cx| input.set_text("", cx));
+                        page.status = None;
+                    }
+                    Err(error) => {
+                        page.status = Some(format!("Workspace listing failed: {error}").into())
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn open_workspace_entry(&mut self, entry: WorkspaceEntry, cx: &mut Context<Self>) {
+        if entry.is_dir() {
+            self.list_workspace(entry.path, cx);
+            return;
+        }
+        self.path_input
+            .update(cx, |input, cx| input.set_text(entry.path, cx));
+        self.read_file(cx);
     }
 
     fn write_file(&mut self, cx: &mut Context<Self>) {
@@ -532,6 +812,58 @@ impl CompanyHomePage {
                     }
                     Err(error) => format!("Follow-up failed: {error}").into(),
                 });
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn decide_pulse(
+        &mut self,
+        opportunity: PulseOpportunityProjection,
+        decision: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.status = Some("Company OS engine is not connected".into());
+            cx.notify();
+            return;
+        };
+        self.status = Some(if decision == "accept" {
+            "Creating a governed task from Pulse…".into()
+        } else {
+            "Recording the Pulse decision…".into()
+        });
+        self.write_task = Some(cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(
+                    methods::DECIDE_COMPANY_PULSE,
+                    serde_json::json!({
+                        "opportunityId": opportunity.id,
+                        "decision": decision,
+                    }),
+                )
+                .await;
+            this.update(cx, |page, cx| {
+                match result {
+                    Ok(value) => {
+                        let receipt = value
+                            .get("receiptId")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("recorded");
+                        page.status = Some(if decision == "accept" {
+                            format!("Pulse task created · receipt {receipt}").into()
+                        } else {
+                            format!("Pulse dismissed · receipt {receipt}").into()
+                        });
+                        page.load(cx);
+                    }
+                    Err(error) => {
+                        page.status = Some(format!("Pulse decision failed: {error}").into())
+                    }
+                }
                 cx.notify();
             })
             .ok();
@@ -701,7 +1033,7 @@ impl CompanyHomePage {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(theme.text)
-                                    .child(SharedString::from(row.summary.clone())),
+                                    .child(SharedString::from(user_facing_title(&row.summary))),
                             )
                             .child(
                                 div()
@@ -1042,1287 +1374,48 @@ impl CompanyHomePage {
     }
 }
 
-impl CompanyHomePage {
-    fn render_work_detail(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let paper: gpui::Hsla = gpui::rgb(0xdeddda).into();
-        let surface: gpui::Hsla = gpui::rgb(0xfafaf7).into();
-        let surface_alt: gpui::Hsla = gpui::rgb(0xf3f3ee).into();
-        let ink: gpui::Hsla = gpui::rgb(0x1b1b19).into();
-        let secondary: gpui::Hsla = gpui::rgb(0x6f706a).into();
-        let tertiary: gpui::Hsla = gpui::rgb(0xa0a099).into();
-        let border: gpui::Hsla = gpui::rgb(0xe2e1da).into();
-        let blue: gpui::Hsla = gpui::rgb(0x536b7a).into();
-        let green: gpui::Hsla = gpui::rgb(0x6f8d68).into();
-        let orange: gpui::Hsla = gpui::rgb(0xc78452).into();
+#[allow(dead_code)]
+mod agent_adapt;
+mod agent_builder;
+mod agent_capabilities;
+mod agent_settings;
+mod agent_work;
+mod beads;
+mod lessons;
+mod overview;
+#[cfg(test)]
+mod presentation_tests;
+mod profile;
+mod queue;
+mod reporting;
+mod traces;
+pub(crate) use agent_work::AgentWorkEvent;
+pub(crate) mod tasks;
+pub use lessons::LessonsPage;
 
-        let back = cx.listener(|this, _, _, cx| {
-            this.work_details_open = false;
-            cx.notify();
-        });
-        let tone_for = |state: &str| match user_facing_state(state) {
-            "Complete" => green,
-            "Needs attention" => orange,
-            _ => blue,
-        };
-
-        let mut goal_rows = Vec::new();
-        let mut task_rows = Vec::new();
-        if let Some(home) = self.home.as_ref() {
-            for goal in &home.goals {
-                let state = user_facing_state(&goal.status);
-                goal_rows.push(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap(px(12.0))
-                        .py(px(14.0))
-                        .border_b_1()
-                        .border_color(border)
-                        .child(
-                            div()
-                                .mt(px(5.0))
-                                .size(px(7.0))
-                                .rounded_full()
-                                .bg(tone_for(&goal.status)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .text_color(ink)
-                                        .child(SharedString::from(user_facing_title(&goal.title))),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(secondary)
-                                        .child(SharedString::from(state)),
-                                ),
-                        )
-                        .into_any_element(),
-                );
-            }
-            for task in &home.tasks {
-                let state = user_facing_state(&task.state);
-                let assignment = task
-                    .assigned_agent
-                    .as_deref()
-                    .map(|agent| format!("{state} · {agent}"))
-                    .unwrap_or_else(|| format!("{state} · Unassigned"));
-                task_rows.push(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap(px(12.0))
-                        .py(px(14.0))
-                        .border_b_1()
-                        .border_color(border)
-                        .child(
-                            div()
-                                .mt(px(5.0))
-                                .size(px(7.0))
-                                .rounded_full()
-                                .bg(tone_for(&task.state)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .text_color(ink)
-                                        .child(SharedString::from(user_facing_title(&task.title))),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(secondary)
-                                        .child(SharedString::from(assignment)),
-                                ),
-                        )
-                        .into_any_element(),
-                );
-            }
-        }
-        if goal_rows.is_empty() {
-            goal_rows.push(
-                div()
-                    .py(px(18.0))
-                    .text_size(px(12.0))
-                    .text_color(secondary)
-                    .child("No goals are projected yet.")
-                    .into_any_element(),
-            );
-        }
-        if task_rows.is_empty() {
-            task_rows.push(
-                div()
-                    .py(px(18.0))
-                    .text_size(px(12.0))
-                    .text_color(secondary)
-                    .child("No tasks are projected yet.")
-                    .into_any_element(),
-            );
-        }
-
-        let goal_count = self.home.as_ref().map(|home| home.goals.len()).unwrap_or(0);
-        let task_count = self.home.as_ref().map(|home| home.tasks.len()).unwrap_or(0);
-        let section = |label: &'static str, count: usize, rows: Vec<AnyElement>| -> AnyElement {
-            div()
-                .id(SharedString::from(format!("company-work-{label}-scroll")))
-                .flex_1()
-                .min_w_0()
-                .h(px(540.0))
-                .flex()
-                .flex_col()
-                .p(px(20.0))
-                .rounded(px(5.0))
-                .bg(surface_alt)
-                .border_1()
-                .border_color(border)
-                .child(
-                    div()
-                        .flex()
-                        .items_end()
-                        .justify_between()
-                        .pb(px(13.0))
-                        .border_b_1()
-                        .border_color(border)
-                        .child(
-                            div()
-                                .text_size(px(14.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(ink)
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(30.0))
-                                .font_weight(gpui::FontWeight::LIGHT)
-                                .text_color(ink)
-                                .child(SharedString::from(count.to_string())),
-                        ),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("company-work-{label}-rows")))
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .pr(px(7.0))
-                        .children(rows),
-                )
-                .into_any_element()
-        };
-
-        div()
-            .id("company-work-detail")
-            .size_full()
-            .overflow_y_scroll()
-            .bg(paper)
-            .pt(px(Theme::TITLEBAR_HEIGHT + 22.0))
-            .pb(px(34.0))
-            .px(px(34.0))
-            .child(
-                div()
-                    .max_w(px(1080.0))
-                    .mx_auto()
-                    .min_h(px(650.0))
-                    .p(px(26.0))
-                    .rounded(px(24.0))
-                    .bg(surface)
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .justify_between()
-                            .mb(px(24.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(5.0))
-                                    .child(
-                                        div()
-                                            .id("company-work-back")
-                                            .cursor_pointer()
-                                            .on_click(back)
-                                            .text_size(px(10.0))
-                                            .text_color(secondary)
-                                            .child("← OVERVIEW"),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt(px(13.0))
-                                            .text_size(px(34.0))
-                                            .font_weight(gpui::FontWeight::LIGHT)
-                                            .text_color(ink)
-                                            .child("Work in motion"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(tertiary)
-                                            .child("Canonical goals and tasks from Company OS"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded_full()
-                                    .bg(surface_alt)
-                                    .text_size(px(10.0))
-                                    .text_color(secondary)
-                                    .child("LIVE PROJECTION"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(12.0))
-                            .child(section("Goals", goal_count, goal_rows))
-                            .child(section("Tasks", task_count, task_rows)),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn render_friendly(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        if self.work_details_open {
-            return self.render_work_detail(cx);
-        }
-        let home = self.home.clone();
-        let memory = self.memory.clone();
-        let error = self.error.clone();
-        let status = self.status.clone();
-        let path = self.path_input.clone();
-        let content = self.content_input.clone();
-        let receipt = self.receipt.clone();
-
-        // Warm mineral neutrals keep the dashboard quiet while the data owns
-        // the contrast. State colors stay restrained and semantic.
-        let paper: gpui::Hsla = gpui::rgb(0xdeddda).into();
-        let surface: gpui::Hsla = gpui::rgb(0xfafaf7).into();
-        let surface_alt: gpui::Hsla = gpui::rgb(0xf3f3ee).into();
-        let ink: gpui::Hsla = gpui::rgb(0x1b1b19).into();
-        let secondary: gpui::Hsla = gpui::rgb(0x6f706a).into();
-        let tertiary: gpui::Hsla = gpui::rgb(0xa0a099).into();
-        let border: gpui::Hsla = gpui::rgb(0xe2e1da).into();
-        let blue: gpui::Hsla = gpui::rgb(0x536b7a).into();
-        let green: gpui::Hsla = gpui::rgb(0x6f8d68).into();
-        let orange: gpui::Hsla = gpui::rgb(0xc78452).into();
-        let red: gpui::Hsla = gpui::rgb(0xb9554e).into();
-
-        let refresh = cx.listener(|this, _, _, cx| this.load(cx));
-        let open_agents_nav = cx.listener(|_, _, _, cx| cx.emit(CompanyHomeEvent::OpenAgents));
-        let open_agents_card = cx.listener(|_, _, _, cx| cx.emit(CompanyHomeEvent::OpenAgents));
-        let open_skills_nav = cx.listener(|_, _, _, cx| cx.emit(CompanyHomeEvent::OpenSkills));
-        let toggle_workspace = cx.listener(|this, _, _, cx| {
-            this.workspace_open = !this.workspace_open;
-            cx.notify();
-        });
-        let toggle_memory = cx.listener(|this, _, _, cx| {
-            this.memory_details_open = !this.memory_details_open;
-            cx.notify();
-        });
-        let open_work = cx.listener(|this, _, _, cx| {
-            this.work_details_open = true;
-            cx.notify();
-        });
-        let read = cx.listener(|this, _, _, cx| this.read_file(cx));
-        let write = cx.listener(|this, _, _, cx| this.write_file(cx));
-
-        let (health_label, health_ok) = memory
-            .as_ref()
-            .map(|memory| user_facing_pressure(&memory.pressure))
-            .unwrap_or(("Checking system health", false));
-        let health_tone = if health_ok { green } else { orange };
-
-        let mut work_rows: Vec<AnyElement> = Vec::new();
-        if let Some(snapshot) = home.as_ref() {
-            for goal in snapshot.goals.iter().take(2) {
-                let state = user_facing_state(&goal.status);
-                let tone = match state {
-                    "Complete" => green,
-                    "Needs attention" => orange,
-                    _ => blue,
-                };
-                work_rows.push(
-                    div()
-                        .id(SharedString::from(format!(
-                            "company-home-goal-{}",
-                            goal.goal_id
-                        )))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .px(px(11.0))
-                        .py(px(10.0))
-                        .rounded(px(12.0))
-                        .bg(surface_alt)
-                        .child(div().size(px(8.0)).rounded_full().bg(tone))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(ink)
-                                        .child(SharedString::from(user_facing_title(&goal.title))),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(tertiary)
-                                        .child(SharedString::from(format!("Goal · {state}"))),
-                                ),
-                        )
-                        .into_any_element(),
-                );
-            }
-            for task in snapshot.tasks.iter().take(3) {
-                let state = user_facing_state(&task.state);
-                let tone = match state {
-                    "Complete" => green,
-                    "Needs attention" => orange,
-                    _ => blue,
-                };
-                work_rows.push(
-                    div()
-                        .id(SharedString::from(format!(
-                            "company-home-task-{}",
-                            task.task_id
-                        )))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .px(px(11.0))
-                        .py(px(10.0))
-                        .rounded(px(12.0))
-                        .bg(surface_alt)
-                        .child(div().size(px(8.0)).rounded_full().bg(tone))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(ink)
-                                        .child(SharedString::from(user_facing_title(&task.title))),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(tertiary)
-                                        .child(SharedString::from(format!("Task · {state}"))),
-                                ),
-                        )
-                        .into_any_element(),
-                );
-            }
-        }
-        if work_rows.is_empty() {
-            work_rows.push(
-                div()
-                    .p(px(13.0))
-                    .rounded(px(12.0))
-                    .bg(surface_alt)
-                    .text_size(px(12.0))
-                    .text_color(secondary)
-                    .child(if home.is_some() {
-                        "You're all caught up."
-                    } else {
-                        "Loading your work…"
-                    })
-                    .into_any_element(),
-            );
-        }
-
-        let mut suggestion_rows: Vec<AnyElement> = Vec::new();
-        if let Some(snapshot) = home.as_ref() {
-            for follow_up in snapshot.follow_ups.iter().take(3) {
-                let action = follow_up.clone();
-                suggestion_rows.push(
-                    div()
-                        .id(SharedString::from(format!(
-                            "company-home-follow-up-{}",
-                            action.follow_up_id
-                        )))
-                        .flex()
-                        .items_center()
-                        .gap(px(9.0))
-                        .px(px(1.0))
-                        .py(px(10.0))
-                        .border_b_1()
-                        .border_color(border)
-                        .cursor_pointer()
-                        .hover(|style| style.text_color(blue))
-                        .on_click({
-                            let action = action.clone();
-                            cx.listener(move |this, _, _, cx| {
-                                this.accept_follow_up(action.clone(), cx)
-                            })
-                        })
-                        .child(
-                            crate::icons::icon(crate::icons::CHECKLIST)
-                                .size(px(15.0))
-                                .flex_none()
-                                .text_color(blue),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(12.0))
-                                .text_color(ink)
-                                .child(SharedString::from(compact_follow_up_title(&action.title))),
-                        )
-                        .child(div().text_size(px(20.0)).text_color(tertiary).child("›"))
-                        .into_any_element(),
-                );
-            }
-        }
-        if suggestion_rows.is_empty() {
-            suggestion_rows.push(
-                div()
-                    .p(px(13.0))
-                    .rounded(px(12.0))
-                    .bg(surface_alt)
-                    .text_size(px(12.0))
-                    .text_color(secondary)
-                    .child("No suggestions right now.")
-                    .into_any_element(),
-            );
-        }
-
-        let mut activity_rows: Vec<AnyElement> = Vec::new();
-        if let Some(snapshot) = home.as_ref() {
-            for row in snapshot.activity.iter().take(50) {
-                let openable = row.evidence_id.is_some() || row.source_path.is_some();
-                let activity = row.clone();
-                let mut item = div()
-                    .id(SharedString::from(format!(
-                        "company-home-activity-{}",
-                        row.event_id
-                    )))
-                    .flex()
-                    .items_start()
-                    .gap(px(9.0))
-                    .px(px(1.0))
-                    .py(px(9.0))
-                    .border_b_1()
-                    .border_color(border)
-                    .child(div().mt(px(4.0)).size(px(7.0)).rounded_full().bg(green))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(ink)
-                                    .child(SharedString::from(user_facing_title(&row.summary))),
-                            )
-                            .child(div().text_size(px(10.0)).text_color(tertiary).child(
-                                SharedString::from(format!(
-                                        "{} · {}",
-                                        user_facing_state(&row.status),
-                                        row.occurred_at
-                                            .with_timezone(&Local)
-                                            .format("%b %-d, %H:%M")
-                                    )),
-                            )),
-                    );
-                if openable {
-                    item = item
-                        .cursor_pointer()
-                        .hover(|style| style.text_color(blue))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_evidence(activity.clone(), cx)
-                        }))
-                        .child(div().text_size(px(20.0)).text_color(blue).child("›"));
-                }
-                activity_rows.push(item.into_any_element());
-            }
-        }
-        if activity_rows.is_empty() {
-            activity_rows.push(
-                div()
-                    .p(px(13.0))
-                    .rounded(px(12.0))
-                    .bg(surface_alt)
-                    .text_size(px(12.0))
-                    .text_color(secondary)
-                    .child("Your recent activity will appear here.")
-                    .into_any_element(),
-            );
-        }
-
-        let (memory_used, memory_budget, warm_documents) = memory
-            .as_ref()
-            .map(|memory| {
-                (
-                    memory
-                        .process_physical_footprint_bytes
-                        .or(memory.process_resident_bytes)
-                        .unwrap_or(memory.resident_bytes),
-                    memory.process_budget_bytes.unwrap_or(memory.budget_bytes),
-                    memory.warm_documents,
-                )
-            })
-            .unwrap_or((0, 0, 0));
-        let memory_percent = if memory_budget == 0 {
-            0
-        } else {
-            ((memory_used as f64 / memory_budget as f64) * 100.0)
-                .round()
-                .clamp(0.0, 999.0) as usize
-        };
-        let active_memory_ticks = ((memory_percent.min(100) + 4) / 5).min(20);
-        let memory_ticks: Vec<AnyElement> = (0..20)
-            .map(|index| {
-                div()
-                    .flex_1()
-                    .h(px(if index % 5 == 4 { 32.0 } else { 23.0 }))
-                    .border_l_1()
-                    .border_color(if index < active_memory_ticks {
-                        health_tone
-                    } else {
-                        border
-                    })
-                    .into_any_element()
-            })
-            .collect();
-
-        let health_details = if self.memory_details_open {
-            if let Some(memory) = memory.as_ref() {
-                div()
-                    .mt(px(10.0))
-                    .pt(px(10.0))
-                    .border_t_1()
-                    .border_color(border)
-                    .text_size(px(10.5))
-                    .text_color(secondary)
-                    .child(SharedString::from(format!(
-                        "{} in use · {} warm documents · checked just now",
-                        format_bytes(memory_used),
-                        memory.warm_documents
-                    )))
-                    .into_any_element()
-            } else {
-                div()
-                    .mt(px(10.0))
-                    .pt(px(10.0))
-                    .border_t_1()
-                    .border_color(border)
-                    .text_size(px(10.5))
-                    .text_color(secondary)
-                    .child("Health details will appear when the engine connects.")
-                    .into_any_element()
-            }
-        } else {
-            div().into_any_element()
-        };
-
-        let workspace_panel =
-            if self.workspace_open {
-                let close_workspace = cx.listener(|this, _, _, cx| {
-                    this.workspace_open = false;
-                    cx.notify();
-                });
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .p(px(18.0))
-                    .rounded(px(18.0))
-                    .bg(surface)
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(16.0))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(ink)
-                                            .child("Edit a workspace file"),
-                                    )
-                                    .child(div().text_size(px(11.0)).text_color(secondary).child(
-                                        "Read and save through the Company OS safety check.",
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("company-workspace-close")
-                                    .px(px(9.0))
-                                    .py(px(5.0))
-                                    .rounded(px(9.0))
-                                    .bg(surface_alt)
-                                    .cursor_pointer()
-                                    .text_size(px(11.0))
-                                    .text_color(secondary)
-                                    .on_click(close_workspace)
-                                    .child("Close"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .h(px(38.0))
-                            .rounded(px(10.0))
-                            .border_1()
-                            .border_color(border)
-                            .bg(surface_alt)
-                            .px(px(8.0))
-                            .child(path),
-                    )
-                    .child(
-                        div()
-                            .h(px(180.0))
-                            .rounded(px(10.0))
-                            .border_1()
-                            .border_color(border)
-                            .bg(surface_alt)
-                            .px(px(8.0))
-                            .child(content),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .id("company-read-file")
-                                    .px(px(12.0))
-                                    .py(px(8.0))
-                                    .rounded(px(10.0))
-                                    .bg(surface_alt)
-                                    .cursor_pointer()
-                                    .on_click(read)
-                                    .text_size(px(11.0))
-                                    .text_color(ink)
-                                    .child("Read file"),
-                            )
-                            .child(
-                                div()
-                                    .id("company-write-file")
-                                    .px(px(12.0))
-                                    .py(px(8.0))
-                                    .rounded(px(10.0))
-                                    .bg(blue)
-                                    .cursor_pointer()
-                                    .on_click(write)
-                                    .text_size(px(11.0))
-                                    .text_color(surface)
-                                    .child("Save changes"),
-                            ),
-                    )
-                    .when_some(receipt, |el, receipt| {
-                        el.child(div().text_size(px(10.5)).text_color(green).child(
-                            SharedString::from(format!(
-                                "Saved safely · {} bytes",
-                                receipt.byte_len
-                            )),
-                        ))
-                    })
-                    .when_some(status.clone(), |el, status| {
-                        el.child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(secondary)
-                                .child(status),
-                        )
-                    })
-                    .into_any_element()
-            } else {
-                div()
-                    .id("company-workspace-open")
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .p(px(16.0))
-                    .rounded(px(18.0))
-                    .bg(surface)
-                    .border_1()
-                    .border_color(border)
-                    .cursor_pointer()
-                    .hover(|style| style.bg(gpui::rgb(0xfbfbfb)))
-                    .on_click(toggle_workspace)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .text_size(px(15.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(ink)
-                                    .child("Edit a workspace file"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(secondary)
-                                    .child("Open the safe file editor when you need it."),
-                            ),
-                    )
-                    .child(div().text_size(px(24.0)).text_color(blue).child("›"))
-                    .into_any_element()
-            };
-
-        let error_banner = error.map(|error| {
-            div()
-                .p(px(11.0))
-                .rounded(px(10.0))
-                .bg(red.opacity(0.08))
-                .text_size(px(11.0))
-                .text_color(red)
-                .child(error)
-                .into_any_element()
-        });
-
-        let card_header = |title: &'static str, detail: &'static str| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(3.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(ink)
-                        .child(title),
-                )
-                .child(div().text_size(px(10.0)).text_color(tertiary).child(detail))
-        };
-
-        let agent_portraits: Vec<AnyElement> = ROSTER_PRESETS
-            .iter()
-            .take(5)
-            .filter_map(|(name, _, _)| preset_avatar(name))
-            .map(|image| {
-                div()
-                    .w(px(34.0))
-                    .h(px(27.0))
-                    .flex_none()
-                    .child(img(image).size_full().object_fit(gpui::ObjectFit::Contain))
-                    .into_any_element()
-            })
-            .collect();
-
-        let updates_card = div()
-            .flex_1()
-            .min_w(px(195.0))
-            .h(px(292.0))
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(18.0))
-            .rounded(px(5.0))
-            .bg(surface)
-            .border_1()
-            .border_color(border)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(card_header("Recent updates", "Governed activity"))
-                    .child(
-                        div()
-                            .px(px(7.0))
-                            .py(px(4.0))
-                            .rounded_full()
-                            .bg(surface_alt)
-                            .text_size(px(9.0))
-                            .text_color(secondary)
-                            .child(SharedString::from(
-                                home.as_ref()
-                                    .map(|snapshot| snapshot.activity.len().to_string())
-                                    .unwrap_or_else(|| "—".to_owned()),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .id("company-home-activity-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .pr(px(5.0))
-                    .children(activity_rows),
-            );
-
-        let agents_card = div()
-            .id("company-home-agents-card")
-            .flex_1()
-            .min_w(px(195.0))
-            .h(px(292.0))
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .p(px(18.0))
-            .rounded(px(5.0))
-            .bg(gpui::rgb(0xf7f0e5))
-            .border_1()
-            .border_color(border)
-            .cursor_pointer()
-            .hover(|style| style.bg(gpui::rgb(0xf3eadc)))
-            .on_click(open_agents_card)
-            .child(card_header("Your agents", "Governed workforce"))
-            .child(
-                div()
-                    .mt(px(22.0))
-                    .flex()
-                    .items_end()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .text_size(px(42.0))
-                            .font_weight(gpui::FontWeight::LIGHT)
-                            .text_color(ink)
-                            .child(SharedString::from(ROSTER_PRESETS.len().to_string())),
-                    )
-                    .child(
-                        div()
-                            .pb(px(7.0))
-                            .text_size(px(9.0))
-                            .text_color(secondary)
-                            .child("ACTIVE ROLES"),
-                    ),
-            )
-            .child(
-                div()
-                    .mt_auto()
-                    .mb(px(14.0))
-                    .flex()
-                    .items_end()
-                    .gap(px(1.0))
-                    .children(agent_portraits),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(10.0))
-                    .text_color(secondary)
-                    .child("Meet the roster")
-                    .child(div().text_size(px(18.0)).child("↗")),
-            );
-
-        let health_card = div()
-            .id("company-memory-details")
-            .flex_1()
-            .min_w(px(195.0))
-            .h(px(292.0))
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .p(px(18.0))
-            .rounded(px(5.0))
-            .bg(surface_alt)
-            .border_1()
-            .border_color(border)
-            .cursor_pointer()
-            .on_click(toggle_memory)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(card_header("System memory", "Live workspace load"))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(9.0))
-                            .text_color(health_tone)
-                            .child(div().size(px(5.0)).rounded_full().bg(health_tone))
-                            .child(if health_ok { "LIVE" } else { "CHECK" }),
-                    ),
-            )
-            .child(
-                div()
-                    .mt(px(22.0))
-                    .flex()
-                    .items_end()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .text_size(px(40.0))
-                            .font_weight(gpui::FontWeight::LIGHT)
-                            .text_color(ink)
-                            .child(if memory.is_some() {
-                                SharedString::from(memory_percent.to_string())
-                            } else {
-                                SharedString::from("—")
-                            }),
-                    )
-                    .child(
-                        div()
-                            .pb(px(7.0))
-                            .text_size(px(10.0))
-                            .text_color(secondary)
-                            .child("%"),
-                    ),
-            )
-            .child(
-                div()
-                    .mt(px(2.0))
-                    .text_size(px(9.5))
-                    .text_color(secondary)
-                    .child(if memory.is_some() {
-                        SharedString::from(format!(
-                            "{} of {} · {} warm",
-                            format_bytes(memory_used),
-                            format_bytes(memory_budget),
-                            warm_documents
-                        ))
-                    } else {
-                        SharedString::from("Connecting to the engine")
-                    }),
-            )
-            .child(
-                div()
-                    .mt_auto()
-                    .h(px(48.0))
-                    .flex()
-                    .items_end()
-                    .gap(px(5.0))
-                    .children(memory_ticks),
-            )
-            .child(health_details);
-
-        let focus_card = div()
-            .id("company-home-work-card")
-            .flex_1()
-            .min_w_0()
-            .min_h(px(270.0))
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .p(px(20.0))
-            .rounded(px(5.0))
-            .bg(surface_alt)
-            .border_1()
-            .border_color(border)
-            .cursor_pointer()
-            .hover(|style| style.bg(gpui::rgb(0xefefe9)))
-            .on_click(open_work)
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .justify_between()
-                    .child(card_header(
-                        "Work in motion",
-                        "Goals and tasks moving the company forward",
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .items_end()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(px(30.0))
-                                    .font_weight(gpui::FontWeight::LIGHT)
-                                    .text_color(ink)
-                                    .child(SharedString::from(
-                                        home.as_ref()
-                                            .map(|snapshot| snapshot.tasks.len().to_string())
-                                            .unwrap_or_else(|| "—".to_owned()),
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .pb(px(4.0))
-                                    .text_size(px(9.0))
-                                    .text_color(secondary)
-                                    .child("TASKS"),
-                            ),
-                    ),
-            )
-            .children(work_rows);
-
-        let next_card = div()
-            .w(px(245.0))
-            .flex_none()
-            .min_h(px(270.0))
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .p(px(20.0))
-            .rounded(px(5.0))
-            .bg(surface)
-            .border_1()
-            .border_color(border)
-            .child(card_header("Next up", "Recommended governed actions"))
-            .children(suggestion_rows);
-
-        let time_label = Local::now().format("%-I:%M %p").to_string();
-        let left_rail = div()
-            .w(px(282.0))
-            .flex_none()
-            .min_h(px(640.0))
-            .px(px(20.0))
-            .py(px(16.0))
-            .flex()
-            .flex_col()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_size(px(29.0))
-                            .font_weight(gpui::FontWeight::LIGHT)
-                            .text_color(ink)
-                            .child(SharedString::from(time_label)),
-                    )
-                    .child(
-                        div()
-                            .mt(px(7.0))
-                            .text_size(px(12.0))
-                            .text_color(secondary)
-                            .child("Good to see you,"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(secondary)
-                            .child("your company is in view."),
-                    )
-                    .child(
-                        div()
-                            .mt(px(72.0))
-                            .text_size(px(9.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(tertiary)
-                            .child("COMPANY / LIVE OPERATIONS"),
-                    )
-                    .child(
-                        div()
-                            .id("company-home-overview")
-                            .mt(px(17.0))
-                            .text_size(px(38.0))
-                            .font_weight(gpui::FontWeight::LIGHT)
-                            .text_color(ink)
-                            .child("Overview"),
-                    )
-                    .child(
-                        div()
-                            .mt(px(6.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .text_size(px(11.0))
-                            .text_color(health_tone)
-                            .child(div().size(px(5.0)).rounded_full().bg(health_tone))
-                            .child(if health_ok {
-                                "All secure"
-                            } else {
-                                health_label
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("company-home-agents")
-                            .mt(px(54.0))
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(ink))
-                            .on_click(open_agents_nav)
-                            .text_size(px(17.0))
-                            .text_color(tertiary)
-                            .child("Agents"),
-                    )
-                    .child(
-                        div()
-                            .id("company-home-skills")
-                            .mt(px(24.0))
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(ink))
-                            .on_click(open_skills_nav)
-                            .text_size(px(17.0))
-                            .text_color(tertiary.opacity(0.82))
-                            .child("Skills"),
-                    )
-                    .child(
-                        div()
-                            .mt(px(24.0))
-                            .text_size(px(17.0))
-                            .text_color(tertiary.opacity(0.7))
-                            .child("Goals & tasks"),
-                    )
-                    .child(
-                        div()
-                            .mt(px(24.0))
-                            .text_size(px(17.0))
-                            .text_color(tertiary.opacity(0.45))
-                            .child("Evidence"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .text_size(px(9.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(tertiary)
-                            .child("GOVERNED WORKSPACE"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(secondary)
-                            .child("Source of truth · policy checked"),
-                    ),
-            );
-
-        div()
-            .id("company-os-home")
-            .size_full()
-            .overflow_y_scroll()
-            .bg(paper)
-            .pt(px(Theme::TITLEBAR_HEIGHT + 22.0))
-            .pb(px(34.0))
-            .px(px(34.0))
-            .child(
-                div()
-                    .max_w(px(1240.0))
-                    .mx_auto()
-                    .min_h(px(690.0))
-                    .p(px(18.0))
-                    .rounded(px(24.0))
-                    .bg(surface)
-                    .border_1()
-                    .border_color(border)
-                    .flex()
-                    .gap(px(18.0))
-                    .child(left_rail)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .p(px(6.0))
-                            .child(
-                                div()
-                                    .h(px(28.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(7.0))
-                                            .text_size(px(9.0))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(tertiary)
-                                            .child(
-                                                div().size(px(5.0)).rounded_full().bg(health_tone),
-                                            )
-                                            .child("SYSTEM OVERVIEW"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("company-refresh")
-                                            .cursor_pointer()
-                                            .on_click(refresh)
-                                            .text_size(px(9.0))
-                                            .text_color(secondary)
-                                            .child("REFRESH  ↻"),
-                                    ),
-                            )
-                            .when_some(error_banner, |el, error| el.child(error))
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(10.0))
-                                    .child(updates_card)
-                                    .child(agents_card)
-                                    .child(health_card),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(10.0))
-                                    .child(focus_card)
-                                    .child(next_card),
-                            )
-                            .child(workspace_panel)
-                            .when_some(status, |el, status| {
-                                el.child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(secondary)
-                                        .child(status),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id("company-workspace-shortcut")
-                                    .text_size(px(9.0))
-                                    .text_color(tertiary)
-                                    .child("COMPANY OS · GOVERNED SOURCE OF TRUTH"),
-                            ),
-                    ),
-            )
-            .into_any_element()
+impl Render for CompanyHomePage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_friendly(window, cx)
     }
 }
 
-impl Render for CompanyHomePage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.render_friendly(cx)
-    }
+fn assigned_skills_outside_catalog(
+    agent: &CompanyAgentProjection,
+    catalog: Option<&CompanySkillsProjection>,
+) -> Vec<String> {
+    agent
+        .skill_refs
+        .iter()
+        .filter(|skill_ref| {
+            !catalog.is_some_and(|catalog| {
+                catalog
+                    .skills
+                    .iter()
+                    .any(|skill| skill.slug.eq_ignore_ascii_case(skill_ref))
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 /// Governed skill catalog and per-agent assignments. Catalog reads are
@@ -2549,15 +1642,17 @@ impl SkillsPage {
 }
 
 impl Render for SkillsPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let paper: gpui::Hsla = gpui::rgb(0xdeddda).into();
-        let surface: gpui::Hsla = gpui::rgb(0xfafaf7).into();
-        let surface_alt: gpui::Hsla = gpui::rgb(0xf3f3ee).into();
-        let ink: gpui::Hsla = gpui::rgb(0x1b1b19).into();
-        let secondary: gpui::Hsla = gpui::rgb(0x6f706a).into();
-        let tertiary: gpui::Hsla = gpui::rgb(0xa0a099).into();
-        let border: gpui::Hsla = gpui::rgb(0xe2e1da).into();
-        let green: gpui::Hsla = gpui::rgb(0x6f8d68).into();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx).clone();
+        let pane_height = (f32::from(window.viewport_size().height) - 230.0).max(300.0);
+        let paper = theme.surface;
+        let surface = theme.bg;
+        let surface_alt = theme.surface_card;
+        let ink = theme.text;
+        let secondary = theme.text_muted;
+        let tertiary = theme.text_faint;
+        let border = theme.border;
+        let green = theme.text;
 
         let refresh = cx.listener(|this, _, _, cx| this.load(cx));
         let selected_id = self.selected_agent.clone();
@@ -2585,7 +1680,7 @@ impl Render for SkillsPage {
             .unwrap_or_default();
 
         let selected = self.selected_agent().cloned();
-        let skill_rows: Vec<AnyElement> = self
+        let mut skill_rows: Vec<AnyElement> = self
             .skills
             .as_ref()
             .map(|catalog| {
@@ -2627,7 +1722,7 @@ impl Render for SkillsPage {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(11.0))
+                                    .text_size(px(12.0))
                                     .text_color(surface)
                                     .child(if assigned { "✓" } else { "" }),
                             )
@@ -2656,19 +1751,19 @@ impl Render for SkillsPage {
                                                     .py(px(2.0))
                                                     .rounded_full()
                                                     .bg(surface_alt)
-                                                    .text_size(px(8.5))
+                                                    .text_size(px(12.0))
                                                     .text_color(secondary)
                                                     .child(SharedString::from(skill.slug.clone())),
                                             ),
                                     )
-                                    .child(div().text_size(px(10.5)).text_color(secondary).child(
+                                    .child(div().text_size(px(12.0)).text_color(secondary).child(
                                         SharedString::from(if skill.description.is_empty() {
                                             skill.skill_path.clone()
                                         } else {
                                             skill.description.clone()
                                         }),
                                     ))
-                                    .child(div().text_size(px(9.0)).text_color(tertiary).child(
+                                    .child(div().text_size(px(12.0)).text_color(tertiary).child(
                                         SharedString::from(format!(
                                             "{} · {}",
                                             skill.source, skill.skill_path
@@ -2680,6 +1775,18 @@ impl Render for SkillsPage {
                     .collect()
             })
             .unwrap_or_default();
+
+        if let Some(agent) = &selected {
+            let missing = assigned_skills_outside_catalog(agent, self.skills.as_ref());
+            if !missing.is_empty() {
+                skill_rows.insert(0, div().p(px(16.0)).bg(surface_alt).flex().flex_col().gap(px(10.0))
+                    .child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(ink).child("Other saved assignments"))
+                    .child(div().text_size(px(12.0)).line_height(px(18.0)).text_color(secondary)
+                        .child("These assignments are saved on this agent. Their details are not included in the current company catalog."))
+                    .children(missing.into_iter().map(|skill_ref| div().text_size(px(13.0)).text_color(ink)
+                        .child(SharedString::from(format!("✓ {skill_ref}"))))).into_any_element());
+            }
+        }
 
         let selected_name = selected
             .as_ref()
@@ -2698,14 +1805,14 @@ impl Render for SkillsPage {
             .bg(paper)
             .pt(px(Theme::TITLEBAR_HEIGHT + 22.0))
             .pb(px(34.0))
-            .px(px(34.0))
+            .px(px(24.0))
             .child(
                 div()
                     .max_w(px(1080.0))
                     .mx_auto()
-                    .min_h(px(680.0))
-                    .p(px(26.0))
-                    .rounded(px(24.0))
+                    .min_h_0()
+                    .p(px(20.0))
+                    .rounded(px(12.0))
                     .bg(surface)
                     .border_1()
                     .border_color(border)
@@ -2722,14 +1829,14 @@ impl Render for SkillsPage {
                                     .gap(px(5.0))
                                     .child(
                                         div()
-                                            .text_size(px(34.0))
+                                            .text_size(px(28.0))
                                             .font_weight(gpui::FontWeight::LIGHT)
                                             .text_color(ink)
                                             .child("Skills"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
+                                            .text_size(px(12.0))
                                             .text_color(secondary)
                                             .child("Manage the company catalog and each agent's governed assignments."),
                                     ),
@@ -2739,7 +1846,7 @@ impl Render for SkillsPage {
                                     .id("company-skills-refresh")
                                     .cursor_pointer()
                                     .on_click(refresh)
-                                    .text_size(px(9.0))
+                                    .text_size(px(12.0))
                                     .text_color(secondary)
                                     .child(if self.loading { "LOADING…" } else { "REFRESH  ↻" }),
                             ),
@@ -2750,9 +1857,9 @@ impl Render for SkillsPage {
                                 .mb(px(12.0))
                                 .p(px(10.0))
                                 .rounded(px(5.0))
-                                .bg(gpui::rgb(0xf8ece9))
-                                .text_size(px(10.5))
-                                .text_color(gpui::rgb(0xb9554e))
+                                .bg(theme.danger.opacity(0.08))
+                                .text_size(px(12.0))
+                                .text_color(theme.danger)
                                 .child(error),
                         )
                     })
@@ -2760,7 +1867,7 @@ impl Render for SkillsPage {
                         el.child(
                             div()
                                 .mb(px(12.0))
-                                .text_size(px(10.5))
+                                .text_size(px(12.0))
                                 .text_color(green)
                                 .child(notice),
                         )
@@ -2771,9 +1878,9 @@ impl Render for SkillsPage {
                             .gap(px(12.0))
                             .child(
                                 div()
-                                    .w(px(280.0))
+                                    .w(px(220.0))
                                     .flex_none()
-                                    .h(px(570.0))
+                                    .h(px(pane_height))
                                     .flex()
                                     .flex_col()
                                     .p(px(14.0))
@@ -2796,7 +1903,7 @@ impl Render for SkillsPage {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(9.0))
+                                                    .text_size(px(12.0))
                                                     .text_color(secondary)
                                                     .child(SharedString::from(
                                                         agent_rows.len().to_string(),
@@ -2819,7 +1926,7 @@ impl Render for SkillsPage {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .h(px(570.0))
+                                    .h(px(pane_height))
                                     .flex()
                                     .flex_col()
                                     .rounded(px(5.0))
@@ -2848,17 +1955,17 @@ impl Render for SkillsPage {
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(9.5))
+                                                            .text_size(px(12.0))
                                                             .text_color(secondary)
-                                                            .child("Click a skill to assign or remove it"),
+                                                            .child(if self.saving { "Saving changes…" } else { "Select a catalog skill to assign or remove it. Changes save immediately." }),
                                                     ),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(9.0))
+                                                    .text_size(px(12.0))
                                                     .text_color(tertiary)
                                                     .child(SharedString::from(format!(
-                                                        "{catalog_count} AVAILABLE"
+                                                        "{} assigned · {catalog_count} in catalog", selected.as_ref().map(|a| a.skill_refs.len()).unwrap_or(0)
                                                     ))),
                                             ),
                                     )
@@ -2871,7 +1978,7 @@ impl Render for SkillsPage {
                                             .children(if skill_rows.is_empty() {
                                                 vec![div()
                                                     .p(px(18.0))
-                                                    .text_size(px(11.0))
+                                                    .text_size(px(12.0))
                                                     .text_color(secondary)
                                                     .child(if self.loading {
                                                         "Loading the company skill catalog…"
@@ -2889,725 +1996,10 @@ impl Render for SkillsPage {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConnectorFilter {
-    All,
-    Connected,
-    Attention,
-}
-
-impl ConnectorFilter {
-    fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::Connected => "Connected",
-            Self::Attention => "Needs attention",
-        }
-    }
-}
-
-fn connector_account_needs_attention(account: &CompanyConnectorAccountProjection) -> bool {
-    account.last_error.is_some()
-        || account
-            .token_refresh_status
-            .as_deref()
-            .is_some_and(|status| {
-                matches!(
-                    status.to_ascii_lowercase().as_str(),
-                    "needs_reconsent" | "failed" | "expired" | "revoked"
-                )
-            })
-}
-
-fn connector_matches_query(connector: &CompanyConnectorProjection, query: &str) -> bool {
-    let query = query.trim().to_ascii_lowercase();
-    query.is_empty()
-        || [
-            connector.label.as_str(),
-            connector.key.as_str(),
-            connector.provider_key.as_str(),
-            connector.category.as_str(),
-            connector.notes.as_str(),
-            connector.native_runtime.as_str(),
-        ]
-        .iter()
-        .any(|value| value.to_ascii_lowercase().contains(&query))
-}
-
-fn connector_formats(connector: &CompanyConnectorProjection) -> Vec<&'static str> {
-    let runtime = connector.native_runtime.to_ascii_lowercase();
-    let mut formats = Vec::new();
-    if runtime.contains("mcp") {
-        formats.push("MCP");
-    }
-    if runtime.contains("http") || runtime.contains("api") {
-        formats.push("API");
-    }
-    if runtime.contains("native") {
-        formats.push("NATIVE");
-    }
-    if formats.is_empty() {
-        formats.push("TOOL");
-    }
-    formats
-}
-
-/// Searchable connector registry backed by Company OS' connector catalog and
-/// redacted linked-account identities. Service discovery follows the compact
-/// integrations.sh model; identity, access, and health remain governed facts.
-pub struct ConnectorsPage {
-    state: Entity<AppState>,
-    projection: Option<CompanyConnectorsProjection>,
-    selected: Option<String>,
-    filter: ConnectorFilter,
-    search: Entity<ComposerInput>,
-    error: Option<SharedString>,
-    loading: bool,
-    load_task: Option<Task<()>>,
-    _search_events: Subscription,
-}
-
-impl ConnectorsPage {
-    pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| ComposerInput::new("Search connectors…", cx));
-        let search_events = cx.subscribe(&search, |_: &mut Self, _, event, cx| {
-            if matches!(event, ComposerInputEvent::Edited) {
-                cx.notify();
-            }
-        });
-        let mut page = Self {
-            state,
-            projection: None,
-            selected: None,
-            filter: ConnectorFilter::All,
-            search,
-            error: None,
-            loading: false,
-            load_task: None,
-            _search_events: search_events,
-        };
-        page.load(cx);
-        page
-    }
-
-    fn load(&mut self, cx: &mut Context<Self>) {
-        let Some(engine) = self.state.read(cx).engine().cloned() else {
-            self.error = Some("Company OS engine is not connected".into());
-            cx.notify();
-            return;
-        };
-        self.loading = true;
-        self.error = None;
-        let task = cx.spawn(async move |this, cx| {
-            let result = engine
-                .client()
-                .call(methods::READ_COMPANY_CONNECTORS, serde_json::json!({}))
-                .await;
-            let _ = this.update(cx, |page, cx| {
-                page.loading = false;
-                match result {
-                    Ok(value) => {
-                        page.projection = serde_json::from_value(value).ok();
-                        if page.projection.is_none() {
-                            page.error =
-                                Some("Company OS returned an invalid Connectors projection".into());
-                        } else if page.selected.is_none() {
-                            page.selected = page
-                                .projection
-                                .as_ref()
-                                .and_then(|projection| projection.connectors.first())
-                                .map(|connector| connector.key.clone());
-                        }
-                    }
-                    Err(error) => page.error = Some(SharedString::from(error.to_string())),
-                }
-                cx.notify();
-            });
-        });
-        self.load_task = Some(task);
-    }
-
-    fn filter_chip(
-        &self,
-        filter: ConnectorFilter,
-        ink: gpui::Hsla,
-        muted: gpui::Hsla,
-        wash: gpui::Hsla,
-        border: gpui::Hsla,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let active = self.filter == filter;
-        div()
-            .id(SharedString::from(format!(
-                "company-connectors-filter-{}",
-                filter.label().to_ascii_lowercase().replace(' ', "-")
-            )))
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded_full()
-            .border_1()
-            .border_color(if active { muted.opacity(0.4) } else { border })
-            .bg(if active {
-                wash
-            } else {
-                gpui::transparent_black()
-            })
-            .text_size(px(9.5))
-            .text_color(if active { ink } else { muted })
-            .cursor_pointer()
-            .hover(|style| style.bg(wash))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.filter = filter;
-                cx.notify();
-            }))
-            .child(filter.label())
-            .into_any_element()
-    }
-}
-
-impl Render for ConnectorsPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let paper: gpui::Hsla = gpui::rgb(0xdeddda).into();
-        let surface: gpui::Hsla = gpui::rgb(0xfafaf7).into();
-        let wash: gpui::Hsla = gpui::rgb(0xf3f3ee).into();
-        let ink: gpui::Hsla = gpui::rgb(0x1b1b19).into();
-        let muted: gpui::Hsla = gpui::rgb(0x6f706a).into();
-        let faint: gpui::Hsla = gpui::rgb(0xa0a099).into();
-        let border: gpui::Hsla = gpui::rgb(0xe2e1da).into();
-        let green: gpui::Hsla = gpui::rgb(0x6f8d68).into();
-        let amber: gpui::Hsla = gpui::rgb(0xb07b3d).into();
-        let red: gpui::Hsla = gpui::rgb(0xb85d52).into();
-
-        let projection = self.projection.clone();
-        let accounts = projection
-            .as_ref()
-            .map(|value| value.accounts.clone())
-            .unwrap_or_default();
-        let query = self.search.read(cx).text().to_owned();
-        let filtered: Vec<CompanyConnectorProjection> = projection
-            .as_ref()
-            .map(|value| {
-                value
-                    .connectors
-                    .iter()
-                    .filter(|connector| connector_matches_query(connector, &query))
-                    .filter(|connector| match self.filter {
-                        ConnectorFilter::All => true,
-                        ConnectorFilter::Connected => connector.linked_accounts > 0,
-                        ConnectorFilter::Attention => accounts.iter().any(|account| {
-                            account
-                                .provider
-                                .eq_ignore_ascii_case(&connector.provider_key)
-                                && connector_account_needs_attention(account)
-                        }),
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        let selected = self.selected.as_deref().and_then(|key| {
-            projection
-                .as_ref()?
-                .connectors
-                .iter()
-                .find(|connector| connector.key == key)
-                .cloned()
-        });
-
-        let rows: Vec<AnyElement> = filtered
-            .iter()
-            .map(|connector| {
-                let key = connector.key.clone();
-                let active = self.selected.as_deref() == Some(connector.key.as_str());
-                let attention = accounts.iter().any(|account| {
-                    account
-                        .provider
-                        .eq_ignore_ascii_case(&connector.provider_key)
-                        && connector_account_needs_attention(account)
-                });
-                let (status, color) = if attention {
-                    ("ATTENTION", red)
-                } else if connector.linked_accounts > 0 {
-                    ("CONNECTED", green)
-                } else if connector.configured_connectors > 0 {
-                    ("CONFIGURED", amber)
-                } else {
-                    ("AVAILABLE", faint)
-                };
-                div()
-                    .id(SharedString::from(format!("company-connector-{key}")))
-                    .flex()
-                    .items_center()
-                    .gap(px(11.0))
-                    .px(px(13.0))
-                    .py(px(11.0))
-                    .border_b_1()
-                    .border_color(border)
-                    .bg(if active { wash } else { surface })
-                    .cursor_pointer()
-                    .hover(|style| style.bg(wash))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected = Some(key.clone());
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .size(px(30.0))
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(border)
-                            .bg(wash)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(ink)
-                            .child(SharedString::from(
-                                connector.label.chars().next().unwrap_or('?').to_string(),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .w(px(145.0))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(11.5))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(ink)
-                                    .child(SharedString::from(connector.label.clone())),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(2.0))
-                                    .text_size(px(8.5))
-                                    .text_color(faint)
-                                    .child(SharedString::from(connector.provider_key.clone())),
-                            ),
-                    )
-                    .child(div().flex_1().min_w_0().flex().gap(px(4.0)).children(
-                        connector_formats(connector).into_iter().map(|format| {
-                            div()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(border)
-                                .text_size(px(7.5))
-                                .text_color(muted)
-                                .child(format)
-                        }),
-                    ))
-                    .child(
-                        div()
-                            .w(px(74.0))
-                            .text_size(px(7.8))
-                            .text_color(color)
-                            .child(status),
-                    )
-                    .child(
-                        div()
-                            .w(px(26.0))
-                            .text_size(px(9.5))
-                            .text_color(muted)
-                            .child(SharedString::from(format!(
-                                "{} ›",
-                                connector.linked_accounts
-                            ))),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-
-        let detail = connector_detail(
-            selected.as_ref(),
-            &accounts,
-            surface,
-            wash,
-            ink,
-            muted,
-            faint,
-            border,
-            green,
-            red,
-        );
-        let connected = projection
-            .as_ref()
-            .map(|value| {
-                value
-                    .connectors
-                    .iter()
-                    .filter(|item| item.linked_accounts > 0)
-                    .count()
-            })
-            .unwrap_or_default();
-        let available = projection
-            .as_ref()
-            .map(|value| value.connectors.len())
-            .unwrap_or_default();
-        let sessions = projection
-            .as_ref()
-            .map(|value| value.active_sessions)
-            .unwrap_or_default();
-        let triggers = projection
-            .as_ref()
-            .map(|value| value.active_triggers)
-            .unwrap_or_default();
-        let refresh = cx.listener(|this, _, _, cx| this.load(cx));
-
-        div()
-            .id("company-os-connectors")
-            .size_full()
-            .overflow_y_scroll()
-            .bg(paper)
-            .pt(px(Theme::TITLEBAR_HEIGHT + 22.0))
-            .pb(px(34.0))
-            .px(px(34.0))
-            .child(
-                div()
-                    .max_w(px(1120.0))
-                    .mx_auto()
-                    .min_h(px(700.0))
-                    .p(px(26.0))
-                    .rounded(px(24.0))
-                    .bg(surface)
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .justify_between()
-                            .mb(px(16.0))
-                            .child(
-                                div()
-                                    .child(
-                                        div()
-                                            .text_size(px(34.0))
-                                            .font_weight(gpui::FontWeight::LIGHT)
-                                            .text_color(ink)
-                                            .child("Connectors"),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt(px(5.0))
-                                            .text_size(px(11.0))
-                                            .text_color(muted)
-                                            .child("Services your agents can reach — identities, access, and health stay governed."),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("company-connectors-refresh")
-                                    .cursor_pointer()
-                                    .on_click(refresh)
-                                    .text_size(px(9.0))
-                                    .text_color(muted)
-                                    .child(if self.loading { "LOADING…" } else { "REFRESH  ↻" }),
-                            ),
-                    )
-                    .when_some(self.error.clone(), |el, error| {
-                        el.child(
-                            div()
-                                .mb(px(12.0))
-                                .p(px(10.0))
-                                .rounded(px(6.0))
-                                .bg(red.opacity(0.08))
-                                .text_size(px(10.0))
-                                .text_color(red)
-                                .child(error),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(22.0))
-                            .mb(px(16.0))
-                            .child(connector_stat("CONNECTED", connected, ink, faint))
-                            .child(connector_stat("AVAILABLE", available, ink, faint))
-                            .child(connector_stat("LIVE SESSIONS", sessions, ink, faint))
-                            .child(connector_stat("ACTIVE TRIGGERS", triggers, ink, faint)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .mb(px(11.0))
-                            .child(
-                                div()
-                                    .h(px(36.0))
-                                    .w(px(290.0))
-                                    .rounded(px(9.0))
-                                    .border_1()
-                                    .border_color(border)
-                                    .bg(wash)
-                                    .px(px(7.0))
-                                    .child(self.search.clone()),
-                            )
-                            .child(self.filter_chip(ConnectorFilter::All, ink, muted, wash, border, cx))
-                            .child(self.filter_chip(ConnectorFilter::Connected, ink, muted, wash, border, cx))
-                            .child(self.filter_chip(ConnectorFilter::Attention, ink, muted, wash, border, cx)),
-                    )
-                    .child(
-                        div()
-                            .h(px(500.0))
-                            .flex()
-                            .rounded(px(12.0))
-                            .border_1()
-                            .border_color(border)
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .id("company-connectors-registry-scroll")
-                                    .w(px(650.0))
-                                    .h_full()
-                                    .overflow_y_scroll()
-                                    .when(rows.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .h_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_size(px(10.0))
-                                                .text_color(faint)
-                                                .child("No connectors match this view."),
-                                        )
-                                    })
-                                    .children(rows),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .border_l_1()
-                                    .border_color(border)
-                                    .bg(wash.opacity(0.35))
-                                    .child(detail),
-                            ),
-                    ),
-            )
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn connector_detail(
-    connector: Option<&CompanyConnectorProjection>,
-    accounts: &[CompanyConnectorAccountProjection],
-    _surface: gpui::Hsla,
-    wash: gpui::Hsla,
-    ink: gpui::Hsla,
-    muted: gpui::Hsla,
-    faint: gpui::Hsla,
-    border: gpui::Hsla,
-    green: gpui::Hsla,
-    red: gpui::Hsla,
-) -> AnyElement {
-    let Some(connector) = connector else {
-        return div()
-            .h_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .px(px(20.0))
-            .text_size(px(10.0))
-            .text_color(faint)
-            .child("Select a connector to inspect its governed identities.")
-            .into_any_element();
-    };
-    let linked: Vec<&CompanyConnectorAccountProjection> = accounts
-        .iter()
-        .filter(|account| {
-            account
-                .provider
-                .eq_ignore_ascii_case(&connector.provider_key)
-        })
-        .collect();
-    let account_rows: Vec<AnyElement> = linked
-        .iter()
-        .map(|account| {
-            let attention = connector_account_needs_attention(account);
-            let label = account
-                .account_label
-                .clone()
-                .unwrap_or_else(|| account.account_ref.clone());
-            div()
-                .py(px(10.0))
-                .border_b_1()
-                .border_color(border)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(ink)
-                                .child(SharedString::from(label)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(8.0))
-                                .text_color(if attention { red } else { green })
-                                .child(if attention {
-                                    "Needs attention"
-                                } else {
-                                    "Active"
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .mt(px(4.0))
-                        .text_size(px(8.5))
-                        .text_color(muted)
-                        .child(SharedString::from(format!(
-                            "Identity · {}",
-                            account.account_ref
-                        ))),
-                )
-                .child(
-                    div()
-                        .mt(px(3.0))
-                        .text_size(px(8.0))
-                        .text_color(faint)
-                        .child(SharedString::from(if account.scopes.is_empty() {
-                            "No scopes reported".to_owned()
-                        } else {
-                            format!("Scopes · {}", account.scopes.join(" · "))
-                        })),
-                )
-                .into_any_element()
-        })
-        .collect();
-    let trigger_label = if connector.trigger_kinds.is_empty() {
-        "—".to_owned()
-    } else {
-        connector.trigger_kinds.join(" · ")
-    };
-    div()
-        .id("company-connectors-detail-scroll")
-        .h_full()
-        .overflow_y_scroll()
-        .p(px(18.0))
-        .child(
-            div()
-                .text_size(px(20.0))
-                .font_weight(gpui::FontWeight::LIGHT)
-                .text_color(ink)
-                .child(SharedString::from(connector.label.clone())),
-        )
-        .child(
-            div()
-                .mt(px(3.0))
-                .text_size(px(8.5))
-                .text_color(faint)
-                .child(SharedString::from(connector.category.clone())),
-        )
-        .child(
-            div()
-                .mt(px(12.0))
-                .text_size(px(10.0))
-                .line_height(px(15.0))
-                .text_color(muted)
-                .child(SharedString::from(connector.notes.clone())),
-        )
-        .child(
-            div()
-                .mt(px(12.0))
-                .flex()
-                .gap(px(4.0))
-                .children(connector_formats(connector).into_iter().map(|format| {
-                    div()
-                        .px(px(7.0))
-                        .py(px(3.0))
-                        .rounded_full()
-                        .bg(wash)
-                        .text_size(px(7.5))
-                        .text_color(muted)
-                        .child(format)
-                })),
-        )
-        .child(
-            div()
-                .mt(px(14.0))
-                .py(px(12.0))
-                .border_y_1()
-                .border_color(border)
-                .flex()
-                .flex_wrap()
-                .gap(px(16.0))
-                .child(connector_fact("AUTH", &connector.auth_mode, ink, faint))
-                .child(connector_fact("TOOLS", &connector.catalog_tools.to_string(), ink, faint))
-                .child(connector_fact("ACCOUNTS", &connector.linked_accounts.to_string(), ink, faint))
-                .child(connector_fact("TRIGGERS", &trigger_label, ink, faint)),
-        )
-        .child(
-            div()
-                .mt(px(16.0))
-                .text_size(px(8.0))
-                .text_color(faint)
-                .child("GOVERNED IDENTITIES"),
-        )
-        .when(account_rows.is_empty(), |el| {
-            el.child(
-                div()
-                    .py(px(14.0))
-                    .text_size(px(9.5))
-                    .line_height(px(14.0))
-                    .text_color(muted)
-                    .child("No account linked yet. Authorization stays outside agent prompts and appears here after Company OS records the identity."),
-            )
-        })
-        .children(account_rows)
-        .into_any_element()
-}
-
-fn connector_fact(
-    label: &'static str,
-    value: &str,
-    ink: gpui::Hsla,
-    faint: gpui::Hsla,
-) -> AnyElement {
-    div()
-        .min_w(px(62.0))
-        .child(div().text_size(px(7.5)).text_color(faint).child(label))
-        .child(
-            div()
-                .mt(px(3.0))
-                .text_size(px(9.5))
-                .text_color(ink)
-                .child(SharedString::from(value.to_owned())),
-        )
-        .into_any_element()
-}
-
-fn connector_stat<T: ToString>(
-    label: &'static str,
-    value: T,
-    ink: gpui::Hsla,
-    faint: gpui::Hsla,
-) -> AnyElement {
-    div()
-        .flex()
-        .items_baseline()
-        .gap(px(5.0))
-        .child(
-            div()
-                .text_size(px(15.0))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(ink)
-                .child(SharedString::from(value.to_string())),
-        )
-        .child(div().text_size(px(7.5)).text_color(faint).child(label))
-        .into_any_element()
-}
+mod connectors;
+pub use connectors::ConnectorsPage;
+#[cfg(test)]
+use connectors::*;
 
 /// Up to two initials for the deterministic roster avatar. Roster names are
 /// `snake_case`/`kebab-case` identifiers, so split on the separator characters
@@ -3734,6 +2126,15 @@ pub struct AgentsPage {
     /// `Some(None)` selects "no manager".
     reports_draft: Option<Option<String>>,
     reports_open: bool,
+    profile_editing: bool,
+    profile_details_open: bool,
+    adapt_panel: Option<Entity<agent_builder::AgentBuilderPanel>>,
+    adapt_sessions: std::collections::HashMap<String, Entity<agent_builder::AgentBuilderPanel>>,
+    adapt_events: Vec<Subscription>,
+    capabilities_panel: Option<Entity<agent_capabilities::AgentCapabilitiesPanel>>,
+    capabilities_event: Option<Subscription>,
+    editor_base: Option<CompanyAgentProjection>,
+    removal_open: bool,
     saving: bool,
     save_notice: Option<SharedString>,
     save_error: Option<SharedString>,
@@ -3743,7 +2144,15 @@ pub struct AgentsPage {
     name_input: Entity<ComposerInput>,
     /// Delete asks twice: the first click arms, the second calls Company OS.
     delete_armed: bool,
+    search_input: Entity<ComposerInput>,
+    filter: Option<&'static str>,
+    reporting_view: bool,
+    work_panel: Option<Entity<agent_work::AgentWorkPanel>>,
+    work_panel_event: Option<Subscription>,
+    _search_events: Vec<Subscription>,
 }
+
+impl gpui::EventEmitter<AgentWorkEvent> for AgentsPage {}
 
 /// Character art for the built-in roster, embedded in the binary and keyed by
 /// roster name (~35 KB each at 256 px). Purely cosmetic — an agent whose name
@@ -3874,28 +2283,30 @@ const ROSTER_PRESETS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The visual roster is deliberately narrower than the governed projection.
-/// Company OS also returns system principals such as `owner` and `codex`; those
-/// remain real rows and remain available to the editor contract, but the
-/// character gallery is the seven named presets in this stable order.
+/// Show the actual company workforce, including custom roles and system principals.
 fn gallery_agents(roster: &CompanyAgentsProjection) -> Vec<CompanyAgentProjection> {
-    ROSTER_PRESETS
-        .iter()
-        .filter_map(|(preset_name, _, _)| {
-            roster
-                .agents
-                .iter()
-                .find(|agent| agent.name.eq_ignore_ascii_case(preset_name))
-                .cloned()
-        })
-        .collect()
+    let mut agents = roster.agents.clone();
+    agents.sort_by_key(|agent| {
+        (
+            agent.status != "active",
+            agent.sort_order,
+            agent.name.to_lowercase(),
+        )
+    });
+    agents
 }
 
-fn gallery_preset(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
-    ROSTER_PRESETS
+fn agent_matches_query(agent: &CompanyAgentProjection, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    query.is_empty()
+        || [
+            agent.name.as_str(),
+            agent.role.as_str(),
+            agent.title.as_deref().unwrap_or(""),
+            agent.briefing.as_deref().unwrap_or(""),
+        ]
         .iter()
-        .copied()
-        .find(|(preset_name, _, _)| preset_name.eq_ignore_ascii_case(name))
+        .any(|field| field.to_lowercase().contains(&query))
 }
 
 fn gallery_display_name(name: &str) -> String {
@@ -3907,39 +2318,41 @@ fn gallery_display_name(name: &str) -> String {
         "copycat" => "Copycat".to_owned(),
         "generalist" => "Generalist".to_owned(),
         "pushback" => "Pushback".to_owned(),
-        _ => name.to_owned(),
+        _ => name
+            .replace(['_', '-'], " ")
+            .split_whitespace()
+            .map(|word| {
+                let mut chars = word.chars();
+                chars
+                    .next()
+                    .map(|first| first.to_uppercase().chain(chars).collect::<String>())
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
     }
-}
-
-/// The reference gallery uses the product-shot portrait at its native 256:170
-/// aspect ratio, without the dark-mode avatar disc or rounded card treatment.
-/// The source portraits use transparent PNG canvases so they merge cleanly
-/// into the gallery instead of reading as rectangular image tiles.
-const GALLERY_CARD_WIDTH: f32 = 208.0;
-const GALLERY_CARD_HEIGHT: f32 = 240.0;
-
-fn gallery_avatar_element(name: &str, width: f32) -> AnyElement {
-    if let Some(image) = preset_avatar(name) {
-        return div()
-            .w(px(width))
-            .h(px(width * 170.0 / 256.0))
-            .flex_none()
-            .child(img(image).size_full().object_fit(gpui::ObjectFit::Contain))
-            .into_any_element();
-    }
-    avatar_element(name, width)
 }
 
 impl AgentsPage {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let title_input = cx.new(|cx| ComposerInput::new("Job title", cx));
-        let briefing_input =
-            cx.new(|cx| ComposerInput::new("Persona briefing — who is this agent?", cx));
-        let budget_input =
-            cx.new(|cx| ComposerInput::new("Monthly budget in USD, empty = none", cx));
-        let name_input = cx.new(|cx| {
-            ComposerInput::new("Immutable name — letters, digits, underscore, hyphen", cx)
+        let briefing_input = cx.new(|cx| {
+            ComposerInput::new(
+                "Describe this agent’s responsibilities and how it should work",
+                cx,
+            )
         });
+        let budget_input = cx.new(|cx| ComposerInput::new("e.g. 250.00", cx));
+        let name_input = cx.new(|cx| {
+            ComposerInput::new("Unique name — letters, digits, underscore or hyphen", cx)
+        });
+        let search_input =
+            cx.new(|cx| ComposerInput::new("Search names, roles or responsibilities", cx));
+        let search_events = vec![cx.subscribe(&search_input, |_, _, event, cx| {
+            if matches!(event, ComposerInputEvent::Edited) {
+                cx.notify();
+            }
+        })];
         let mut page = Self {
             state,
             agents: None,
@@ -3952,6 +2365,15 @@ impl AgentsPage {
             status_draft: None,
             reports_draft: None,
             reports_open: false,
+            profile_editing: false,
+            profile_details_open: false,
+            adapt_panel: None,
+            adapt_sessions: Default::default(),
+            adapt_events: Vec::new(),
+            capabilities_panel: None,
+            capabilities_event: None,
+            editor_base: None,
+            removal_open: false,
             saving: false,
             save_notice: None,
             save_error: None,
@@ -3959,6 +2381,12 @@ impl AgentsPage {
             creating: false,
             name_input,
             delete_armed: false,
+            search_input,
+            filter: None,
+            reporting_view: false,
+            work_panel: None,
+            work_panel_event: None,
+            _search_events: search_events,
         };
         page.load(cx);
         page
@@ -3980,6 +2408,32 @@ impl AgentsPage {
             self.selected = None;
             return;
         };
+        self.editor_base = Some(agent.clone());
+        self.removal_open = false;
+        self.adapt_panel = None;
+        let capability_state = self.state.clone();
+        let capability_agent = agent.clone();
+        let capabilities = cx.new(|cx| {
+            agent_capabilities::AgentCapabilitiesPanel::new(capability_state, capability_agent, cx)
+        });
+        self.capabilities_event = Some(cx.subscribe(&capabilities, |page, _, event, cx| {
+            let agent_capabilities::AgentCapabilitiesEvent::Updated(updated) = event;
+            if let Some(roster) = &mut page.agents {
+                if let Some(slot) = roster.agents.iter_mut().find(|slot| {
+                    slot.agent_id == updated.agent_id && slot.company_id == updated.company_id
+                }) {
+                    *slot = updated.clone();
+                }
+            }
+            cx.notify();
+        }));
+        self.capabilities_panel = Some(capabilities);
+        let state = self.state.clone();
+        let panel = cx.new(|cx| agent_work::AgentWorkPanel::new(state, agent.agent_id.clone(), cx));
+        self.work_panel_event = Some(cx.subscribe(&panel, |_, _, event: &AgentWorkEvent, cx| {
+            cx.emit(event.clone());
+        }));
+        self.work_panel = Some(panel);
         self.title_input.update(cx, |input, cx| {
             input.set_text(agent.title.clone().unwrap_or_default(), cx)
         });
@@ -3998,6 +2452,8 @@ impl AgentsPage {
         self.status_draft = None;
         self.reports_draft = None;
         self.reports_open = false;
+        self.profile_editing = false;
+        self.profile_details_open = false;
         self.save_notice = None;
         self.save_error = None;
         self.creating = false;
@@ -4005,8 +2461,50 @@ impl AgentsPage {
         cx.notify();
     }
 
+    fn open_adaptation(&mut self, cx: &mut Context<Self>) {
+        let Some(agent) = self.selected_agent() else {
+            return;
+        };
+        self.open_builder(Some(agent.agent_id), cx);
+    }
+
+    fn open_builder(&mut self, agent_id: Option<String>, cx: &mut Context<Self>) {
+        let key = agent_id.clone().unwrap_or_else(|| "new-agent".into());
+        if let Some(panel) = self.adapt_sessions.get(&key) {
+            self.adapt_panel = Some(panel.clone());
+        } else {
+            let state = self.state.clone();
+            let panel = cx.new(|cx| agent_builder::AgentBuilderPanel::new(state, agent_id, cx));
+            self.adapt_events
+                .push(cx.subscribe(&panel, |page, _, event, cx| {
+                    match event {
+                        agent_builder::AgentBuilderEvent::Applied(_id) => {
+                            page.save_notice = Some("Agent design saved.".into());
+                            page.load(cx);
+                        }
+                        agent_builder::AgentBuilderEvent::Connectors => {
+                            cx.emit(AgentWorkEvent::OpenConnectors)
+                        }
+                        agent_builder::AgentBuilderEvent::Close => page.close_editor(cx),
+                    }
+                    cx.notify();
+                }));
+            self.adapt_sessions.insert(key, panel.clone());
+            self.adapt_panel = Some(panel);
+        }
+        self.profile_editing = false;
+        cx.notify();
+    }
+
     fn close_editor(&mut self, cx: &mut Context<Self>) {
         self.selected = None;
+        self.adapt_panel = None;
+        self.capabilities_panel = None;
+        self.capabilities_event = None;
+        self.editor_base = None;
+        self.removal_open = false;
+        self.work_panel = None;
+        self.work_panel_event = None;
         self.reports_open = false;
         self.save_notice = None;
         self.save_error = None;
@@ -4017,17 +2515,8 @@ impl AgentsPage {
 
     fn open_create(&mut self, cx: &mut Context<Self>) {
         self.selected = None;
-        self.creating = true;
-        self.delete_armed = false;
-        self.save_notice = None;
-        self.save_error = None;
-        self.name_input
-            .update(cx, |input, cx| input.set_text("", cx));
-        self.title_input
-            .update(cx, |input, cx| input.set_text("", cx));
-        self.briefing_input
-            .update(cx, |input, cx| input.set_text("", cx));
-        cx.notify();
+        self.creating = false;
+        self.open_builder(None, cx);
     }
 
     fn apply_preset(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -4230,7 +2719,11 @@ impl AgentsPage {
         if self.saving {
             return;
         }
-        let Some(agent) = self.selected_agent() else {
+        let Some(agent) = self
+            .editor_base
+            .clone()
+            .filter(|agent| self.selected.as_deref() == Some(agent.agent_id.as_str()))
+        else {
             return;
         };
         let params = match self.pending_patch(&agent, cx) {
@@ -4258,19 +2751,31 @@ impl AgentsPage {
         self.save_notice = None;
         cx.notify();
         self.save_task = Some(cx.spawn(async move |this, cx| {
-            let reply = engine
-                .client()
-                .call(
-                    methods::PATCH_COMPANY_AGENT,
-                    serde_json::Value::Object(params),
-                )
-                .await;
+            let selected_id = agent.agent_id.clone();
+            let reply = async {
+                let value = engine.client().call(methods::READ_COMPANY_AGENTS, serde_json::json!({})).await
+                    .map_err(|_| "Could not refresh this agent. Your edits are still here.".to_owned())?;
+                let current: CompanyAgentsProjection = serde_json::from_value(value)
+                    .map_err(|_| "Could not verify this agent. Your edits are still here.".to_owned())?;
+                let current = current.agents.into_iter().find(|current| current.agent_id == agent.agent_id && current.company_id == agent.company_id)
+                    .ok_or("This agent is no longer available in the company.")?;
+                if (params.contains_key("title") && current.title != agent.title)
+                    || (params.contains_key("briefing") && current.briefing != agent.briefing)
+                    || (params.contains_key("status") && current.status != agent.status)
+                    || (params.contains_key("reportsTo") && current.reports_to != agent.reports_to)
+                    || (params.contains_key("budgetMonthlyCents") && current.budget_monthly_cents != agent.budget_monthly_cents) {
+                    return Err("Settings changed elsewhere. Copy your edits, then reopen the agent before saving.".to_owned());
+                }
+                let value = engine.client().call(methods::PATCH_COMPANY_AGENT, serde_json::Value::Object(params)).await
+                    .map_err(|_| "The save could not be confirmed. Refresh the profile before retrying.".to_owned())?;
+                let updated: CompanyAgentProjection = serde_json::from_value(value)
+                    .map_err(|_| "The save response could not be verified. Refresh the profile before retrying.".to_owned())?;
+                if updated.agent_id != agent.agent_id || updated.company_id != agent.company_id { return Err("The response did not match this agent. Refresh before retrying.".to_owned()); }
+                Ok(updated)
+            }.await;
             this.update(cx, |page, cx| {
                 page.saving = false;
-                match reply.map_err(|error| error.to_string()).and_then(|value| {
-                    serde_json::from_value::<CompanyAgentProjection>(value)
-                        .map_err(|error| error.to_string())
-                }) {
+                match reply {
                     Ok(updated) => {
                         if let Some(roster) = page.agents.as_mut()
                             && let Some(slot) = roster
@@ -4278,16 +2783,19 @@ impl AgentsPage {
                                 .iter_mut()
                                 .find(|slot| slot.agent_id == updated.agent_id)
                         {
-                            *slot = updated;
+                            *slot = updated.clone();
                         }
-                        page.status_draft = None;
-                        page.reports_draft = None;
-                        page.save_notice = Some(
-                            "Saved — Company OS recorded a company_agent_updated receipt.".into(),
-                        );
+                        if page.selected.as_deref() == Some(selected_id.as_str()) {
+                            page.editor_base = Some(updated);
+                            page.status_draft = None;
+                            page.reports_draft = None;
+                            page.save_notice = Some("Changes saved.".into());
+                        }
                     }
                     Err(error) => {
-                        page.save_error = Some(SharedString::from(error));
+                        if page.selected.as_deref() == Some(selected_id.as_str()) {
+                            page.save_error = Some(SharedString::from(error));
+                        }
                     }
                 }
                 cx.notify();
@@ -4329,57 +2837,6 @@ impl AgentsPage {
         }));
     }
 
-    fn render_card(agent: &CompanyAgentProjection, cx: &mut Context<Self>) -> AnyElement {
-        let inactive = agent.status != "active";
-        let ink: gpui::Hsla = gpui::rgb(0x252525).into();
-        let muted: gpui::Hsla = gpui::rgb(0x5d5d59).into();
-        let name = gallery_display_name(&agent.name);
-        let persona = agent
-            .briefing
-            .as_deref()
-            .and_then(briefing_one_liner)
-            .or_else(|| gallery_preset(&agent.name).map(|(_, _, briefing)| briefing.to_owned()))
-            .unwrap_or_else(|| "No briefing yet".to_owned());
-        let agent_id = agent.agent_id.clone();
-        div()
-            .id(SharedString::from(format!(
-                "company-agent-{}",
-                agent.agent_id
-            )))
-            .w(px(GALLERY_CARD_WIDTH))
-            .h(px(GALLERY_CARD_HEIGHT))
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap(px(9.0))
-            .cursor_pointer()
-            .hover(|style| style.opacity(0.72))
-            .on_click(cx.listener(move |this, _, _, cx| this.select_agent(agent_id.clone(), cx)))
-            .when(inactive, |el| el.opacity(0.6))
-            .child(gallery_avatar_element(&agent.name, GALLERY_CARD_WIDTH))
-            .child(
-                div()
-                    .w_full()
-                    .px(px(2.0))
-                    .text_size(px(13.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(ink)
-                    .child(SharedString::from(name)),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .px(px(2.0))
-                    .max_h(px(52.0))
-                    .overflow_hidden()
-                    .line_height(px(16.0))
-                    .text_size(px(11.5))
-                    .text_color(muted)
-                    .child(SharedString::from(persona)),
-            )
-            .into_any_element()
-    }
-
     fn field_label(theme: &Theme, label: &str) -> AnyElement {
         div()
             .text_size(px(11.0))
@@ -4391,14 +2848,34 @@ impl AgentsPage {
 
     /// A visible field boundary around a composer input — bare inputs read as
     /// loose text on the glass background (user report from the first spin).
-    fn input_well(theme: &Theme, height: f32, input: Entity<ComposerInput>) -> AnyElement {
+    fn input_well(
+        theme: &Theme,
+        max_height: f32,
+        input: Entity<ComposerInput>,
+        cx: &mut gpui::App,
+    ) -> AnyElement {
+        // Grow from a compact field; reserve tall viewports for actual content.
+        input.update(cx, |input, _| {
+            input.set_max_content_height(max_height - 14.0)
+        });
+        let focus_input = input.clone();
         div()
-            .h(px(height))
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .min_h(px(max_height.min(40.0)))
             .rounded(px(8.0))
             .border_1()
             .border_color(theme.border)
-            .bg(crate::theme::wash(0.03))
-            .px(px(6.0))
+            .bg(theme.input_bg)
+            .px(px(8.0))
+            .py(px(6.0))
+            .overflow_hidden()
+            .cursor(gpui::CursorStyle::IBeam)
+            .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                let focus = gpui::Focusable::focus_handle(focus_input.read(cx), cx);
+                window.focus(&focus, cx);
+            })
             .child(input)
             .into_any_element()
     }
@@ -4408,278 +2885,11 @@ impl AgentsPage {
         agent: &CompanyAgentProjection,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = Theme::of(cx).clone();
-        let effective_status = self
-            .status_draft
-            .clone()
-            .unwrap_or_else(|| agent.status.clone());
-        let effective_manager = self
-            .reports_draft
-            .clone()
-            .unwrap_or_else(|| agent.reports_to.clone());
-        let roster: Vec<(String, String)> = self
-            .agents
-            .as_ref()
-            .map(|roster| {
-                roster
-                    .agents
-                    .iter()
-                    .filter(|candidate| candidate.agent_id != agent.agent_id)
-                    .map(|candidate| (candidate.agent_id.clone(), candidate.name.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let manager_label = effective_manager
-            .as_deref()
-            .map(|manager_id| {
-                roster
-                    .iter()
-                    .find(|(id, _)| id == manager_id)
-                    .map(|(_, name)| name.clone())
-                    .unwrap_or_else(|| manager_id.to_owned())
-            })
-            .unwrap_or_else(|| "No manager".to_owned());
-
-        let status_chip = |status: &'static str, cx: &mut Context<Self>| {
-            let active = effective_status == status;
-            div()
-                .id(SharedString::from(format!("agent-status-{status}")))
-                .px(px(10.0))
-                .py(px(5.0))
-                .rounded(px(7.0))
-                .text_size(px(11.0))
-                .cursor_pointer()
-                .bg(if active {
-                    theme.accent.opacity(0.18)
-                } else {
-                    theme.glass_hover()
-                })
-                .text_color(if active { theme.accent } else { theme.text })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.status_draft = Some(status.to_owned());
-                    cx.notify();
-                }))
-                .child(status)
-        };
-
-        let manager_options = self.reports_open.then(|| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .mt(px(4.0))
-                .p(px(4.0))
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(theme.border)
-                .child(
-                    div()
-                        .id("agent-manager-none")
-                        .px(px(8.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
-                        .text_size(px(11.0))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme.glass_hover()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.reports_draft = Some(None);
-                            this.reports_open = false;
-                            cx.notify();
-                        }))
-                        .child("No manager"),
-                )
-                .children(roster.iter().map(|(candidate_id, candidate_name)| {
-                    let candidate_id = candidate_id.clone();
-                    div()
-                        .id(SharedString::from(format!("agent-manager-{candidate_id}")))
-                        .px(px(8.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
-                        .text_size(px(11.0))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme.glass_hover()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.reports_draft = Some(Some(candidate_id.clone()));
-                            this.reports_open = false;
-                            cx.notify();
-                        }))
-                        .child(SharedString::from(candidate_name.clone()))
-                }))
-        });
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .max_w(px(640.0))
-            .child(
-                div()
-                    .id("company-agents-back")
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .cursor_pointer()
-                    .text_size(px(11.0))
-                    .text_color(theme.text_muted)
-                    .hover(|style| style.text_color(theme.text))
-                    .on_click(cx.listener(|this, _, _, cx| this.close_editor(cx)))
-                    .child("← All agents"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(avatar_element(&agent.name, 72.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(16.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.text)
-                                    .child(SharedString::from(agent.name.clone())),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_muted)
-                                    .child(SharedString::from(format!(
-                                        "{} · {}",
-                                        agent.role,
-                                        agent
-                                            .adapter_type
-                                            .clone()
-                                            .unwrap_or_else(|| "no adapter".to_owned())
-                                    ))),
-                            ),
-                    ),
-            )
-            .child(Self::field_label(&theme, "Title"))
-            .child(Self::input_well(&theme, 36.0, self.title_input.clone()))
-            .child(Self::field_label(&theme, "Persona briefing"))
-            .child(Self::input_well(&theme, 180.0, self.briefing_input.clone()))
-            .child(Self::field_label(
-                &theme,
-                "Monthly budget (USD, empty = none)",
-            ))
-            .child(div().w(px(220.0)).child(Self::input_well(
-                &theme,
-                36.0,
-                self.budget_input.clone(),
-            )))
-            .child(Self::field_label(&theme, "Status"))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.0))
-                    .child(status_chip("active", cx))
-                    .child(status_chip("paused", cx)),
-            )
-            .child(Self::field_label(&theme, "Reports to"))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .id("agent-manager-toggle")
-                            .px(px(10.0))
-                            .py(px(7.0))
-                            .rounded(px(7.0))
-                            .w(px(220.0))
-                            .bg(theme.glass_hover())
-                            .cursor_pointer()
-                            .text_size(px(11.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reports_open = !this.reports_open;
-                                cx.notify();
-                            }))
-                            .child(SharedString::from(manager_label)),
-                    )
-                    .when_some(manager_options, |el, options| el.child(options)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .id("company-agent-save")
-                            .px(px(12.0))
-                            .py(px(7.0))
-                            .rounded(px(7.0))
-                            .bg(theme.accent.opacity(0.18))
-                            .text_color(theme.accent)
-                            .cursor_pointer()
-                            .text_size(px(11.0))
-                            .on_click(cx.listener(|this, _, _, cx| this.save(cx)))
-                            .child(if self.saving {
-                                "Saving…"
-                            } else {
-                                "Save governed edit"
-                            }),
-                    )
-                    .when_some(self.save_notice.clone(), |el, notice| {
-                        el.child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(theme.success)
-                                .child(notice),
-                        )
-                    })
-                    .when_some(self.save_error.clone(), |el, error| {
-                        el.child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(theme.danger)
-                                .child(error),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .mt(px(10.0))
-                    .pt(px(12.0))
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .id("company-agent-delete")
-                            .px(px(12.0))
-                            .py(px(7.0))
-                            .rounded(px(7.0))
-                            .bg(theme
-                                .danger
-                                .opacity(if self.delete_armed { 0.3 } else { 0.12 }))
-                            .text_color(theme.danger)
-                            .cursor_pointer()
-                            .text_size(px(11.0))
-                            .on_click(cx.listener(|this, _, _, cx| this.delete(cx)))
-                            .child(if self.delete_armed {
-                                "Click again to delete permanently"
-                            } else {
-                                "Delete agent"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(theme.text_faint)
-                            .child(
-                                "Deleting crosses the governed route; the last active owner or \
-                                 admin is refused.",
-                            ),
-                    ),
-            )
-            .into_any_element()
+        if self.profile_editing {
+            self.render_agent_settings(agent, cx)
+        } else {
+            self.render_profile(agent, cx)
+        }
     }
 
     fn render_create(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -4688,7 +2898,11 @@ impl AgentsPage {
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .max_w(px(640.0))
+            .max_w(px(740.0))
+            .p(px(24.0))
+            .rounded(px(12.0))
+            .bg(theme.surface_card)
+            .text_color(theme.text)
             .child(
                 div()
                     .id("company-agents-create-back")
@@ -4757,11 +2971,17 @@ impl AgentsPage {
                 &theme,
                 36.0,
                 self.name_input.clone(),
+                cx,
             )))
             .child(Self::field_label(&theme, "Title"))
-            .child(Self::input_well(&theme, 36.0, self.title_input.clone()))
-            .child(Self::field_label(&theme, "Persona briefing"))
-            .child(Self::input_well(&theme, 180.0, self.briefing_input.clone()))
+            .child(Self::input_well(&theme, 36.0, self.title_input.clone(), cx))
+            .child(Self::field_label(&theme, "Responsibilities & instructions"))
+            .child(Self::input_well(
+                &theme,
+                180.0,
+                self.briefing_input.clone(),
+                cx,
+            ))
             .child(
                 div()
                     .flex()
@@ -4781,7 +3001,7 @@ impl AgentsPage {
                             .child(if self.saving {
                                 "Creating…"
                             } else {
-                                "Create governed agent"
+                                "Create agent"
                             }),
                     )
                     .when_some(self.save_error.clone(), |el, error| {
@@ -4797,93 +3017,7 @@ impl AgentsPage {
     }
 }
 
-impl Render for AgentsPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(cx).clone();
-        let editing = self.selected_agent();
-        let body: AnyElement = if self.creating {
-            self.render_create(cx)
-        } else if let Some(agent) = editing.as_ref() {
-            self.render_editor(agent, cx)
-        } else {
-            match (&self.agents, &self.error) {
-                (Some(roster), _) => {
-                    let cards = gallery_agents(roster);
-                    let paper: gpui::Hsla = gpui::rgb(0xffffff).into();
-                    let ink: gpui::Hsla = gpui::rgb(0x252525).into();
-                    let plus_card = div()
-                        .id("company-agent-new")
-                        .w(px(GALLERY_CARD_WIDTH))
-                        .h(px(GALLERY_CARD_HEIGHT))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|style| style.bg(paper.opacity(0.92)))
-                        .on_click(cx.listener(|this, _, _, cx| this.open_create(cx)))
-                        .child(
-                            div()
-                                .text_size(px(25.0))
-                                .font_weight(gpui::FontWeight::LIGHT)
-                                .text_color(ink)
-                                .child("+"),
-                        );
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(18.0))
-                        .when_some(self.save_notice.clone(), |el, notice| {
-                            el.child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.success)
-                                    .child(notice),
-                            )
-                        })
-                        .when_some(self.save_error.clone(), |el, error| {
-                            el.child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.danger)
-                                    .child(error),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_x(px(28.0))
-                                .gap_y(px(38.0))
-                                .child(plus_card)
-                                .children(cards.iter().map(|agent| Self::render_card(agent, cx))),
-                        )
-                        .into_any_element()
-                }
-                (None, Some(error)) => div()
-                    .text_size(px(12.0))
-                    .text_color(theme.danger)
-                    .child(error.clone())
-                    .into_any_element(),
-                (None, None) => div()
-                    .text_size(px(12.0))
-                    .text_color(theme.text_faint)
-                    .child("Loading the workforce roster…")
-                    .into_any_element(),
-            }
-        };
-        let gallery_mode = !self.creating && editing.is_none();
-        let paper: gpui::Hsla = gpui::rgb(0xffffff).into();
-        div()
-            .id("company-os-agents")
-            .size_full()
-            .overflow_y_scroll()
-            .when(gallery_mode, |el| el.bg(paper))
-            .pt(px(Theme::TITLEBAR_HEIGHT + 18.0))
-            .pb(px(40.0))
-            .px(px(48.0))
-            .child(div().max_w(px(1040.0)).mx_auto().child(body))
-    }
-}
+mod workforce;
 
 #[derive(Clone)]
 struct EvidenceDocument {
@@ -5451,9 +3585,10 @@ mod tests {
 
     use super::{
         CompanyConnectorAccountProjection, CompanyConnectorProjection, EvidenceDocument, agent_hue,
-        agent_initials, briefing_one_liner, connector_account_needs_attention, connector_formats,
-        connector_matches_query, format_budget_dollars, format_bytes, is_external_url,
-        markdown_source, native_file_url, parse_budget_dollars, read_local_workspace_document,
+        agent_initials, briefing_one_liner, connector_account_needs_attention,
+        connector_brand_icon, connector_formats, connector_matches_query, executor_connector_spec,
+        format_budget_dollars, format_bytes, is_external_url, markdown_source, native_file_url,
+        parse_budget_dollars, read_local_workspace_document,
         read_local_workspace_document_after_error, resolve_workspace_link, source_location,
         user_facing_title,
     };
@@ -5562,11 +3697,13 @@ mod tests {
             provider_key: "github".into(),
             auth_mode: "bearer".into(),
             native_runtime: runtime.into(),
+            executor_namespace: None,
             notes: "Code hosting, pull requests, and issues.".into(),
             trigger_kinds: vec!["webhook".into()],
             configured_connectors: 1,
             linked_accounts: 1,
             catalog_tools: 12,
+            native_tool_count: 0,
         }
     }
 
@@ -5591,6 +3728,76 @@ mod tests {
         );
         assert_eq!(connector_formats(&connector("provider_api")), vec!["API"]);
         assert_eq!(connector_formats(&connector("custom")), vec!["TOOL"]);
+    }
+
+    #[test]
+    fn connector_brand_marks_follow_provider_identity_with_fallback() {
+        let mut github = connector("native_or_mcp");
+        assert_eq!(connector_brand_icon(&github), crate::icons::GITHUB_MARK);
+        github.key = "google_ads".into();
+        github.provider_key = "google_ads".into();
+        assert_eq!(connector_brand_icon(&github), crate::icons::GOOGLE_ADS_MARK);
+        github.key = "custom".into();
+        github.provider_key = "vendor".into();
+        assert_eq!(connector_brand_icon(&github), crate::icons::CONNECTOR_MARK);
+    }
+
+    #[test]
+    fn executor_connect_mapping_is_oauth_only_and_provider_scoped() {
+        let mut google_drive = connector("executor_mcp");
+        google_drive.key = "google_drive".into();
+        google_drive.provider_key = "google_drive".into();
+        google_drive.auth_mode = "oauth2".into();
+        google_drive.executor_namespace = Some("google_drive".into());
+        assert_eq!(
+            executor_connector_spec(&google_drive)
+                .map(|spec| (spec.integration_slug, spec.tool_namespace)),
+            Some(("google_drive".into(), "google_drive".into()))
+        );
+
+        let mut microsoft = google_drive.clone();
+        microsoft.key = "microsoft_graph".into();
+        microsoft.provider_key = "microsoft_graph".into();
+        microsoft.executor_namespace = Some("microsoft_mail".into());
+        assert_eq!(
+            executor_connector_spec(&microsoft)
+                .map(|spec| (spec.integration_slug, spec.tool_namespace)),
+            Some(("microsoft_mail".into(), "microsoft_mail".into()))
+        );
+
+        let mut gmail = google_drive.clone();
+        gmail.key = "gmail_business".into();
+        gmail.provider_key = "gmail".into();
+        gmail.executor_namespace = Some("google_gmail".into());
+        assert_eq!(
+            executor_connector_spec(&gmail)
+                .map(|spec| (spec.integration_slug, spec.tool_namespace)),
+            Some(("google_gmail".into(), "google_gmail".into()))
+        );
+
+        let mut youtube = google_drive.clone();
+        youtube.key = "youtube".into();
+        youtube.provider_key = "youtube".into();
+        youtube.executor_namespace = Some("google_youtube_data".into());
+        assert_eq!(
+            executor_connector_spec(&youtube)
+                .map(|spec| (spec.integration_slug, spec.tool_namespace)),
+            Some(("google_youtube_data".into(), "google_youtube_data".into()))
+        );
+
+        microsoft.auth_mode = "bearer".into();
+        assert!(executor_connector_spec(&microsoft).is_none());
+    }
+
+    #[test]
+    fn connection_handoff_url_is_provider_scoped_without_credentials() {
+        assert_eq!(
+            super::company_console_connection_url_for_base(
+                "http://127.0.0.1:3050/",
+                "github/primary"
+            ),
+            "http://127.0.0.1:3050/workspace/credentials?tab=integrations&connector=github%2Fprimary"
+        );
     }
 
     #[test]

@@ -1,8 +1,9 @@
-//! Company OS Desktop — headed by default; `company-os-desktop headless` runs the engine alone. Both start
-//! local-only without credentials. `zeron login` and `zeron logout` select the
-//! profile used by the next engine start without mutating a live runtime.
+//! Company OS Desktop — headed by default; `company-os-desktop headless` runs
+//! the engine alone. Models and harnesses are adapters behind Company OS
+//! authority; no customer launch mode enables direct provider execution.
 
 mod auth_cli;
+mod computer_control_cli;
 mod daemon;
 mod update_cli;
 
@@ -20,6 +21,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Ask macOS for computer-control permissions for the installed app.
+    ComputerControlPermissions,
     /// Run the engine without a UI (local-only unless a saved session enables sync).
     Headless,
     /// Sign in and enable sync on the next engine start.
@@ -31,7 +34,7 @@ enum Command {
     /// Live sync introspection from the running engine: per-room connection
     /// state, last pushed-frame/ack ages, rejoin/probe/resync counters.
     Sync,
-    /// Manage `zeron headless` as a background service (launchd / systemd --user).
+    /// Manage `company-os-desktop headless` as a background service.
     Daemon {
         #[command(subcommand)]
         command: DaemonCommand,
@@ -145,6 +148,10 @@ fn main() -> anyhow::Result<()> {
     }
 
     match cli.command {
+        Some(Command::ComputerControlPermissions) => {
+            let runtime = tokio::runtime::Runtime::new()?;
+            runtime.block_on(computer_control_cli::request_permissions())
+        }
         Some(Command::Headless) => {
             let runtime = tokio::runtime::Runtime::new()?;
             runtime.block_on(async {
@@ -182,6 +189,9 @@ fn main() -> anyhow::Result<()> {
         },
         None => {
             let company_os_stack = CompanyOsStack::start().map(std::sync::Arc::new);
+            if let Some(stack) = company_os_stack.as_ref() {
+                stack.wait_for_readiness()?;
+            }
             let company_os_quit_hook = company_os_stack.as_ref().map(|stack| {
                 let stack = std::sync::Arc::clone(stack);
                 std::sync::Arc::new(move || stack.shutdown()) as zeron_ui::AppQuitHook
@@ -244,17 +254,16 @@ fn engine_config_from_env() -> zeron_engine::EngineConfig {
 fn harness_from_env() -> zeron_engine::HarnessId {
     let selected =
         std::env::var("COMPANY_OS_DESKTOP_HARNESS").or_else(|_| std::env::var("ZERON_HARNESS"));
-    match selected.as_deref().map(str::trim) {
-        Ok("company-os") => zeron_engine::HarnessId::CompanyOs,
-        Ok("mock") => zeron_engine::HarnessId::Mock,
-        Ok("codex") => zeron_engine::HarnessId::Codex,
-        Ok("cursor") => zeron_engine::HarnessId::Cursor,
-        Ok("grok") => zeron_engine::HarnessId::Grok,
-        Ok("hermes") => zeron_engine::HarnessId::Hermes,
-        Ok("pi") => zeron_engine::HarnessId::Pi,
-        Ok("omp") => zeron_engine::HarnessId::Omp,
-        Ok("open-router") | Ok("openrouter") => zeron_engine::HarnessId::OpenRouter,
-        Ok("local") | Ok("ollama") | Ok("lm-studio") => zeron_engine::HarnessId::Local,
+    harness_from_selection(selected.as_deref().ok())
+}
+
+fn harness_from_selection(selected: Option<&str>) -> zeron_engine::HarnessId {
+    match selected.map(str::trim) {
+        Some("claude") | Some("claude-code") => zeron_engine::HarnessId::ClaudeCode,
+        Some("codex") => zeron_engine::HarnessId::Codex,
+        Some("pi") => zeron_engine::HarnessId::Pi,
+        Some("omp") => zeron_engine::HarnessId::Omp,
+        Some("open-router") | Some("openrouter") => zeron_engine::HarnessId::OpenRouter,
         _ => zeron_engine::HarnessId::CompanyOs,
     }
 }
@@ -278,6 +287,9 @@ struct CompanyOsStack {
 
 impl CompanyOsStack {
     fn start() -> Option<Self> {
+        // Readiness probes may target an already-running managed API even
+        // when this desktop instance is configured not to own autostart.
+        seed_company_os_runtime_target();
         if std::env::var(COMPANY_OS_AUTOSTART_ENV)
             .ok()
             .is_some_and(|value| {
@@ -365,6 +377,96 @@ impl CompanyOsStack {
         }
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    /// The launcher owns the API health gate. Do not construct the customer
+    /// window until it has confirmed readiness; otherwise the first projections
+    /// race port 3847 and render raw transport errors while the managed runtime
+    /// is still starting. The launcher remains alive as the supervisor.
+    fn wait_for_readiness(&self) -> std::io::Result<()> {
+        use std::net::ToSocketAddrs as _;
+
+        let api_base = std::env::var("HSM_COMPANY_API_BASE")
+            .or_else(|_| std::env::var("HSM_CONSOLE_URL"))
+            .unwrap_or_else(|_| "http://127.0.0.1:3847".to_owned());
+        let authority = api_base
+            .strip_prefix("http://")
+            .and_then(|value| value.split('/').next())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("unsupported local Company OS API URL: {api_base}"),
+                )
+            })?;
+        let health_addr = authority
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| std::io::Error::other("Company OS API address did not resolve"))?;
+        let wait_secs = company_os_wait_secs_value(std::env::var_os(COMPANY_OS_WAIT_SECS_ENV))
+            .to_string_lossy()
+            .parse::<u64>()
+            .unwrap_or(600);
+        self.wait_for_readiness_at(health_addr, std::time::Duration::from_secs(wait_secs))
+    }
+
+    fn wait_for_readiness_at(
+        &self,
+        health_addr: std::net::SocketAddr,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<()> {
+        use std::io::{Read as _, Write as _};
+
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            {
+                let mut slot = self
+                    .child
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(child) = slot.as_mut() else {
+                    return Err(std::io::Error::other(
+                        "Company OS launcher readiness was already consumed",
+                    ));
+                };
+                if let Some(status) = child.try_wait()?.filter(|status| !status.success()) {
+                    return Err(std::io::Error::other(format!(
+                        "Company OS launcher exited before readiness with {status}"
+                    )));
+                }
+            }
+
+            if let Ok(mut stream) = std::net::TcpStream::connect_timeout(
+                &health_addr,
+                std::time::Duration::from_millis(500),
+            ) {
+                let io_timeout = Some(std::time::Duration::from_secs(1));
+                let _ = stream.set_read_timeout(io_timeout);
+                let _ = stream.set_write_timeout(io_timeout);
+                let request = format!(
+                    "GET /api/company/health HTTP/1.1\r\nHost: {health_addr}\r\nConnection: close\r\n\r\n"
+                );
+                if stream.write_all(request.as_bytes()).is_ok() {
+                    let mut response = [0_u8; 64];
+                    if let Ok(read) = stream.read(&mut response) {
+                        let status = &response[..read];
+                        if status.starts_with(b"HTTP/1.1 200")
+                            || status.starts_with(b"HTTP/1.0 200")
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+
+            if std::time::Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("Company OS API did not become healthy at {health_addr}"),
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 
     #[cfg(test)]
@@ -555,6 +657,28 @@ fn seed_company_os_home(root: &std::path::Path) {
         unsafe {
             std::env::set_var("HSMII_HOME", root);
         }
+    }
+}
+
+/// Readiness probes run from the headed desktop process, not from the
+/// launcher child. Keep them on the same verified Cargo target as the managed
+/// Company OS API so a cold installed start does not rebuild the command
+/// runner in the repository target (or race the picker timeout). An explicit
+/// operator target remains authoritative for source/development launches.
+fn seed_company_os_runtime_target() {
+    if std::env::var_os("CARGO_TARGET_DIR").is_some() {
+        return;
+    }
+    let Some(target_dir) = company_os_runtime_target_value(
+        None,
+        &dirs_data_dir(),
+        bundled_company_os_root().is_some(),
+    ) else {
+        return;
+    };
+    // SAFETY: called from main before `run_app` starts UI/runtime threads.
+    unsafe {
+        std::env::set_var("CARGO_TARGET_DIR", target_dir);
     }
 }
 
@@ -791,9 +915,30 @@ mod company_os_launcher_tests {
         CompanyOsStack, apply_company_os_launcher_environment, company_os_allow_degraded_value,
         company_os_auto_migrate_value, company_os_rtk_binary_value, company_os_rtk_mode_value,
         company_os_rtk_recall_db_value, company_os_runtime_target_value,
-        company_os_skip_build_value,
-        company_os_wait_secs_value, compiled_company_os_root, root_has_launcher,
+        company_os_skip_build_value, company_os_wait_secs_value, compiled_company_os_root,
+        harness_from_selection, root_has_launcher,
     };
+
+    #[test]
+    fn customer_harness_selection_accepts_only_company_os_broker_adapters() {
+        for (selection, expected) in [
+            (Some("company-os"), zeron_engine::HarnessId::CompanyOs),
+            (Some("claude-code"), zeron_engine::HarnessId::ClaudeCode),
+            (Some("codex"), zeron_engine::HarnessId::Codex),
+            (Some("pi"), zeron_engine::HarnessId::Pi),
+            (Some("omp"), zeron_engine::HarnessId::Omp),
+            (Some("openrouter"), zeron_engine::HarnessId::OpenRouter),
+        ] {
+            assert_eq!(harness_from_selection(selection), expected);
+        }
+        for forbidden in ["mock", "cursor", "grok", "hermes", "local", "ollama"] {
+            assert_eq!(
+                harness_from_selection(Some(forbidden)),
+                zeron_engine::HarnessId::CompanyOs,
+                "{forbidden} must not bypass Company OS"
+            );
+        }
+    }
 
     #[test]
     fn desktop_defaults_to_api_only_startup_without_overriding_explicit_strictness() {
@@ -948,6 +1093,52 @@ mod company_os_launcher_tests {
 
         let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
         assert!(!alive, "managed launcher survived explicit app quit");
+    }
+
+    #[test]
+    fn launcher_readiness_blocks_the_window_until_health_is_ready() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("health listener");
+        let health_addr = listener.local_addr().expect("health address");
+        let server = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let (mut stream, _) = listener.accept().expect("health probe");
+            let mut request = [0_u8; 512];
+            let _ = stream.read(&mut request).expect("health request");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .expect("health response");
+        });
+        let child = std::process::Command::new("/bin/bash")
+            .arg("-c")
+            .arg("sleep 5")
+            .spawn()
+            .expect("readiness launcher fixture");
+        let stack = CompanyOsStack::from_child_for_test(child);
+        let started = std::time::Instant::now();
+
+        stack
+            .wait_for_readiness_at(health_addr, std::time::Duration::from_secs(2))
+            .expect("readiness health wait");
+
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(100),
+            "window readiness returned before the health endpoint was ready"
+        );
+        let launcher_still_running = stack
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+        assert!(
+            launcher_still_running,
+            "readiness must not wait for the supervisor to exit"
+        );
+
+        stack.shutdown();
+        server.join().expect("health server");
     }
 }
 

@@ -1272,6 +1272,7 @@ async fn drive_run(
     const SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
     let mut idle_since: Option<tokio::time::Instant> = None;
     let steerable = harness.supports_steering();
+    let authoritative_prompt_end = harness.authoritative_prompt_end();
     // TURN-QUIESCE WATCHDOG (2026-08-12 stuck-Working incident): a harness
     // that loses a turn's Done — the adapter never settles `session/prompt`
     // even though the agent finished — strands Working forever: the live
@@ -1424,6 +1425,7 @@ async fn drive_run(
                 }
                 last_stream_activity + window
             }), if quiesce_after.is_some()
+                && (self_continued_turn || !authoritative_prompt_end)
                 && idle_since.is_none()
                 && !interrupted
                 && steerable

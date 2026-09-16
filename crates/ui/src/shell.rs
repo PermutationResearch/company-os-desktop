@@ -30,7 +30,7 @@ use zeron_rpc::methods;
 use crate::changes::{Changes, ChangesEvent};
 use crate::company::{
     CompanyEvidenceEvent, CompanyEvidencePage, CompanyHomeEvent, CompanyHomePage, ConnectorsPage,
-    SkillsPage,
+    LessonsPage, SkillsPage,
 };
 use crate::composer::{Composer, ComposerEvent, ComposerInput, ComposerInputEvent};
 use crate::icons::{self, icon};
@@ -61,6 +61,7 @@ use crate::theme::Theme;
 use crate::transcript::{self, Transcript};
 use crate::workflow_story::WorkflowStoryPage;
 
+mod chat_background;
 mod spaces;
 mod tabs;
 
@@ -228,6 +229,8 @@ impl SettingsSection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
     Home,
+    /// Repeated enacted human choices, with their recorded decision context.
+    Lessons,
     /// Provider-neutral Company OS workflow graph, replay, and decisions.
     Workflows,
     /// The Company OS workforce gallery (read-only roster projection).
@@ -308,6 +311,7 @@ impl SessionPanels {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavEntry {
     Home,
+    Lessons,
     Workflows,
     /// The Company OS workforce gallery.
     Agents,
@@ -424,12 +428,10 @@ pub fn resort_offsets(
     offsets
 }
 
-/// Estimated sidebar row height for the resort diff (title line 17px inside
-/// 6px vertical padding + the location subline's 14px line + 2px gap — Active
-/// rows always carry the folder · device subline).
-/// Session row height (FLIP estimate): space line + title + meta line
-/// (harness mark, plus branch for worktrees).
-const CHAT_ROW_HEIGHT: f32 = 61.0;
+/// A 20px conversation title plus 6px top/bottom padding. The selected row
+/// discloses a 14px context line with 6px of separation.
+const CHAT_ROW_HEIGHT: f32 = 32.0;
+const SELECTED_CHAT_ROW_HEIGHT: f32 = 52.0;
 /// Flex gap between sidebar list items.
 const SIDEBAR_LIST_GAP: f32 = 2.0;
 
@@ -943,10 +945,14 @@ pub struct Shell {
     /// Native Company OS home projection; constructed lazily so local-only
     /// chat use pays no HTTP/RPC cost until the home is opened.
     company_home: Option<Entity<CompanyHomePage>>,
+    /// Read-only recurring-choice view. Recreated on each visit so it
+    /// refetches the current governed decision projection.
+    company_lessons: Option<Entity<LessonsPage>>,
     /// Provider-neutral workflow graph/replay/decision surface.
     company_workflows: Option<Entity<WorkflowStoryPage>>,
     /// The workforce gallery page; rebuilt on each visit so it refetches.
     company_agents: Option<Entity<crate::company::AgentsPage>>,
+    company_agents_sub: Option<Subscription>,
     /// Skill catalog and governed agent assignment surface.
     company_skills: Option<Entity<SkillsPage>>,
     /// Connector registry and governed linked-account identities.
@@ -1110,11 +1116,16 @@ impl Shell {
         // reply's space below it (notes-app parity).
         let composer_events = cx.subscribe(&composer, {
             let transcript = transcript.clone();
-            move |_this: &mut Shell, _, event: &ComposerEvent, cx| match event {
+            move |this: &mut Shell, _, event: &ComposerEvent, cx| match event {
+                ComposerEvent::OpenServices => this.open_company_connectors(cx),
                 ComposerEvent::Sent {
                     chat_id,
                     message_id,
                 } => {
+                    if matches!(this.route, Route::Home) {
+                        this.open_chat(chat_id.clone(), cx);
+                        this.nav.push(NavEntry::Chat(chat_id.clone()));
+                    }
                     transcript.update(cx, |t, cx| {
                         t.on_own_send(chat_id.clone(), message_id.clone(), cx)
                     });
@@ -1134,6 +1145,18 @@ impl Shell {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let alive = this.update(cx, |shell: &mut Shell, cx| {
+                    if let Some(chat_id) = crate::notify::take_activation() {
+                        let exists = shell
+                            .state
+                            .read(cx)
+                            .chats
+                            .iter()
+                            .any(|chat| chat.id == chat_id && !chat.archived);
+                        if exists {
+                            shell.open_chat(chat_id.clone(), cx);
+                            shell.nav.push(NavEntry::Chat(chat_id));
+                        }
+                    }
                     let live = {
                         let s = shell.state.read(cx);
                         s.selected_chat
@@ -1158,6 +1181,8 @@ impl Shell {
         // synthetic input can't reach them on headless compositors.
         let route = match std::env::var("ZERON_OPEN_ROUTE").ok().as_deref() {
             Some("home") | Some("company") => Route::Home,
+            Some("lessons") => Route::Lessons,
+            Some("chat") => Route::Chat,
             Some("workflows") => Route::Workflows,
             Some("agents") => Route::Agents,
             Some("skills") => Route::Skills,
@@ -1177,7 +1202,7 @@ impl Shell {
                 state.update(cx, |s, _| s.auto_selected = true);
                 Route::Chat
             }
-            _ => Route::Chat,
+            _ => Route::Home,
         };
         // More capture knobs of the same kind: `ZERON_OPEN_DIALOG=rename|delete`
         // opens that dialog for the first chat once chats land; `=model` pops
@@ -1195,6 +1220,7 @@ impl Shell {
         };
         let nav = NavHistory::new(match route {
             Route::Home => NavEntry::Home,
+            Route::Lessons => NavEntry::Lessons,
             Route::Workflows => NavEntry::Workflows,
             Route::Agents => NavEntry::Agents,
             Route::Skills => NavEntry::Skills,
@@ -1224,9 +1250,11 @@ impl Shell {
             right_tab_scroll: gpui::ScrollHandle::new(),
             route,
             company_home: None,
+            company_lessons: None,
             company_home_sub: None,
             company_workflows: None,
             company_agents: None,
+            company_agents_sub: None,
             company_skills: None,
             company_connectors: None,
             evidence: std::collections::HashMap::new(),
@@ -1413,7 +1441,7 @@ impl Shell {
             // Zeron; the sidebar dot carries the rest.
             let app_focused = cx.active_window().is_some();
             for (chat_id, status, send_pending, title) in sessions {
-                let prev = self.sound_prev.insert(chat_id, status);
+                let prev = self.sound_prev.insert(chat_id.clone(), status);
                 if let Some(prev) = prev
                     && let Some(sound) = crate::sound::sound_for_transition(prev, status)
                     && !(send_pending && sound == crate::sound::Sound::Done)
@@ -1429,7 +1457,7 @@ impl Shell {
                             crate::sound::Sound::Done => "Run finished",
                             crate::sound::Sound::Request => "Waiting on your input",
                         };
-                        crate::notify::post(&title, body);
+                        crate::notify::post(&title, body, &chat_id);
                     }
                 }
             }
@@ -1999,20 +2027,14 @@ impl Shell {
             cx.background_executor()
                 .timer(Duration::from_millis(SAVE_DEBOUNCE_MS))
                 .await;
-            // Re-stamp the appearance from the global before writing. The View
-            // menu changes it through `appearance::set_mode`, which never touches
-            // this shell's in-memory copy — without this, the next pane resize
-            // would quietly write the boot-time appearance back over the user's
-            // choice.
-            let Ok(snapshot) = this.update(cx, |shell, cx| {
-                shell.settings.appearance = crate::appearance::mode(cx);
-                shell.settings.clone()
-            }) else {
+            // The write merges the latest appearance/background from disk so
+            // even an already-queued layout snapshot cannot roll them back.
+            let Ok(snapshot) = this.update(cx, |shell, _| shell.settings.clone()) else {
                 return;
             };
             cx.background_executor()
                 .spawn(async move {
-                    if let Err(err) = snapshot.save(&dir) {
+                    if let Err(err) = snapshot.save_shell(&dir) {
                         tracing::warn!(error = %err, "failed to persist ui settings");
                     }
                 })
@@ -2099,6 +2121,10 @@ impl Shell {
 
     fn open_company_home(&mut self, cx: &mut Context<Self>) {
         self.route = Route::Home;
+        self.state
+            .update(cx, |state, cx| state.select_chat(None, cx));
+        self.composer
+            .update(cx, |composer, cx| composer.prepare_company_work(cx));
         self.nav.push(NavEntry::Home);
         self.session_preview = None;
         self.close_user_menu(cx);
@@ -2106,10 +2132,41 @@ impl Shell {
         cx.notify();
     }
 
+    fn company_return_destination(&self) -> Option<(usize, NavEntry)> {
+        self.nav.entries[..self.nav.index]
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, entry)| {
+                matches!(entry, NavEntry::Home | NavEntry::Chat(_))
+                    || (matches!(self.route, Route::Workflows) && matches!(entry, NavEntry::Agents))
+            })
+            .map(|(index, entry)| (index, entry.clone()))
+    }
+
+    fn return_to_company_work(&mut self, cx: &mut Context<Self>) {
+        if let Some((index, entry)) = self.company_return_destination() {
+            self.nav.index = index;
+            self.apply_nav(entry, cx);
+        }
+    }
+
     fn open_company_workflows(&mut self, cx: &mut Context<Self>) {
         self.company_workflows = None;
         self.route = Route::Workflows;
         self.nav.push(NavEntry::Workflows);
+        self.session_preview = None;
+        self.close_user_menu(cx);
+        self.close_chat_menu(cx);
+        cx.notify();
+    }
+
+    fn open_company_lessons(&mut self, cx: &mut Context<Self>) {
+        // Lessons are a current read-only projection, so revisit refetches it
+        // instead of presenting a stale local interpretation of past choices.
+        self.company_lessons = None;
+        self.route = Route::Lessons;
+        self.nav.push(NavEntry::Lessons);
         self.session_preview = None;
         self.close_user_menu(cx);
         self.close_chat_menu(cx);
@@ -2219,6 +2276,14 @@ impl Shell {
         match entry {
             NavEntry::Home => {
                 self.route = Route::Home;
+                self.state
+                    .update(cx, |state, cx| state.select_chat(None, cx));
+                self.composer
+                    .update(cx, |composer, cx| composer.prepare_company_work(cx));
+                self.session_preview = None;
+            }
+            NavEntry::Lessons => {
+                self.route = Route::Lessons;
                 self.session_preview = None;
             }
             NavEntry::Workflows => {
@@ -3140,7 +3205,19 @@ impl Shell {
                 self.titlebar_drag_region("company-header-titlebar", bar, cx)
                     .into_any_element()
             }
-            Route::Workflows | Route::Agents | Route::Skills | Route::Connectors => {
+            Route::Lessons
+            | Route::Workflows
+            | Route::Agents
+            | Route::Skills
+            | Route::Connectors => {
+                let return_label =
+                    self.company_return_destination()
+                        .map(|(_, entry)| match entry {
+                            NavEntry::Home => "Back to your request",
+                            NavEntry::Chat(id) if id.is_empty() => "Back to draft",
+                            NavEntry::Agents => "Back to agent",
+                            _ => "Back to conversation",
+                        });
                 let inner = div()
                     .size_full()
                     .flex()
@@ -3157,6 +3234,7 @@ impl Shell {
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(Theme::of(cx).text)
                             .child(match self.route {
+                                Route::Lessons => "Lessons",
                                 Route::Workflows => "Workflows",
                                 Route::Agents => "Agents",
                                 Route::Skills => "Skills",
@@ -3164,7 +3242,40 @@ impl Shell {
                                 _ => unreachable!(),
                             }),
                     )
-                    .child(div().flex_1());
+                    .child(div().flex_1())
+                    .when_some(return_label, |el, label| {
+                        el.child(
+                            div()
+                                .id("company-return-to-work")
+                                .role(gpui::Role::Button)
+                                .aria_label(label)
+                                .tab_index(0)
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .text_size(px(12.0))
+                                .text_color(Theme::of(cx).text_muted)
+                                .border_1()
+                                .border_color(Theme::of(cx).border)
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.return_to_company_work(cx)),
+                                )
+                                .on_key_down(cx.listener(
+                                    |this, event: &gpui::KeyDownEvent, _, cx| {
+                                        if matches!(
+                                            event.keystroke.key.as_str(),
+                                            "enter" | "space" | " "
+                                        ) {
+                                            cx.stop_propagation();
+                                            this.return_to_company_work(cx);
+                                        }
+                                    },
+                                ))
+                                .child(label),
+                        )
+                    });
                 let bar = div().h(px(Theme::TITLEBAR_HEIGHT)).flex_none().child(inner);
                 self.titlebar_drag_region("company-agents-titlebar", bar, cx)
                     .into_any_element()
@@ -3368,9 +3479,11 @@ impl Shell {
         let theme = Theme::of(cx).clone();
         let inner: AnyElement = match self.route {
             Route::Home => self.render_chat_sidebar(&theme, cx),
-            Route::Workflows | Route::Agents | Route::Skills | Route::Connectors => {
-                self.render_chat_sidebar(&theme, cx)
-            }
+            Route::Lessons
+            | Route::Workflows
+            | Route::Agents
+            | Route::Skills
+            | Route::Connectors => self.render_chat_sidebar(&theme, cx),
             Route::Settings(section) => self.render_settings_nav(section, &theme, cx),
             Route::Chat => self.render_chat_sidebar(&theme, cx),
         };
@@ -3650,7 +3763,6 @@ impl Shell {
         };
         let (hover, text) = (theme.glass_hover(), theme.text);
         let selected_wash = crate::theme::glass_selected_bg();
-        let subline = theme.text_muted.opacity(0.5);
         let select_id = id.clone();
         let menu_id = id.clone();
         // Hover fades over transition-colors (zeron session-row.tsx) — both
@@ -3709,84 +3821,43 @@ impl Shell {
                     cx.notify();
                 }),
             )
-            // Line 1: "project @ device", status word / time-ago right.
             .child(
                 div()
                     .w_full()
                     .flex()
-                    .flex_row()
                     .items_center()
-                    .gap(px(Theme::SPACE_SM))
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(11.0))
-                            .line_height(px(14.0))
-                            .text_color(subline)
-                            .child(space_name),
+                            .text_size(px(13.0))
+                            .line_height(px(20.0))
+                            .child(title),
                     )
-                    .child(div().text_color(subline).child(corner)),
+                    .child(div().text_color(theme.text_muted).child(corner)),
             )
-            // Line 2: the session title, flush left (t3code card line 2).
-            .child(
-                div()
-                    .w_full()
-                    .truncate()
-                    .text_size(px(13.0))
-                    .line_height(px(17.0))
-                    .child(title),
-            )
-            // Line 3 (always): harness brand mark; worktree sessions append
-            // the branch icon + name.
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .when_some(
-                        harness.map(crate::pickers::harness_brand_icon),
-                        |el, (path, tint)| {
-                            el.child(
-                                icon(path)
-                                    .size(px(11.0))
-                                    .flex_none()
-                                    .text_color(tint.unwrap_or(subline).opacity(0.8)),
-                            )
-                        },
-                    )
-                    .when_some(branch, |el, branch| {
-                        el.child(
-                            icon(icons::GIT_BRANCH)
-                                .size(px(11.0))
-                                .flex_none()
-                                .text_color(subline),
+            .when(selected, |el| {
+                el.child(
+                    div()
+                        .mt(px(4.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(11.0))
+                        .line_height(px(14.0))
+                        .text_color(theme.text_muted)
+                        .when_some(
+                            harness.map(crate::pickers::harness_brand_icon),
+                            |el, (path, _)| el.child(icon(path).size(px(11.0))),
                         )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.0))
-                                .line_height(px(14.0))
-                                .text_color(subline)
-                                .child(branch),
-                        )
-                    })
-                    // Working rows animate the spinner at the row's
-                    // bottom-right (the status word keeps its dot up top).
-                    .when(status == zeron_proto::ChatIndicator::Working, |el| {
-                        el.child(div().flex_1())
-                            .child(loaders::mini_gradient_spinner(
-                                format!("chat-working-{id}"),
-                                2.0,
-                                cx.entity_id(),
-                                cx,
-                            ))
-                    }),
-            )
+                        .child(div().min_w_0().truncate().child(space_name))
+                        .when_some(branch, |el, branch| {
+                            el.child(div().truncate().child(branch))
+                        }),
+                )
+            })
             .into_any_element()
     }
 
@@ -3893,12 +3964,61 @@ impl Shell {
         // The space filter lives ABOVE the scroll region (fixed) so its
         // dropdown can float without being clipped by the list's overflow.
         let filter_row = self.render_spaces_filter(theme, cx);
+        let company_name = self
+            .company_home
+            .as_ref()
+            .and_then(|home| home.read(cx).company_name())
+            .unwrap_or_else(|| "Company OS".into());
+        let company_identity = div()
+            .px(px(16.0))
+            .pt(px(14.0))
+            .pb(px(16.0))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .size(px(28.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(14.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("C"),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(company_name),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child("Company workspace"),
+                    ),
+            );
         let home_row = div()
             .id("company-os-home-nav")
+            .role(gpui::Role::Button)
+            .aria_label("Home")
+            .tab_index(0)
             .mx(px(Theme::SPACE_SM))
             .mt(px(Theme::SPACE_SM))
             .px(px(Theme::SPACE_SM))
-            .py(px(7.0))
+            .py(px(9.0))
             .rounded(px(8.0))
             .flex()
             .items_center()
@@ -3911,6 +4031,12 @@ impl Shell {
             })
             .hover(|style| style.bg(theme.glass_hover()))
             .on_click(cx.listener(|this, _, _, cx| this.open_company_home(cx)))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    cx.stop_propagation();
+                    this.open_company_home(cx);
+                }
+            }))
             .child(
                 icon(icons::GLOBAL)
                     .size(px(16.0))
@@ -3918,16 +4044,57 @@ impl Shell {
             )
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(13.0))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(theme.text)
-                    .child("Company OS home"),
+                    .child("Home"),
+            );
+        let lessons_row = div()
+            .id("company-os-lessons-nav")
+            .role(gpui::Role::Button)
+            .aria_label("Lessons")
+            .tab_index(0)
+            .mx(px(Theme::SPACE_SM))
+            .px(px(Theme::SPACE_SM))
+            .py(px(9.0))
+            .rounded(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .cursor_pointer()
+            .bg(if matches!(self.route, Route::Lessons) {
+                crate::theme::glass_selected_bg()
+            } else {
+                gpui::transparent_black()
+            })
+            .hover(|style| style.bg(theme.glass_hover()))
+            .on_click(cx.listener(|this, _, _, cx| this.open_company_lessons(cx)))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    cx.stop_propagation();
+                    this.open_company_lessons(cx);
+                }
+            }))
+            .child(
+                icon(icons::CHECKLIST)
+                    .size(px(16.0))
+                    .text_color(theme.text_muted),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child("Lessons"),
             );
         let workflows_row = div()
             .id("company-os-workflows-nav")
+            .role(gpui::Role::Button)
+            .aria_label("Workflows")
+            .tab_index(0)
             .mx(px(Theme::SPACE_SM))
             .px(px(Theme::SPACE_SM))
-            .py(px(7.0))
+            .py(px(9.0))
             .rounded(px(8.0))
             .flex()
             .items_center()
@@ -3940,23 +4107,32 @@ impl Shell {
             })
             .hover(|style| style.bg(theme.glass_hover()))
             .on_click(cx.listener(|this, _, _, cx| this.open_company_workflows(cx)))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    cx.stop_propagation();
+                    this.open_company_workflows(cx);
+                }
+            }))
             .child(
-                icon(icons::GIT_BRANCH)
+                icon(icons::CHECKLIST)
                     .size(px(16.0))
                     .text_color(theme.text_muted),
             )
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(13.0))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(theme.text)
                     .child("Workflows"),
             );
         let agents_row = div()
             .id("company-os-agents-nav")
+            .role(gpui::Role::Button)
+            .aria_label("Agents")
+            .tab_index(0)
             .mx(px(Theme::SPACE_SM))
             .px(px(Theme::SPACE_SM))
-            .py(px(7.0))
+            .py(px(9.0))
             .rounded(px(8.0))
             .flex()
             .items_center()
@@ -3969,6 +4145,12 @@ impl Shell {
             })
             .hover(|style| style.bg(theme.glass_hover()))
             .on_click(cx.listener(|this, _, _, cx| this.open_company_agents(cx)))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    cx.stop_propagation();
+                    this.open_company_agents(cx);
+                }
+            }))
             .child(
                 icon(icons::USERS_GROUP)
                     .size(px(16.0))
@@ -3976,16 +4158,19 @@ impl Shell {
             )
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(13.0))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(theme.text)
                     .child("Agents"),
             );
         let skills_row = div()
             .id("company-os-skills-nav")
+            .role(gpui::Role::Button)
+            .aria_label("Skills")
+            .tab_index(0)
             .mx(px(Theme::SPACE_SM))
             .px(px(Theme::SPACE_SM))
-            .py(px(7.0))
+            .py(px(9.0))
             .rounded(px(8.0))
             .flex()
             .items_center()
@@ -3998,6 +4183,12 @@ impl Shell {
             })
             .hover(|style| style.bg(theme.glass_hover()))
             .on_click(cx.listener(|this, _, _, cx| this.open_company_skills(cx)))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    cx.stop_propagation();
+                    this.open_company_skills(cx);
+                }
+            }))
             .child(
                 icon(icons::CHECKLIST)
                     .size(px(16.0))
@@ -4005,16 +4196,19 @@ impl Shell {
             )
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(13.0))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(theme.text)
                     .child("Skills"),
             );
         let connectors_row = div()
             .id("company-os-connectors-nav")
+            .role(gpui::Role::Button)
+            .aria_label("Connectors")
+            .tab_index(0)
             .mx(px(Theme::SPACE_SM))
             .px(px(Theme::SPACE_SM))
-            .py(px(7.0))
+            .py(px(9.0))
             .rounded(px(8.0))
             .flex()
             .items_center()
@@ -4027,6 +4221,12 @@ impl Shell {
             })
             .hover(|style| style.bg(theme.glass_hover()))
             .on_click(cx.listener(|this, _, _, cx| this.open_company_connectors(cx)))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    cx.stop_propagation();
+                    this.open_company_connectors(cx);
+                }
+            }))
             .child(
                 icon(icons::WIDGET)
                     .size(px(16.0))
@@ -4034,7 +4234,7 @@ impl Shell {
             )
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(13.0))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(theme.text)
                     .child("Connectors"),
@@ -4047,11 +4247,58 @@ impl Shell {
             .flex_col()
             // (No titlebar strip: the unified window titlebar spans the whole
             // window above this column.)
+            .child(company_identity)
             .child(home_row)
+            .child(lessons_row)
             .child(workflows_row)
             .child(agents_row)
-            .child(skills_row)
             .child(connectors_row)
+            .child(skills_row)
+            .child(
+                div()
+                    .mx(px(16.0))
+                    .mt(px(20.0))
+                    .mb(px(12.0))
+                    .border_t_1()
+                    .border_color(theme.border),
+            )
+            .child(
+                div()
+                    .px(px(16.0))
+                    .pb(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text_muted)
+                            .child("Conversations"),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-new-request")
+                            .role(gpui::Role::Button)
+                            .aria_label("New request")
+                            .tab_index(0)
+                            .size(px(24.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.element_hover))
+                            .on_click(cx.listener(|this, _, _, cx| this.open_company_home(cx)))
+                            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                                    cx.stop_propagation();
+                                    this.open_company_home(cx);
+                                }
+                            }))
+                            .child("+"),
+                    ),
+            )
             .child(filter_row)
             // The (filtered) Sessions list scrolls inside an EdgeFade scope —
             // a true per-glyph gradient at active overflow edges. Glass-safe
@@ -5340,7 +5587,9 @@ impl Shell {
         if matches!(self.route, Route::Home) {
             if self.company_home.is_none() {
                 let state = self.state.clone();
-                let page = cx.new(|cx| CompanyHomePage::new(state, cx));
+                let composer = self.composer.clone();
+                composer.update(cx, |composer, cx| composer.prepare_company_work(cx));
+                let page = cx.new(|cx| CompanyHomePage::new(state, composer, cx));
                 self.company_home_sub = Some(cx.subscribe(
                     &page,
                     |this: &mut Shell, _, event: &CompanyHomeEvent, cx| match event {
@@ -5349,6 +5598,18 @@ impl Shell {
                         }
                         CompanyHomeEvent::OpenAgents => this.open_company_agents(cx),
                         CompanyHomeEvent::OpenSkills => this.open_company_skills(cx),
+                        CompanyHomeEvent::OpenWorkflows => this.open_company_workflows(cx),
+                        CompanyHomeEvent::OpenRun(run_id) => {
+                            this.open_company_workflows(cx);
+                            let state = this.state.clone();
+                            this.company_workflows = Some(cx.new(|cx| {
+                                WorkflowStoryPage::new_for_run(state, run_id.clone(), cx)
+                            }));
+                        }
+                        CompanyHomeEvent::OpenConnectors => this.open_company_connectors(cx),
+                        CompanyHomeEvent::OpenConversation(chat_id) => {
+                            this.open_chat(chat_id.clone(), cx)
+                        }
                     },
                 ));
                 self.company_home = Some(page);
@@ -5358,6 +5619,19 @@ impl Shell {
                 .min_w_0()
                 .h_full()
                 .child(self.company_home.clone().expect("home page created"))
+                .into_any_element();
+        }
+
+        if matches!(self.route, Route::Lessons) {
+            if self.company_lessons.is_none() {
+                let state = self.state.clone();
+                self.company_lessons = Some(cx.new(|cx| LessonsPage::new(state, cx)));
+            }
+            return div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(self.company_lessons.clone().expect("lessons page created"))
                 .into_any_element();
         }
 
@@ -5381,7 +5655,23 @@ impl Shell {
         if matches!(self.route, Route::Agents) {
             if self.company_agents.is_none() {
                 let state = self.state.clone();
-                self.company_agents = Some(cx.new(|cx| crate::company::AgentsPage::new(state, cx)));
+                let page = cx.new(|cx| crate::company::AgentsPage::new(state, cx));
+                self.company_agents_sub = Some(cx.subscribe(
+                    &page,
+                    |this: &mut Shell, _, event: &crate::company::AgentWorkEvent, cx| match event {
+                        crate::company::AgentWorkEvent::OpenConnectors => {
+                            this.open_company_connectors(cx)
+                        }
+                        crate::company::AgentWorkEvent::OpenRun(run_id) => {
+                            this.open_company_workflows(cx);
+                            let state = this.state.clone();
+                            this.company_workflows = Some(cx.new(|cx| {
+                                WorkflowStoryPage::new_for_run(state, run_id.clone(), cx)
+                            }));
+                        }
+                    },
+                ));
+                self.company_agents = Some(page);
             }
             return div()
                 .flex_1()
@@ -5560,6 +5850,7 @@ impl Shell {
                     .update(cx, |composer, cx| composer.add_paths(paths, cx));
                 cx.notify();
             }))
+            .child(chat_background::render(theme, cx))
             .child(
                 // Full-height underlay: the transcript viewport spans the
                 // whole column, scrolling UNDER the titlebar above and the
@@ -7154,7 +7445,30 @@ impl Render for Shell {
         // window background is the blurred desktop (lib.rs `Blurred`), so the
         // frost paints translucent — the sidebar and card margins read as
         // glass while the opaque card keeps text off it.
-        let (frost, text, font) = (theme.glass(), theme.text, theme.font_sans.clone());
+        let company_surface = matches!(
+            self.route,
+            Route::Home
+                | Route::Lessons
+                | Route::Workflows
+                | Route::Agents
+                | Route::Skills
+                | Route::Connectors
+        ) || (matches!(self.route, Route::Chat)
+            && self
+                .composer
+                .read(cx)
+                .pickers()
+                .read(cx)
+                .is_company_work(cx));
+        let (frost, text, font) = (
+            if company_surface {
+                theme.bg
+            } else {
+                theme.glass()
+            },
+            theme.text,
+            theme.font_sans.clone(),
+        );
         let (workspace_scope, auth) = {
             let state = self.state.read(cx);
             (state.workspace_scope, state.auth.clone())
@@ -7191,6 +7505,7 @@ impl Render for Shell {
             self.focus_sub = Some(cx.on_focus_lost(window, |this: &mut Shell, window, cx| {
                 match this.route {
                     Route::Home => window.blur(),
+                    Route::Lessons => window.blur(),
                     Route::Workflows => window.blur(),
                     Route::Agents => window.blur(),
                     Route::Skills => window.blur(),
@@ -7380,7 +7695,11 @@ impl Render for Shell {
                     .bottom_0()
                     .left_0()
                     .w(px(sidebar_now))
-                    .bg(crate::theme::wash(0.05))
+                    .bg(if company_surface {
+                        Theme::of(cx).surface
+                    } else {
+                        crate::theme::wash(0.05)
+                    })
                     .border_r_1()
                     .border_color(border_color);
                 // The content row spans the FULL window height — the titlebar

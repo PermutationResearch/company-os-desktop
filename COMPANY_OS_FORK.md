@@ -1,5 +1,16 @@
 # Company OS Desktop fork
 
+## Canonical shell decision
+
+GPUiX is the sole selected customer shell. `apps/gpuix/` owns the customer
+renderer; the existing `crates/ui` raw-GPUI application is a behavior and
+backend donor during migration, not an alternate shipped UI. GPUiX and the raw
+shell pin different GPUI forks and must not share a renderer process.
+
+The reusable engine, Company OS projections, RPC, updater, and packaging assets
+in this fork remain behind a typed process boundary. The current
+unauthenticated loopback RPC is feasibility-only and blocks production release.
+
 This repository is a local fork of `zeronsh/comet`, pinned to upstream commit
 `b53a68e09270ac9248995c8dfc8d6e102936ff7a` (Comet/Zeron `0.2.1`, MIT).
 
@@ -18,28 +29,28 @@ Upstream: <https://github.com/zeronsh/comet>
 - Approval panels are display/re-entry surfaces. They do not manufacture an
   approval locally; signed authorization returns through Company OS.
 
-## Preserved clients
+## Preserved internal clients
 
-This fork is an additional native viewport. It does not replace the Company OS
-web console or HSM-II's Ratatui client used over SSH and on low-resource hosts.
+The web Console and Ratatui client remain internal/operator surfaces. They are
+not additional customer desktops or fallback update channels.
 
 ## Runtime wiring
 
 The default harness is `company-os`. When the headed app opens, it also starts
 or reuses the repository's canonical `scripts/company-os --no-open` launcher;
 the app retains and gracefully stops that launcher only when it owns it.
-Set `COMPANY_OS_DESKTOP_AUTOSTART=0` for an explicit local-only launch. It launches HSM-II's
-Company OS provider broker with the Zeron-selected `stealth/ox-alpha` model.
-The default picker entry and the explicit `OpenRouter (Company OS)` entry share
-this exact governed route, including scoped MCP tools and run receipts. The
-lower-level `scripts/company-os-acp` boundary remains available for standalone
-authenticated ACP integrations, but is not a second desktop execution path.
+`COMPANY_OS_DESKTOP_AUTOSTART=0` means an operator owns the Company OS service
+lifecycle separately; it does not enable local provider execution. The default
+picker entry and the explicit OpenRouter entry share the same governed route,
+including scoped tools and run receipts. The lower-level
+`scripts/company-os-acp` boundary remains available for standalone authenticated
+ACP integrations, but is not a second desktop execution path.
 Codex, Claude Code, Pi, and Oh My Pi are separate
 picker choices. In the default lane each is admitted as its own Company OS
 provider run (`Company OS → Codex`, `Company OS → OMP`, and so on), with
 identity, policy, scoped tools, approvals, memory/context, and receipts kept
-outside the provider runtime. `COMPANY_OS_DESKTOP_RUNTIME=direct` is the
-explicit local/development escape hatch and is not Company OS business truth.
+outside the provider runtime. The legacy `COMPANY_OS_DESKTOP_RUNTIME` variable
+is ignored; no value can select direct execution in the customer desktop.
 
 Provider selection is one harness runtime per turn. Pi and OMP may select an
 explicit provider-qualified Codex or Claude subscription model, but that does
@@ -52,6 +63,31 @@ validates the server-issued provider/company/principal/scope/run grant, loads
 only allowlisted provider credentials from the broker-owned environment, and
 then execs the selected ACP adapter. A missing or invalid broker is shown as
 unavailable rather than silently falling back to a direct CLI.
+
+Standalone Claude Code and Codex choices follow the same rule. In the default
+Company OS lane, their subscription credentials are brokered for the selected
+run; the picker exposes a `Governed subagents` option that is **Off** by
+default. Turning it on only grants the signed `company_os_delegate_subagent`
+capability for that run. The provider's native `Task`/subagent action remains
+refused: delegation must create a Company OS child task/run with its own scope,
+policy, approvals, memory/context, and receipts.
+
+The canonical GPUiX shell includes Outcome Radar as a first-class surface. It
+renders the server-ranked, proposal-only `company_os.outcome_radar.v1` read
+model; it does not rank locally or persist business state. Starting a
+recommendation creates a canonical Company OS task, and dismissing it records a
+Company OS decision receipt through the typed desktop RPC.
+
+GPUiX also includes Trace Explorer as a first-class operator surface. Its
+flight-recorder table, span drill-down, and chat-shaped fleet questions call
+the tenant-scoped Company OS trace-query API through typed local RPC. The Rust
+engine retains the company credentials, verifies the returned company, schema,
+and source, removes principal identity, and repeats the 200-row bound before
+data reaches the renderer. `WatchCompanyTraces` keeps the same credentials in
+the engine while relaying a bounded, company-verified SSE projection of active
+runs and tool/model span lifecycle events. Completed history reconciles from
+OpenSearch; prompts, reasoning, tool payloads, and credentials are never part
+of the live event contract.
 
 When the selected OMP model is `openai-codex/<model>`, the broker can bridge
 the existing ChatGPT subscription login from `CODEX_HOME/auth.json` into a
@@ -71,34 +107,11 @@ that temporary runtime; refresh tokens, unrelated Pi credentials, ambient MCP
 configuration, and provider defaults are excluded. The admitted model is also
 passed on Pi's command line, so a different default cannot silently run.
 
-In `COMPANY_OS_DESKTOP_RUNTIME=direct`, the picker also supports two explicit,
-text-only OpenAI-compatible adapters. These are development lanes, not the
-default governed OpenRouter row:
-
-- `OpenRouter` reads `OPENROUTER_API_KEY` (or the Zeron-prefixed equivalent),
-  discovers `/v1/models`, and only offers models with a `:free` id or zero
-  prompt/completion pricing.
-- `Local models` reads `ZERON_LOCAL_BASE_URL`, `LM_STUDIO_BASE_URL`,
-  `OPENAI_BASE_URL`, or `OLLAMA_HOST`, then discovers `/v1/models`. Set
-  `ZERON_LOCAL_MODEL` when a headless run needs a fixed model without opening
-  the picker.
-
-Provider keys and endpoint values are read from the launch environment only;
-they are not persisted in desktop preferences, transcripts, receipts, or
-Company OS ACP frames. The direct adapters do not expose tools or receive
-Company OS business context. To use an OpenRouter credential, set it in the
-process environment (and rotate it after sharing it in chat):
-
-```sh
-export OPENROUTER_API_KEY='...'
-export ZERON_OPENROUTER_MODEL='provider/model:free' # optional
-```
-
-The first launch with these variables auto-enables the corresponding provider;
-after the user edits Settings → Agents, the persisted enablement set is
-authoritative. `COMPANY_OS_DESKTOP_HARNESS=open-router` (or `local`) selects a
-provider for headless/default sessions, while the governed Company OS harness
-remains the default when no explicit selection is made.
+The production registry contains only Company OS and provider adapters that the
+Company OS broker can admit. Cursor, Grok, Hermes, local OpenAI-compatible
+servers, and any future harness remain unavailable in the customer desktop
+until a governed broker adapter exists. Lower-level direct constructors may be
+used by isolated crate tests, but are not registered or selectable by the app.
 
 Required host configuration:
 
@@ -125,6 +138,37 @@ existing native transcript/diff components:
 - proposed diff → existing diff pane
 - ACP cancel → governed cancellation
 - queued ACP prompt → governed follow-up at the next turn boundary
+
+## AgentChat intake contract
+
+The desktop engine also exposes the Company OS two-primitive AgentChat
+contract through its authenticated Company OS surface:
+
+- `EnqueueCompanyChat` appends a typed `user`, `tool`, `webhook`, `timer`, or
+  `context` input and never starts a model turn. On the first call, omit
+  `threadId`; Company OS creates the durable thread and returns its UUID.
+- `ObtainCompanyChat` takes that returned Company OS `threadId` and runs one
+  governed response over the pending inputs.
+
+The returned Company OS thread UUID is the continuity key; a legacy local cache
+chat ID must not be guessed as a Company OS thread ID. The desktop RPC forwards
+authentication in the engine only and returns no bearer, principal token, or
+host model binding to the renderer. The existing ACP `session/prompt` stream
+remains the native provider-runtime path until a streaming AgentChat projection
+is added; these methods are the durable intake/obtain seam beside that path,
+not a second local authority.
+
+## Dogfooding contract
+
+Using Company OS Desktop ourselves counts as dogfooding only when the resulting
+work has a Company OS run identity and durable receipt. A local Codex, Claude,
+or other harness session outside this boundary is useful development work, but
+it is not evidence that Company OS operated the company.
+
+Every dogfood receipt must identify the company, principal, admitted task/run,
+policy or capability grant, selected harness, exact model, governed actions,
+evidence, and terminal outcome. Harness and model can change between runs; the
+Company OS authority and receipt contract cannot.
 
 ## Desktop identity
 

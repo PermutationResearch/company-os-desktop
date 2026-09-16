@@ -1,11 +1,11 @@
 //! The conversation view: virtualized transcript with block-granularity rows,
-//! stick-to-bottom, tool-group folding, and streaming markdown.
+//! stick-to-bottom, chronological tool activity, and streaming markdown.
 //!
 //! Row model (docs/research/mugen-pretext.md §3):
 //! - one row per BLOCK: user message = one bubble row; assistant messages split
-//!   into one row per markdown top-level block, plus consecutive-tool groups and
-//!   input/error chips;
-//! - stable row ids `{msgId}#{partId}.{blockIx}` / `{msgId}#g{groupIx}` — LIVE
+//!   into one row per markdown top-level block or tool call, plus input/error
+//!   chips;
+//! - stable row ids `{msgId}#{partId}.{blockIx}` / `{msgId}#{toolPartId}` — LIVE
 //!   (streaming) entries split per block exactly like completed ones (the list
 //!   virtualizes them, so a fading live reply re-renders only its visible tail
 //!   each frame — flat cost in the reply length); on completion each block row
@@ -74,14 +74,9 @@ pub const GAP_TURN: f32 = 14.0;
 pub const GAP_BLOCK: f32 = 8.0;
 /// Transcript column max width (zeron 46rem).
 pub const MAX_CONTENT_WIDTH: f32 = 736.0;
-/// Tool chip row height / gap — analytic, so fold heights need no measurement.
-/// A row is the guide rail + a 30px chip card centered in it (zeron
-/// tool-chip.tsx: `TOOL_CHIP_HEIGHT = 38`, card `h-[30px]`); rows stack with no
-/// gap so the rail reads continuous.
-pub const CHIP_HEIGHT: f32 = 38.0;
-pub const CHIP_GAP: f32 = 0.0;
-pub const CHIP_CARD_HEIGHT: f32 = 30.0;
-const CHIPS_TOP_PAD: f32 = 2.0;
+/// One compact, chronological activity row. Tool events are separate
+/// virtualized rows so appending a call does not invalidate an earlier batch.
+pub const CHIP_HEIGHT: f32 = 34.0;
 /// How long a user fold toggle keeps its height tween armed: the RESIZE
 /// spec's 200ms plus margin. Past this the fold renders statically — an armed
 /// tween replays on remount, i.e. on every scroll-back-into-view.
@@ -228,7 +223,7 @@ impl StickSpring {
 // Row model (pure)
 // ---------------------------------------------------------------------------
 
-/// One tool invocation inside a group row.
+/// One tool invocation projected into a chronological activity row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolItem {
     pub call: ToolCall,
@@ -349,9 +344,6 @@ pub fn tool_detail(
 /// The wrap is char-counted, not measured — block heights must be analytic —
 /// so the budget is sized to fit the narrowest useful transcript pane.
 pub const CALL_WRAP_COLS: usize = 80;
-/// Keep short live tool bursts visible, but collapse long agent loops into
-/// their updating summary instead of filling the transcript for minutes.
-const LIVE_TOOL_GROUP_AUTO_OPEN_LIMIT: usize = 5;
 /// Text-selection autoscroll accelerates through this edge band. Per-frame
 /// motion is capped so extending a long selection stays readable and precise.
 const SELECTION_EDGE_ZONE: f32 = 56.0;
@@ -602,9 +594,13 @@ pub enum RowKind {
         tree: Arc<BlockTree>,
         block_ix: usize,
     },
-    ToolGroup {
-        tools: Arc<Vec<ToolItem>>,
-        auto_open: bool,
+    /// One stable tool event in chronological transcript order. `streaming`
+    /// follows the owning assistant entry, while `tool.resolved` follows the
+    /// invocation itself; keeping both avoids presenting follow-ups before a
+    /// tool-only assistant turn has actually settled.
+    ToolActivity {
+        tool: Arc<ToolItem>,
+        streaming: bool,
     },
     InputChip {
         /// First question's header (chat-view.tsx `InputChip`: the resolved
@@ -667,61 +663,59 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn tool_fingerprint(tools: &[ToolItem], auto_open: bool) -> u64 {
-    let mut acc = Vec::with_capacity(tools.len() * 8 + 1);
-    for t in tools {
-        let (label, detail) = tool_chip_content(&t.call);
-        acc.extend_from_slice(label.as_bytes());
-        acc.extend_from_slice(&(detail.len() as u32).to_le_bytes());
-        acc.push(t.is_error as u8 | (t.resolved as u8) << 1);
-        // Detail payload arriving (or growing) must re-splice the row even
-        // when the resolved bit didn't change.
-        match t.detail.as_deref() {
-            None => acc.push(0),
-            Some(ToolDetail::Output {
-                lines,
-                truncated_by,
-            }) => {
-                acc.push(1);
-                acc.extend_from_slice(&(lines.len() as u32).to_le_bytes());
-                acc.extend_from_slice(&(*truncated_by as u32).to_le_bytes());
-                let bytes: usize = lines.iter().map(|l| l.len()).sum();
-                acc.extend_from_slice(&(bytes as u32).to_le_bytes());
-            }
-            Some(ToolDetail::Diff { file, .. }) => {
-                acc.push(2);
-                acc.extend_from_slice(file.path.as_bytes());
-                acc.extend_from_slice(&file.additions.to_le_bytes());
-                acc.extend_from_slice(&file.deletions.to_le_bytes());
-                acc.extend_from_slice(&(file.hunks.len() as u32).to_le_bytes());
-            }
-            Some(ToolDetail::Stats { stats }) => {
-                acc.push(3);
-                for stat in stats.iter() {
-                    acc.extend_from_slice(stat.path.as_bytes());
-                    acc.extend_from_slice(&stat.additions.to_le_bytes());
-                    acc.extend_from_slice(&stat.deletions.to_le_bytes());
-                }
-            }
-        }
-        // The invocation block is pure over `call`, which the one-line hash
-        // above only covers by length — hash its bytes so an in-place call
-        // update (a streaming MCP input, a growing todo list) re-splices.
-        if let Some(ToolDetail::Output {
+fn tool_fingerprint(tool: &ToolItem, streaming: bool) -> u64 {
+    let mut acc = Vec::with_capacity(32);
+    let (label, detail) = tool_chip_content(&tool.call);
+    acc.extend_from_slice(label.as_bytes());
+    acc.extend_from_slice(&(detail.len() as u32).to_le_bytes());
+    acc.push(tool.is_error as u8 | (tool.resolved as u8) << 1);
+    // Detail payload arriving (or growing) must re-splice the row even when
+    // the resolved bit did not change.
+    match tool.detail.as_deref() {
+        None => acc.push(0),
+        Some(ToolDetail::Output {
             lines,
             truncated_by,
-        }) = t.invocation.as_deref()
-        {
-            for line in lines {
-                acc.extend_from_slice(line.as_bytes());
-            }
+        }) => {
+            acc.push(1);
+            acc.extend_from_slice(&(lines.len() as u32).to_le_bytes());
             acc.extend_from_slice(&(*truncated_by as u32).to_le_bytes());
+            let bytes: usize = lines.iter().map(|l| l.len()).sum();
+            acc.extend_from_slice(&(bytes as u32).to_le_bytes());
         }
-        // Sidecar refs arriving after the resolve tick must re-splice too —
-        // they add the fetch affordance without changing the detail payload.
-        acc.push(t.output_ref.is_some() as u8 | (t.diff_ref.is_some() as u8) << 1);
+        Some(ToolDetail::Diff { file, .. }) => {
+            acc.push(2);
+            acc.extend_from_slice(file.path.as_bytes());
+            acc.extend_from_slice(&file.additions.to_le_bytes());
+            acc.extend_from_slice(&file.deletions.to_le_bytes());
+            acc.extend_from_slice(&(file.hunks.len() as u32).to_le_bytes());
+        }
+        Some(ToolDetail::Stats { stats }) => {
+            acc.push(3);
+            for stat in stats.iter() {
+                acc.extend_from_slice(stat.path.as_bytes());
+                acc.extend_from_slice(&stat.additions.to_le_bytes());
+                acc.extend_from_slice(&stat.deletions.to_le_bytes());
+            }
+        }
     }
-    acc.push(auto_open as u8);
+    // The invocation block is pure over `call`, which the one-line hash above
+    // only covers by length — hash its bytes so a streaming MCP input or
+    // growing todo list re-splices only this activity row.
+    if let Some(ToolDetail::Output {
+        lines,
+        truncated_by,
+    }) = tool.invocation.as_deref()
+    {
+        for line in lines {
+            acc.extend_from_slice(line.as_bytes());
+        }
+        acc.extend_from_slice(&(*truncated_by as u32).to_le_bytes());
+    }
+    // Sidecar refs arriving after the resolve tick must re-splice too — they
+    // add the fetch affordance without changing the detail payload.
+    acc.push(tool.output_ref.is_some() as u8 | (tool.diff_ref.is_some() as u8) << 1);
+    acc.push(streaming as u8);
     fnv1a(&acc)
 }
 
@@ -796,39 +790,13 @@ pub fn rows_for_entry(
         }];
     }
 
-    // Assistant/system: split parts into block rows, folding consecutive tools.
-    let last_part_ix = entry.parts.len().saturating_sub(1);
-    let mut group_ix = 0usize;
-    let mut pending_group: Vec<ToolItem> = Vec::new();
-    let mut group_last_part_ix = 0usize;
-
-    let flush_group =
-        |rows: &mut Vec<Row>, group: &mut Vec<ToolItem>, group_ix: &mut usize, last_ix: usize| {
-            if group.is_empty() {
-                return;
-            }
-            let tools = std::mem::take(group);
-            let auto_open = streaming
-                && last_ix == last_part_ix
-                && tools.len() <= LIVE_TOOL_GROUP_AUTO_OPEN_LIMIT;
-            rows.push(Row {
-                id: format!("{}#g{}", entry.id, group_ix).into(),
-                version: tool_fingerprint(&tools, auto_open),
-                turn_start: false,
-                kind: RowKind::ToolGroup {
-                    tools: Arc::new(tools),
-                    auto_open,
-                },
-                entry_id: entry.id.clone().into(),
-                timestamp: None,
-                response_copy: None,
-            });
-            *group_ix += 1;
-        };
-
-    for (part_ix, part) in entry.parts.iter().enumerate() {
+    // Assistant/system: split authored text into block rows and project every
+    // tool part as its own stable activity row. Tool IDs come from the stream,
+    // so resolving one call updates that row without resplicing its siblings.
+    for part in &entry.parts {
         match part {
             MessagePart::Tool {
+                id: part_id,
                 call,
                 is_error,
                 resolved,
@@ -838,9 +806,8 @@ pub fn rows_for_entry(
                 output_bytes,
                 diff_ref,
                 diff_stats,
-                ..
             } => {
-                pending_group.push(ToolItem {
+                let tool = ToolItem {
                     call: call.clone(),
                     is_error: *is_error,
                     resolved: *resolved,
@@ -850,114 +817,107 @@ pub fn rows_for_entry(
                     output_ref: output_ref.clone().map(SharedString::from),
                     output_bytes: *output_bytes,
                     diff_ref: diff_ref.clone().map(SharedString::from),
+                };
+                rows.push(Row {
+                    id: format!("{}#{}", entry.id, part_id).into(),
+                    version: tool_fingerprint(&tool, streaming),
+                    turn_start: false,
+                    kind: RowKind::ToolActivity {
+                        tool: Arc::new(tool),
+                        streaming,
+                    },
+                    entry_id: entry_id.clone(),
+                    timestamp: None,
+                    response_copy: None,
                 });
-                group_last_part_ix = part_ix;
             }
-            other => {
-                flush_group(
-                    &mut rows,
-                    &mut pending_group,
-                    &mut group_ix,
-                    group_last_part_ix,
-                );
-                match other {
-                    MessagePart::Text { id: part_id, text } => {
-                        if text.trim().is_empty() {
-                            continue;
-                        }
-                        let key = format!("{}#{}", entry.id, part_id);
-                        let tree = parse(&key, text);
-                        // Live and completed parts split identically — one row
-                        // per top-level block, same ids, so the live→complete
-                        // handoff never changes row identity. The version is a
-                        // content hash of the block's bytes (LSB = streaming),
-                        // so a commit only splices rows whose bytes actually
-                        // changed — the settled prefix of a live reply is
-                        // untouched (and its render caches stay valid).
-                        for block_ix in 0..tree.blocks.len() {
-                            let range = &tree.blocks[block_ix].range;
-                            let end = range.end.min(text.len());
-                            let bytes = text
-                                .as_bytes()
-                                .get(range.start.min(end)..end)
-                                .unwrap_or_default();
-                            let version = (fnv1a(bytes) << 1) | streaming as u64;
-                            rows.push(Row {
-                                id: format!("{key}.{block_ix}").into(),
-                                version,
-                                turn_start: false,
-                                entry_id: entry_id.clone(),
-                                timestamp: None,
-                                response_copy: None,
-                                kind: if streaming {
-                                    RowKind::LiveMarkdown {
-                                        tree: tree.clone(),
-                                        block_ix,
-                                    }
-                                } else {
-                                    RowKind::Markdown {
-                                        tree: tree.clone(),
-                                        block_ix,
-                                    }
-                                },
-                            });
-                        }
-                    }
-                    MessagePart::Input {
-                        id: part_id,
-                        questions,
-                        resolved,
-                        ..
-                    } => {
-                        // Model-generated header onto the one-line chip.
-                        let header: SharedString = single_line(
-                            &questions
-                                .first()
-                                .map(|q| q.header.clone())
-                                .unwrap_or_else(|| "Question".to_string()),
-                        )
-                        .into();
-                        rows.push(Row {
-                            id: format!("{}#{}", entry.id, part_id).into(),
-                            version: fnv1a(header.as_bytes()) << 1 | *resolved as u64,
-                            turn_start: false,
-                            kind: RowKind::InputChip {
-                                header,
-                                resolved: *resolved,
-                            },
-                            entry_id: entry_id.clone(),
-                            timestamp: None,
-                            response_copy: None,
-                        });
-                    }
-                    MessagePart::Error {
-                        id: part_id,
-                        message,
-                    } => {
-                        rows.push(Row {
-                            id: format!("{}#{}", entry.id, part_id).into(),
-                            version: message.len() as u64,
-                            turn_start: false,
-                            kind: RowKind::ErrorChip {
-                                message: actionable_error_message(message).into(),
-                            },
-                            entry_id: entry_id.clone(),
-                            timestamp: None,
-                            response_copy: None,
-                        });
-                    }
-                    // Tools are grouped by the outer arm; nothing reaches here.
-                    MessagePart::Tool { .. } => {}
+            MessagePart::Text { id: part_id, text } => {
+                if text.trim().is_empty() {
+                    continue;
                 }
+                let key = format!("{}#{}", entry.id, part_id);
+                let tree = parse(&key, text);
+                // Live and completed parts split identically — one row
+                // per top-level block, same ids, so the live→complete
+                // handoff never changes row identity. The version is a
+                // content hash of the block's bytes (LSB = streaming),
+                // so a commit only splices rows whose bytes actually
+                // changed — the settled prefix of a live reply is
+                // untouched (and its render caches stay valid).
+                for block_ix in 0..tree.blocks.len() {
+                    let range = &tree.blocks[block_ix].range;
+                    let end = range.end.min(text.len());
+                    let bytes = text
+                        .as_bytes()
+                        .get(range.start.min(end)..end)
+                        .unwrap_or_default();
+                    let version = (fnv1a(bytes) << 1) | streaming as u64;
+                    rows.push(Row {
+                        id: format!("{key}.{block_ix}").into(),
+                        version,
+                        turn_start: false,
+                        entry_id: entry_id.clone(),
+                        timestamp: None,
+                        response_copy: None,
+                        kind: if streaming {
+                            RowKind::LiveMarkdown {
+                                tree: tree.clone(),
+                                block_ix,
+                            }
+                        } else {
+                            RowKind::Markdown {
+                                tree: tree.clone(),
+                                block_ix,
+                            }
+                        },
+                    });
+                }
+            }
+            MessagePart::Input {
+                id: part_id,
+                questions,
+                resolved,
+                ..
+            } => {
+                // Model-generated header onto the one-line chip.
+                let header: SharedString = single_line(
+                    &questions
+                        .first()
+                        .map(|q| q.header.clone())
+                        .unwrap_or_else(|| "Question".to_string()),
+                )
+                .into();
+                rows.push(Row {
+                    id: format!("{}#{}", entry.id, part_id).into(),
+                    version: fnv1a(header.as_bytes()) << 1 | *resolved as u64,
+                    turn_start: false,
+                    kind: RowKind::InputChip {
+                        header,
+                        resolved: *resolved,
+                    },
+                    entry_id: entry_id.clone(),
+                    timestamp: None,
+                    response_copy: None,
+                });
+            }
+            MessagePart::Error {
+                id: part_id,
+                message,
+            } => {
+                rows.push(Row {
+                    id: format!("{}#{}", entry.id, part_id).into(),
+                    version: message.len() as u64,
+                    turn_start: false,
+                    kind: RowKind::ErrorChip {
+                        message: actionable_error_message(message).into(),
+                    },
+                    entry_id: entry_id.clone(),
+                    timestamp: None,
+                    response_copy: None,
+                });
             }
         }
     }
-    flush_group(
-        &mut rows,
-        &mut pending_group,
-        &mut group_ix,
-        group_last_part_ix,
-    );
 
     if let Some(first) = rows.first_mut() {
         first.turn_start = true;
@@ -965,7 +925,7 @@ pub fn rows_for_entry(
     // Timestamp strip under the entry's LAST row once the turn has settled
     // (chat-view.tsx: "No timestamp hover mid-stream"). The version bit keeps
     // the diff key honest for last-row kinds whose own version wouldn't
-    // change when streaming flips off (chips).
+    // change when streaming flips off (activity/input rows).
     if !streaming && let Some(last) = rows.last_mut() {
         last.timestamp = Some(entry.created_at);
         last.response_copy = assistant_response_copy_text(entry).map(SharedString::from);
@@ -1130,10 +1090,11 @@ pub fn diff_rows(old: &[Row], new: &[Row]) -> Option<(Range<usize>, usize)> {
 }
 
 // ---------------------------------------------------------------------------
-// Tool summaries / chips (pure)
+// Tool summaries / activity copy (pure)
 // ---------------------------------------------------------------------------
 
-/// The ToolGroup summary line — "Ran 3 commands · edited 2 files".
+/// A compact summary of several tool activities — "Ran 3 commands · edited 2
+/// files" — retained for secondary/terminal surfaces.
 ///
 /// The rule lives in `zeron_proto::view` so the terminal viewport reports the
 /// same summary; this only adapts the row model's [`ToolItem`] to it.
@@ -1163,10 +1124,9 @@ pub fn live_subagent_activity(rows: &[Row]) -> zeron_proto::view::SubagentActivi
             .into_iter()
             .rev()
             .filter_map(|row| match &row.kind {
-                RowKind::ToolGroup { tools, .. } => Some(tools.iter()),
+                RowKind::ToolActivity { tool, .. } => Some(tool.as_ref()),
                 _ => None,
             })
-            .flatten()
             .map(|tool| (&tool.call, tool.resolved, tool.is_error)),
     )
 }
@@ -1190,18 +1150,14 @@ fn actionable_error_message(message: &str) -> String {
     single_line(message)
 }
 
-/// Analytic expanded-chips height — no measurement needed for the fold tween.
+/// Analytic height of a compact activity sequence.
 pub fn chips_height(count: usize) -> f32 {
-    if count == 0 {
-        return 0.0;
-    }
-    CHIPS_TOP_PAD + count as f32 * CHIP_HEIGHT + (count as f32 - 1.0) * CHIP_GAP
+    count as f32 * CHIP_HEIGHT
 }
 
-/// Analytic height an open detail adds to its chip's card (separator + body)
+/// Analytic height an open detail adds to its activity row (separator + body)
 /// — output blocks by line count, diff blocks via the changes pane's own
-/// [`crate::changes::body_height`]. The chip's own [`CHIP_HEIGHT`] is already
-/// counted by [`chips_height`].
+/// [`crate::changes::body_height`].
 pub fn detail_height(detail: &ToolDetail) -> f32 {
     let body = match detail {
         ToolDetail::Output {
@@ -1517,7 +1473,6 @@ pub struct Transcript {
     row_cache: HashMap<String, CachedRows>,
     live_parsers: HashMap<String, IncrementalParser>,
     tree_cache: HashMap<String, (usize, Arc<BlockTree>)>,
-    folds: HashMap<SharedString, FoldState>,
     /// Presentation-only disclosure state for structured task-list blocks.
     /// Company OS task truth remains in the governed projection/ledger.
     task_lists: HashSet<SharedString>,
@@ -1525,10 +1480,8 @@ pub struct Transcript {
     /// local and deliberately sticky across turns: someone who opened it once
     /// wants to keep watching the fan-out.
     subagents_open: bool,
-    /// Detail folds (output/diff) per chip, keyed `"{row_id}#d{ix}"` — full
-    /// [`FoldState`]s so detail bodies tween open/closed exactly like the
-    /// group fold. Render-local like `folds` — never part of the row
-    /// fingerprint.
+    /// Detail folds (invocation/output/diff) per activity row. Render-local;
+    /// never part of the row fingerprint.
     tool_details: HashMap<SharedString, FoldState>,
     /// Streaming fade veils, one per live markdown row (dropped on completion).
     veils: HashMap<SharedString, Rc<RefCell<RowVeil>>>,
@@ -1728,7 +1681,6 @@ impl Transcript {
             row_cache: HashMap::new(),
             live_parsers: HashMap::new(),
             tree_cache: HashMap::new(),
-            folds: HashMap::new(),
             task_lists: HashSet::new(),
             subagents_open: false,
             tool_details: HashMap::new(),
@@ -2614,18 +2566,19 @@ impl Transcript {
         cx.notify();
     }
 
-    /// Follow-up chips belong after a settled assistant response. A tool-only
-    /// response is complete when its group is no longer auto-open; unresolved
-    /// input chips and streaming tool groups keep the response pending.
+    /// Follow-up chips belong after a settled assistant response. Unresolved
+    /// input and streaming activity rows keep the response pending.
     fn has_completed_response(rows: &[Row]) -> bool {
         let mut completed = false;
         for row in rows {
             match &row.kind {
                 RowKind::LiveMarkdown { .. } => return false,
-                RowKind::ToolGroup { auto_open, .. } if *auto_open => return false,
+                RowKind::ToolActivity {
+                    streaming: true, ..
+                } => return false,
                 RowKind::InputChip { resolved, .. } if !*resolved => return false,
                 RowKind::Markdown { .. }
-                | RowKind::ToolGroup { .. }
+                | RowKind::ToolActivity { .. }
                 | RowKind::ErrorChip { .. }
                 | RowKind::InputChip { .. } => completed = true,
                 RowKind::User { .. } => {}
@@ -2900,7 +2853,6 @@ impl Transcript {
             self.row_cache.clear();
             self.live_parsers.clear();
             self.tree_cache.clear();
-            self.folds.clear();
             self.veils.clear();
             self.render_cache.borrow_mut().clear();
             self.highlights.entries.clear();
@@ -2986,8 +2938,8 @@ impl Transcript {
                 if old_range.len() == count {
                     // In-place content change, same row count — notably the
                     // live→complete flip, where EVERY row of the streamed
-                    // message changes version (streaming bit, tool auto_open,
-                    // timestamp bit) with identical ids. `splice` would reset
+                    // message changes version (streaming and timestamp bits)
+                    // with identical ids. `splice` would reset
                     // those items to hint-less Unmeasured (heights read 0
                     // until the next paint) and, when the viewport-top item is
                     // inside the range, clobber the scroll anchor to the range
@@ -3113,15 +3065,6 @@ impl Transcript {
             .ok();
         });
         self.blob_details.insert(blob_ref, BlobFetch::Loading(task));
-    }
-
-    fn toggle_fold(&mut self, row_id: SharedString, open_height: f32, auto_open: bool) {
-        let entry = self.folds.entry(row_id).or_default();
-        let currently_open = entry.open.unwrap_or(auto_open);
-        entry.from = if currently_open { open_height } else { 0.0 };
-        entry.open = Some(!currently_open);
-        entry.epoch += 1;
-        entry.toggled_at = Some(Instant::now());
     }
 
     // ---- attachment read-back (user-attachments.tsx + transcript cache) ----
@@ -3671,8 +3614,8 @@ impl Transcript {
                 }
                 el
             }
-            RowKind::ToolGroup { tools, auto_open } => {
-                self.render_tool_group(&row.id, tools, *auto_open, &theme, cx)
+            RowKind::ToolActivity { tool, .. } => {
+                self.render_tool_activity(&row.id, tool, &theme, cx)
             }
             RowKind::InputChip { header, resolved } => {
                 input_chip(header.clone(), *resolved, &theme)
@@ -3773,7 +3716,7 @@ impl Transcript {
         });
         let entry_id = row.entry_id.clone();
         let row_id = row.id.clone();
-        // Prompts and replies carry the menu; tool chips and input chips are
+        // Prompts and replies carry the menu; tool activity and input rows are
         // telemetry, not authored messages, so they keep the default handling.
         let menu_entry_id = row.entry_id.clone();
         let opens_menu = matches!(
@@ -4033,394 +3976,180 @@ impl Transcript {
         Some(Arc::new(crate::changes::DiffHighlights { old, new }))
     }
 
-    fn render_tool_group(
+    fn render_tool_activity(
         &mut self,
         row_id: &SharedString,
-        tools: &Arc<Vec<ToolItem>>,
-        auto_open: bool,
+        tool: &Arc<ToolItem>,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let fold = self.folds.get(row_id).copied().unwrap_or_default();
-        let open = fold.open.unwrap_or(auto_open);
-        // Chips render their EFFECTIVE detail: the precomputed doc-resident
-        // one, upgraded in place by a fetched sidecar blob (chat2-sync A3).
-        // Resolved per paint (a HashMap probe per chip) so fetched content
-        // needs no row rebuild — arrival is a cx.notify, like a fold toggle.
-        let details: Vec<Option<Arc<ToolDetail>>> = tools
-            .iter()
-            .map(|tool| {
-                // Among fetched blobs, the most recently REQUESTED one wins —
-                // a tool can carry both a diff and an output ref, and the
-                // user's last click decides which upgrade is showing.
-                let mut best: Option<(u64, Arc<ToolDetail>)> = None;
-                for blob_ref in [&tool.diff_ref, &tool.output_ref].into_iter().flatten() {
-                    if let Some(BlobFetch::Ready(detail)) = self.blob_details.get(blob_ref) {
-                        let order = self.blob_fetch_order.get(blob_ref).copied().unwrap_or(0);
-                        if best.as_ref().is_none_or(|(o, _)| order > *o) {
-                            best = Some((order, detail.clone()));
-                        }
-                    }
+        // The effective detail is the doc-resident payload upgraded by the
+        // most recently requested sidecar blob, if one has arrived.
+        let mut fetched: Option<(u64, Arc<ToolDetail>)> = None;
+        for blob_ref in [&tool.diff_ref, &tool.output_ref].into_iter().flatten() {
+            if let Some(BlobFetch::Ready(detail)) = self.blob_details.get(blob_ref) {
+                let order = self.blob_fetch_order.get(blob_ref).copied().unwrap_or(0);
+                if fetched.as_ref().is_none_or(|(current, _)| order > *current) {
+                    fetched = Some((order, detail.clone()));
                 }
-                best.map(|(_, d)| d).or_else(|| tool.detail.clone())
-            })
-            .collect();
-        // Full-invocation blocks — with them, EVERY chip expands: the click
-        // always answers "what exactly was this call?", output or not.
-        let invocations: Vec<Option<Arc<ToolDetail>>> =
-            tools.iter().map(|tool| tool.invocation.clone()).collect();
-        // Fetch affordance under each open detail whose full payload is still
-        // sidecar-only: `(ref, label)`. Diff offered first (the richer
-        // upgrade), then the output — a fetched ref hands the affordance to
-        // the NEXT unfetched one instead of retiring it (both must stay
-        // reachable when a tool has both).
-        let affordances: Vec<Option<(SharedString, SharedString)>> = tools
-            .iter()
-            .map(|tool| {
-                // The currently-displayed ref (same recency rule as
-                // `details` above): its affordance is spent; any OTHER
-                // Ready ref stays offered as a no-fetch toggle.
-                let shown: Option<&SharedString> = {
-                    let mut best: Option<(u64, &SharedString)> = None;
-                    for blob_ref in [&tool.diff_ref, &tool.output_ref].into_iter().flatten() {
-                        if matches!(self.blob_details.get(blob_ref), Some(BlobFetch::Ready(_))) {
-                            let order = self.blob_fetch_order.get(blob_ref).copied().unwrap_or(0);
-                            if best.is_none_or(|(o, _)| order > o) {
-                                best = Some((order, blob_ref));
-                            }
-                        }
-                    }
-                    best.map(|(_, r)| r)
-                };
-                let candidates = [
-                    (tool.diff_ref.as_ref(), "diff", None),
-                    (tool.output_ref.as_ref(), "output", tool.output_bytes),
-                ];
-                for (blob_ref, what, bytes) in candidates {
-                    let Some(blob_ref) = blob_ref else { continue };
-                    let label = match self.blob_details.get(blob_ref) {
-                        Some(BlobFetch::Ready(_)) => {
-                            if shown == Some(blob_ref) {
-                                continue;
-                            }
-                            format!("Show full {what}")
-                        }
-                        Some(BlobFetch::Loading(_)) => format!("Loading full {what}…"),
-                        Some(BlobFetch::Failed) => {
-                            format!("Couldn't load full {what} — tap to retry")
-                        }
-                        None => match bytes {
-                            Some(b) => format!("Show full {what} ({})", format_kb(b)),
-                            None => format!("Show full {what}"),
-                        },
-                    };
-                    return Some((blob_ref.clone(), SharedString::from(label)));
-                }
-                None
-            })
-            .collect();
-        // Which chips have their detail block open (render-local, analytic —
-        // the FINAL state; a mid-tween detail already counts as its target).
-        let detail_folds: Vec<FoldState> = details
-            .iter()
-            .zip(&invocations)
-            .enumerate()
-            .map(|(ix, (detail, invocation))| {
-                if detail.is_none() && invocation.is_none() {
-                    return FoldState::default();
-                }
-                self.tool_details
-                    .get(&SharedString::from(format!("{row_id}#d{ix}")))
-                    .copied()
-                    .unwrap_or_default()
-            })
-            .collect();
-        let detail_opens: Vec<bool> = details
-            .iter()
-            .zip(&invocations)
-            .zip(&detail_folds)
-            .map(|((detail, invocation), fold)| {
-                (detail.is_some() || invocation.is_some()) && fold.open.unwrap_or(false)
-            })
-            .collect();
-        let detail_highlights: Vec<Option<Arc<crate::changes::DiffHighlights>>> = details
-            .iter()
-            .enumerate()
-            .map(|(ix, detail)| {
-                detail
-                    .as_deref()
-                    .filter(|_| detail_opens[ix])
-                    .and_then(|detail| self.tool_diff_highlight_for(row_id, ix, detail, cx))
-            })
-            .collect();
-        let open_height = chips_height(tools.len())
-            + details
-                .iter()
-                .zip(&invocations)
-                .zip(&affordances)
-                .zip(&detail_opens)
-                .filter(|(_, open)| **open)
-                .map(|(((detail, invocation), affordance), _)| {
-                    invocation.as_deref().map_or(0.0, detail_height)
-                        + detail.as_deref().map_or(0.0, detail_height)
-                        + if affordance.is_some() {
-                            BLOB_AFFORDANCE_HEIGHT
-                        } else {
-                            0.0
-                        }
-                })
-                .sum::<f32>();
-        let target = if open { open_height } else { 0.0 };
-        let summary = tool_group_summary(tools);
+            }
+        }
+        let detail = fetched
+            .map(|(_, detail)| detail)
+            .or_else(|| tool.detail.clone());
+        let invocation = tool.invocation.clone();
 
-        let toggle_id = row_id.clone();
-        // Header (zeron tool-group.tsx): a small chevron tile centered over the
-        // chips' guide rail, then the quiet 12px summary.
-        let header = div()
-            .id(SharedString::from(format!("{row_id}-hdr")))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(4.0))
-            .h(px(26.0))
-            .cursor_pointer()
-            .text_size(px(12.0))
-            // Quiet even when children failed: agents routinely have failed
-            // probes mid-work, and a red HEADER read as "this whole step
-            // broke" (user report). Failures still show on the individual
-            // chips (destructive tint, zeron tool-chip.tsx) and in the
-            // summary's "· N failed" count.
-            .text_color(theme.text_muted)
-            .hover(|s| s.text_color(theme.text))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_fold(toggle_id.clone(), open_height, auto_open);
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .size(px(18.0))
-                    .flex_none()
-                    .rounded(px(5.0))
-                    .bg(crate::theme::ink(0.06))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(10.0))
-                    .text_color(theme.text_muted.opacity(0.7))
-                    .child(SharedString::from(if open { "▾" } else { "▸" })),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .child(SharedString::from(summary)),
-            );
+        let shown = [&tool.diff_ref, &tool.output_ref]
+            .into_iter()
+            .flatten()
+            .filter(|blob_ref| {
+                matches!(self.blob_details.get(*blob_ref), Some(BlobFetch::Ready(_)))
+            })
+            .max_by_key(|blob_ref| self.blob_fetch_order.get(*blob_ref).copied().unwrap_or(0));
+        let mut affordance: Option<(SharedString, SharedString)> = None;
+        for (blob_ref, what, bytes) in [
+            (tool.diff_ref.as_ref(), "diff", None),
+            (tool.output_ref.as_ref(), "output", tool.output_bytes),
+        ] {
+            let Some(blob_ref) = blob_ref else { continue };
+            let label = match self.blob_details.get(blob_ref) {
+                Some(BlobFetch::Ready(_)) if shown == Some(blob_ref) => continue,
+                Some(BlobFetch::Ready(_)) => format!("Show full {what}"),
+                Some(BlobFetch::Loading(_)) => format!("Loading full {what}…"),
+                Some(BlobFetch::Failed) => format!("Couldn't load full {what} — tap to retry"),
+                None => bytes.map_or_else(
+                    || format!("Show full {what}"),
+                    |bytes| format!("Show full {what} ({})", format_kb(bytes)),
+                ),
+            };
+            affordance = Some((blob_ref.clone(), label.into()));
+            break;
+        }
 
-        let chips = div()
-            .pt(px(CHIPS_TOP_PAD))
-            .flex()
-            .flex_col()
-            .gap(px(CHIP_GAP))
-            .children(tools.iter().enumerate().map(|(ix, tool)| {
-                let detail = details[ix].clone();
-                let invocation = invocations[ix].clone();
-                if detail.is_none() && invocation.is_none() {
-                    return tool_chip(tool, theme);
-                }
-                let affordance = affordances[ix].clone();
-                let affordance_h = if affordance.is_some() {
-                    BLOB_AFFORDANCE_HEIGHT
-                } else {
-                    0.0
-                };
-                let open = detail_opens[ix];
-                let dfold = detail_folds[ix];
-                let key = SharedString::from(format!("{row_id}#d{ix}"));
-                // Expandable chip: ONE card whose header row is the chip and
-                // whose body is the detail — not a floating card below it.
-                // The guide rail stretches with the row, so an open detail
-                // never breaks the rail.
-                //
-                // The card's height is EXPLICIT (border-box), not intrinsic:
-                // an auto-height card adds its 2px of borders on top of the
-                // 30px header, and with N chips that overflowed the group's
-                // analytic height by 2N px — the last chips rendered clipped
-                // (user report: "tool calls cut off at the bottom"). The
-                // explicit height is also what the open/close tween animates.
-                let closed_h = CHIP_CARD_HEIGHT;
-                let open_h = CHIP_CARD_HEIGHT
-                    + invocation.as_deref().map_or(0.0, detail_height)
-                    + detail.as_deref().map_or(0.0, detail_height)
-                    + affordance_h;
-                let card_target = if open { open_h } else { closed_h };
-                let animating = dfold.epoch > 0
-                    && dfold
-                        .toggled_at
-                        .is_some_and(|at| at.elapsed() < FOLD_TWEEN_WINDOW);
-                let toggle_key = key.clone();
-                let group_key = row_id.clone();
-                let mut card = div()
-                    .my(px((CHIP_HEIGHT - CHIP_CARD_HEIGHT) / 2.0))
-                    .ml(px(12.0))
-                    .min_w_0()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .rounded(px(9.0))
-                    .border_1()
-                    .border_color(crate::theme::hairline(0.07))
-                    .bg(crate::theme::ink(0.03))
-                    .child(
-                        div()
-                            .id(key.clone())
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let entry =
-                                    this.tool_details.entry(toggle_key.clone()).or_default();
-                                let currently_open = entry.open.unwrap_or(false);
-                                entry.from = if currently_open { open_h } else { closed_h };
-                                entry.open = Some(!currently_open);
-                                entry.epoch += 1;
-                                entry.toggled_at = Some(Instant::now());
-                                // Arm the GROUP body's height tween too (open
-                                // state untouched): the body's height is
-                                // analytic over the final detail state, so
-                                // without a tween the row snaps to the target
-                                // height while the card is still mid-tween —
-                                // content below teleported on expand and the
-                                // shrinking card clipped on collapse (user
-                                // report). `open_height` was computed with
-                                // the detail still in its pre-click state,
-                                // which is exactly the tween's start; both
-                                // tweens share the click instant and the
-                                // RESIZE curve, so the row tracks the card's
-                                // bottom edge frame-for-frame.
-                                let group = this.folds.entry(group_key.clone()).or_default();
-                                group.from = open_height;
-                                group.epoch += 1;
-                                group.toggled_at = Some(Instant::now());
-                                cx.notify();
-                            }))
-                            .child(chip_header(tool, open, theme)),
-                    );
-                // The body stays mounted while the close tween shrinks over it.
-                // Invocation first (what was asked), then output/diff (what
-                // came back), each under its own hairline.
-                if open || animating {
-                    if let Some(invocation) = invocation.as_deref() {
-                        card = card
-                            .child(
-                                div()
-                                    .h(px(DETAIL_SEPARATOR))
-                                    .flex_none()
-                                    .bg(crate::theme::hairline(0.06)),
-                            )
-                            .child(detail_body(invocation, None, theme));
-                    }
-                    if let Some(detail) = detail.as_deref() {
-                        card = card
-                            .child(
-                                div()
-                                    .h(px(DETAIL_SEPARATOR))
-                                    .flex_none()
-                                    .bg(crate::theme::hairline(0.06)),
-                            )
-                            .child(detail_body(detail, detail_highlights[ix].clone(), theme));
-                    }
-                    if let Some((blob_ref, label)) = affordance {
-                        let loading = matches!(
-                            self.blob_details.get(&blob_ref),
-                            Some(BlobFetch::Loading(_))
-                        );
-                        let mut row = div()
-                            .id(SharedString::from(format!("{key}-blob")))
-                            .h(px(BLOB_AFFORDANCE_HEIGHT))
-                            .flex_none()
-                            .px(px(12.0))
-                            .flex()
-                            .items_center()
-                            .text_size(px(10.5))
-                            .text_color(theme.text_faint)
-                            .child(label);
-                        if !loading {
-                            row = row
-                                .cursor_pointer()
-                                .hover(|s| s.text_color(theme.text_muted))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.spawn_blob_fetch(blob_ref.clone(), cx);
-                                    cx.notify();
-                                }));
-                        }
-                        card = card.child(row);
-                    }
-                }
-                let card: AnyElement = if animating {
-                    let from = dfold.from;
-                    card.with_animation(
-                        SharedString::from(format!("{key}-tween{}", dfold.epoch)),
-                        RESIZE.animation(),
-                        move |el, t| el.h(px(motion::lerp(from, card_target, t))),
-                    )
-                    .into_any_element()
-                } else {
-                    card.h(px(card_target)).into_any_element()
-                };
-                let card = div().min_w_0().flex_1().child(card);
-                div()
-                    .w_full()
-                    .flex_none()
-                    .flex()
-                    .flex_row()
-                    // Guide rail: no fixed height — stretches to the card,
-                    // detail included.
-                    .child(
-                        div()
-                            .ml(px(12.0))
-                            .w(px(1.0))
-                            .flex_none()
-                            .bg(crate::theme::ink(0.08)),
-                    )
-                    .child(card)
-                    .into_any_element()
-            }));
-
-        // Fold body: 200ms committed-height tween on a USER toggle only — and
-        // only within a short window of the click. Auto-open (streaming) and
-        // content growth never tween, and a SETTLED fold renders at its static
-        // height: leaving the tween armed replayed it on every remount, which
-        // in a virtualized list means every scroll-back-into-view (only `open`
-        // toggles animate — composes with the stick spring).
+        let expandable = invocation.is_some() || detail.is_some() || affordance.is_some();
+        let fold = self.tool_details.get(row_id).copied().unwrap_or_default();
+        let open = expandable && fold.open.unwrap_or(false);
+        let detail_height = invocation.as_deref().map_or(0.0, detail_height)
+            + detail.as_deref().map_or(0.0, detail_height)
+            + if affordance.is_some() {
+                BLOB_AFFORDANCE_HEIGHT
+            } else {
+                0.0
+            };
+        let closed_height = CHIP_HEIGHT;
+        let open_height = closed_height + detail_height;
+        let target_height = if open { open_height } else { closed_height };
         let animating = fold.epoch > 0
             && fold
                 .toggled_at
                 .is_some_and(|at| at.elapsed() < FOLD_TWEEN_WINDOW);
-        let body: AnyElement = if animating {
+
+        let header = if expandable {
+            let toggle_key = row_id.clone();
+            activity_header(tool, open, expandable, theme)
+                .id(SharedString::from(format!("{row_id}-activity")))
+                .cursor_pointer()
+                .hover(|style| style.bg(crate::theme::ink(0.035)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let entry = this.tool_details.entry(toggle_key.clone()).or_default();
+                    let currently_open = entry.open.unwrap_or(false);
+                    entry.from = if currently_open {
+                        open_height
+                    } else {
+                        closed_height
+                    };
+                    entry.open = Some(!currently_open);
+                    entry.epoch += 1;
+                    entry.toggled_at = Some(Instant::now());
+                    cx.notify();
+                }))
+                .into_any_element()
+        } else {
+            activity_header(tool, open, expandable, theme).into_any_element()
+        };
+
+        let highlight = detail
+            .as_deref()
+            .filter(|_| open)
+            .and_then(|detail| self.tool_diff_highlight_for(row_id, 0, detail, cx));
+        let mut body = div()
+            .ml(px(26.0))
+            .mr(px(4.0))
+            .h(px(detail_height))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .border_l_1()
+            .border_color(crate::theme::hairline(0.06))
+            .bg(crate::theme::ink(0.018));
+        if open || animating {
+            if let Some(invocation) = invocation.as_deref() {
+                body = body
+                    .child(
+                        div()
+                            .h(px(DETAIL_SEPARATOR))
+                            .flex_none()
+                            .bg(crate::theme::hairline(0.06)),
+                    )
+                    .child(detail_body(invocation, None, theme));
+            }
+            if let Some(detail) = detail.as_deref() {
+                body = body
+                    .child(
+                        div()
+                            .h(px(DETAIL_SEPARATOR))
+                            .flex_none()
+                            .bg(crate::theme::hairline(0.06)),
+                    )
+                    .child(detail_body(detail, highlight, theme));
+            }
+            if let Some((blob_ref, label)) = affordance {
+                let loading = matches!(
+                    self.blob_details.get(&blob_ref),
+                    Some(BlobFetch::Loading(_))
+                );
+                let mut row = div()
+                    .id(SharedString::from(format!("{row_id}-blob")))
+                    .h(px(BLOB_AFFORDANCE_HEIGHT))
+                    .flex_none()
+                    .px(px(12.0))
+                    .flex()
+                    .items_center()
+                    .text_size(px(10.5))
+                    .text_color(theme.text_faint)
+                    .child(label);
+                if !loading {
+                    row = row
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(theme.text_muted))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.spawn_blob_fetch(blob_ref.clone(), cx);
+                            cx.notify();
+                        }));
+                }
+                body = body.child(row);
+            }
+        }
+
+        let column = div().w_full().flex().flex_col().child(header).child(body);
+        if animating {
             let from = fold.from;
-            div()
+            column
                 .overflow_hidden()
-                .child(chips)
                 .with_animation(
-                    SharedString::from(format!("{row_id}-fold{}", fold.epoch)),
+                    SharedString::from(format!("{row_id}-detail{}", fold.epoch)),
                     RESIZE.animation(),
-                    move |el, t| el.h(px(motion::lerp(from, target, t))),
+                    move |element, progress| {
+                        element.h(px(motion::lerp(from, target_height, progress)))
+                    },
                 )
                 .into_any_element()
         } else {
-            div()
+            column
+                .h(px(target_height))
                 .overflow_hidden()
-                .h(px(target))
-                .child(chips)
                 .into_any_element()
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .child(header)
-            .child(body)
-            .into_any_element()
+        }
     }
 }
 
@@ -4650,7 +4379,7 @@ fn tool_icon_path(call: &ToolCall) -> &'static str {
     }
 }
 
-/// The body of an expanded chip card, under the header's separator. Diffs
+/// The body of an expanded activity row. Diffs
 /// render through the changes pane's section body — the real component, with
 /// hunk headers, dual line-number gutters, accent bars, row washes, and
 /// syntax runs — so an inline tool diff is indistinguishable from the
@@ -4739,41 +4468,83 @@ fn detail_body(
     }
 }
 
-/// The chip's content row: icon tile + label + detail line (+ chevron tile
-/// when the chip expands). Shared between the plain chip and the header of an
-/// expandable chip card.
-fn chip_header_row(tool: &ToolItem, chevron: Option<bool>, theme: &Theme) -> gpui::Div {
-    let (label, detail) = tool_chip_content(&tool.call);
+/// Grok-style activity copy: the verb carries live/completed state while the
+/// argument stays put, so a streaming row resolves in place without changing
+/// its identity or growing extra status chrome.
+pub fn tool_activity_content(tool: &ToolItem) -> (&'static str, String) {
+    let (_, detail) = tool_chip_content(&tool.call);
+    use ToolCall::*;
+    let label = match (&tool.call, tool.resolved, tool.is_error) {
+        (Exec { .. }, _, true) => "Run failed",
+        (ReadFile { .. }, _, true) => "Read failed",
+        (WriteFile { .. }, _, true) => "Write failed",
+        (EditFile { .. } | ApplyPatch { .. }, _, true) => "Edit failed",
+        (Search { .. } | WebSearch { .. }, _, true) => "Search failed",
+        (Glob { .. }, _, true) => "List failed",
+        (WebFetch { .. }, _, true) => "Fetch failed",
+        (Todo { .. }, _, true) => "Update failed",
+        (Mcp { .. }, _, true) => "Tool failed",
+        (Task { .. }, _, true) => "Delegation failed",
+        (Unknown { .. }, _, true) => "Tool failed",
+        (Exec { .. }, true, false) => "Ran",
+        (ReadFile { .. }, true, false) => "Read",
+        (WriteFile { .. }, true, false) => "Wrote",
+        (EditFile { .. } | ApplyPatch { .. }, true, false) => "Edited",
+        (Search { .. } | WebSearch { .. }, true, false) => "Searched",
+        (Glob { .. }, true, false) => "Listed",
+        (WebFetch { .. }, true, false) => "Fetched",
+        (Todo { .. }, true, false) => "Updated",
+        (Mcp { .. }, true, false) => "Called",
+        (Task { .. }, true, false) => "Delegated",
+        (Unknown { .. }, true, false) => "Used",
+        (Exec { .. }, false, false) => "Running",
+        (ReadFile { .. }, false, false) => "Reading",
+        (WriteFile { .. }, false, false) => "Writing",
+        (EditFile { .. } | ApplyPatch { .. }, false, false) => "Editing",
+        (Search { .. } | WebSearch { .. }, false, false) => "Searching",
+        (Glob { .. }, false, false) => "Listing",
+        (WebFetch { .. }, false, false) => "Fetching",
+        (Todo { .. }, false, false) => "Updating",
+        (Mcp { .. }, false, false) => "Calling",
+        (Task { .. }, false, false) => "Delegating",
+        (Unknown { .. }, false, false) => "Using",
+    };
+    (label, detail)
+}
+
+/// One flat activity line. The only persistent ornament is the operation
+/// glyph; a chevron appears when invocation/evidence can be disclosed.
+fn activity_header(tool: &ToolItem, open: bool, expandable: bool, theme: &Theme) -> gpui::Div {
+    let (label, detail) = tool_activity_content(tool);
     let tint = if tool.is_error {
         theme.danger
+    } else if !tool.resolved {
+        theme.text
     } else {
         theme.text_muted
     };
     div()
-        .h(px(CHIP_CARD_HEIGHT))
+        .h(px(CHIP_HEIGHT))
         .w_full()
         .min_w_0()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .px(px(8.0))
-        .text_size(px(12.0))
+        .px(px(4.0))
+        .rounded(px(6.0))
+        .text_size(px(13.0))
         .child(
-            // Icon tile (`size-[18px] rounded-[5px] bg-white/[0.08]`,
-            // icon size-3).
             div()
                 .size(px(18.0))
                 .flex_none()
-                .rounded(px(5.0))
-                .bg(crate::theme::ink(0.08))
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(
                     crate::icons::icon(tool_icon_path(&tool.call))
-                        .size(px(12.0))
-                        .text_color(theme.text_muted),
+                        .size(px(15.0))
+                        .text_color(tint.opacity(if tool.resolved { 0.82 } else { 1.0 })),
                 ),
         )
         .child(
@@ -4789,26 +4560,35 @@ fn chip_header_row(tool: &ToolItem, chevron: Option<bool>, theme: &Theme) -> gpu
                 .min_w_0()
                 .truncate()
                 .text_color(if tool.is_error {
-                    theme.danger
+                    theme.danger.opacity(0.86)
                 } else {
-                    theme.text.opacity(0.85)
+                    theme.text.opacity(if tool.resolved { 0.72 } else { 0.88 })
                 })
                 .child(SharedString::from(detail)),
         )
-        .when_some(chevron, |row, open| {
-            // Output/diff affordance: a chevron tile matching the group
-            // header's, flipped while the detail body is open.
+        .when(!tool.resolved, |row| {
             row.child(
                 div()
-                    .size(px(18.0))
+                    .size(px(10.0))
                     .flex_none()
-                    .rounded(px(5.0))
-                    .bg(crate::theme::ink(0.06))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .text_color(theme.accent.opacity(0.82))
+                    .child(SharedString::from("•")),
+            )
+        })
+        .when(expandable, |row| {
+            row.child(
+                div()
+                    .size(px(16.0))
+                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_size(px(10.0))
-                    .text_color(theme.text_muted.opacity(0.8))
+                    .text_color(theme.text_faint)
                     .child(SharedString::from(if open { "▾" } else { "▸" })),
             )
         })
@@ -4866,45 +4646,6 @@ fn subagent_roster(activity: &zeron_proto::view::SubagentActivity, theme: &Theme
                         .child(SharedString::from(run.description.clone())),
                 )
         }))
-        .into_any_element()
-}
-
-/// The header row of an expandable chip card.
-fn chip_header(tool: &ToolItem, open: bool, theme: &Theme) -> gpui::Div {
-    chip_header_row(tool, Some(open), theme)
-}
-
-/// A plain (non-expandable) chip: guide rail + bordered card.
-fn tool_chip(tool: &ToolItem, theme: &Theme) -> AnyElement {
-    div()
-        .h(px(CHIP_HEIGHT))
-        .w_full()
-        .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
-        // Guide rail: hairline centered under the header's chevron tile.
-        .child(
-            div()
-                .ml(px(12.0))
-                .h_full()
-                .w(px(1.0))
-                .flex_none()
-                .bg(crate::theme::ink(0.08)),
-        )
-        .child(
-            div()
-                .ml(px(12.0))
-                .h(px(CHIP_CARD_HEIGHT))
-                .min_w_0()
-                .flex_1()
-                .overflow_hidden()
-                .rounded(px(9.0))
-                .border_1()
-                .border_color(crate::theme::hairline(0.07))
-                .bg(crate::theme::ink(0.03))
-                .child(chip_header_row(tool, None, theme)),
-        )
         .into_any_element()
 }
 
@@ -5386,6 +5127,19 @@ mod tests {
         }
     }
 
+    fn tool_item(call: ToolCall, resolved: bool, is_error: bool) -> ToolItem {
+        ToolItem {
+            invocation: call_block(&call).map(Arc::new),
+            call,
+            is_error,
+            resolved,
+            detail: None,
+            output_ref: None,
+            output_bytes: None,
+            diff_ref: None,
+        }
+    }
+
     const MD: &str = "# Title\n\npara one\n\n```rust\nlet x = 1;\n```";
 
     fn task_part(id: &str, description: &str, agent: Option<&str>, resolved: bool) -> MessagePart {
@@ -5603,7 +5357,7 @@ mod tests {
         // Sibling markdown blocks from the same part: md block gap.
         assert_eq!(top_gap_for(Some(&rows[0]), &rows[1]), render::MD_BLOCK_GAP);
         assert_eq!(top_gap_for(Some(&rows[1]), &rows[2]), render::MD_BLOCK_GAP);
-        // Markdown → tool group and tool group → next part: block gap.
+        // Markdown → tool activity and tool activity → next part: block gap.
         assert_eq!(top_gap_for(Some(&rows[2]), &rows[3]), GAP_BLOCK);
         assert_eq!(top_gap_for(Some(&rows[3]), &rows[4]), GAP_BLOCK);
         // Turn starts get the turn gap regardless.
@@ -5611,7 +5365,7 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_tools_fold_into_groups_between_text() {
+    fn streamed_tools_project_as_stable_chronological_activity_rows() {
         let entry = assistant(
             "m2",
             MessageStatus::Complete,
@@ -5625,61 +5379,72 @@ mod tests {
         );
         let rows = rows_for_entry(&entry, false, &mut parse);
         let ids: Vec<&str> = rows.iter().map(|r| r.id.as_ref()).collect();
-        assert_eq!(ids, ["m2#t0.0", "m2#g0", "m2#t1.0", "m2#g1"]);
-        let RowKind::ToolGroup { tools, .. } = &rows[1].kind else {
-            panic!("group expected")
+        assert_eq!(ids, ["m2#t0.0", "m2#a", "m2#b", "m2#t1.0", "m2#c"]);
+        let RowKind::ToolActivity { tool, streaming } = &rows[1].kind else {
+            panic!("tool activity expected")
         };
-        assert_eq!(tools.len(), 2);
+        assert_eq!(
+            tool.call,
+            ToolCall::Exec {
+                command: "ls".into()
+            }
+        );
+        assert!(!streaming);
         assert!(rows[0].turn_start && !rows[1].turn_start);
     }
 
     #[test]
-    fn trailing_group_auto_opens_only_while_streaming() {
+    fn tool_activity_keeps_its_id_when_the_turn_settles() {
         let parts = vec![text_part("t0", "hi"), tool_part("a", "ls")];
         let streaming = assistant("m3", MessageStatus::Streaming, parts.clone());
-        let rows = rows_for_entry(&streaming, false, &mut parse);
-        let RowKind::ToolGroup { auto_open, .. } = rows[1].kind else {
+        let live_rows = rows_for_entry(&streaming, false, &mut parse);
+        let RowKind::ToolActivity {
+            streaming: is_streaming,
+            ..
+        } = live_rows[1].kind
+        else {
             panic!()
         };
-        assert!(auto_open, "trailing group opens while streaming");
+        assert!(is_streaming);
+        assert!(!Transcript::has_completed_response(&live_rows));
 
         let complete = assistant("m3", MessageStatus::Complete, parts);
-        let rows = rows_for_entry(&complete, false, &mut parse);
-        let RowKind::ToolGroup { auto_open, .. } = rows[1].kind else {
+        let settled_rows = rows_for_entry(&complete, false, &mut parse);
+        let RowKind::ToolActivity {
+            streaming: is_streaming,
+            ..
+        } = settled_rows[1].kind
+        else {
             panic!()
         };
-        assert!(!auto_open);
-
-        // A non-trailing group never auto-opens.
-        let mid = assistant(
-            "m4",
-            MessageStatus::Streaming,
-            vec![tool_part("a", "ls"), text_part("t0", "hi")],
-        );
-        let rows = rows_for_entry(&mid, false, &mut parse);
-        let RowKind::ToolGroup { auto_open, .. } = rows[0].kind else {
-            panic!()
-        };
-        assert!(!auto_open);
+        assert!(!is_streaming);
+        assert_eq!(live_rows[1].id, settled_rows[1].id);
+        assert_ne!(live_rows[1].version, settled_rows[1].version);
+        assert!(Transcript::has_completed_response(&settled_rows));
     }
 
     #[test]
-    fn long_streaming_tool_group_stays_compact_by_default() {
+    fn appending_to_a_long_tool_stream_only_splices_the_new_activity_row() {
         let mut parts = vec![text_part("t0", "working")];
         for ix in 0..6 {
             parts.push(tool_part(&format!("patch-{ix}"), "apply_patch"));
         }
-        let streaming = assistant("m-long", MessageStatus::Streaming, parts);
-
-        let rows = rows_for_entry(&streaming, false, &mut parse);
-        let RowKind::ToolGroup { tools, auto_open } = &rows[1].kind else {
-            panic!("tool group expected")
-        };
-        assert_eq!(tools.len(), 6);
-        assert!(
-            !auto_open,
-            "a long live tool group should show its compact summary until opened"
+        let before = rows_for_entry(
+            &assistant("m-long", MessageStatus::Streaming, parts.clone()),
+            false,
+            &mut parse,
         );
+        parts.push(tool_part("patch-6", "apply_patch"));
+        let after = rows_for_entry(
+            &assistant("m-long", MessageStatus::Streaming, parts),
+            false,
+            &mut parse,
+        );
+
+        assert_eq!(before.len(), 7);
+        assert_eq!(after.len(), 8);
+        assert_eq!(diff_rows(&before, &after), Some((7..7, 1)));
+        assert!(matches!(after[7].kind, RowKind::ToolActivity { .. }));
     }
 
     #[test]
@@ -6034,13 +5799,49 @@ mod tests {
         assert_eq!(label, "Run");
         assert_eq!(detail, "set -e fixture_in_original=0 grep -c \"x\"");
         assert!(!detail.contains('\n'));
-        // The chip row height is a constant, independent of content shape.
-        assert_eq!(chips_height(1), CHIPS_TOP_PAD + CHIP_HEIGHT);
+        // The activity row height is constant, independent of content shape.
+        assert_eq!(chips_height(1), CHIP_HEIGHT);
         // Every detail kind is sanitized (MCP inputs / queries are model text).
         let (_, q) = tool_chip_content(&ToolCall::WebSearch {
             query: "line one\nline two".into(),
         });
         assert_eq!(q, "line one line two");
+    }
+
+    #[test]
+    fn activity_copy_progresses_from_live_to_settled_without_losing_the_argument() {
+        let live = tool_item(
+            ToolCall::ReadFile {
+                path: "src/stream.rs".into(),
+            },
+            false,
+            false,
+        );
+        let done = tool_item(live.call.clone(), true, false);
+        let failed = tool_item(live.call.clone(), true, true);
+
+        assert_eq!(
+            tool_activity_content(&live),
+            ("Reading", "src/stream.rs".into())
+        );
+        assert_eq!(
+            tool_activity_content(&done),
+            ("Read", "src/stream.rs".into())
+        );
+        assert_eq!(
+            tool_activity_content(&failed),
+            ("Read failed", "src/stream.rs".into())
+        );
+        assert_eq!(
+            tool_activity_content(&tool_item(
+                ToolCall::Glob {
+                    pattern: "src/**/*.rs".into(),
+                },
+                true,
+                false,
+            )),
+            ("Listed", "src/**/*.rs".into())
+        );
     }
 
     #[test]
@@ -6190,11 +5991,8 @@ mod tests {
     #[test]
     fn chips_height_is_analytic() {
         assert_eq!(chips_height(0), 0.0);
-        assert_eq!(chips_height(1), CHIPS_TOP_PAD + CHIP_HEIGHT);
-        assert_eq!(
-            chips_height(3),
-            CHIPS_TOP_PAD + 3.0 * CHIP_HEIGHT + 2.0 * CHIP_GAP
-        );
+        assert_eq!(chips_height(1), CHIP_HEIGHT);
+        assert_eq!(chips_height(3), 3.0 * CHIP_HEIGHT);
     }
 
     #[test]

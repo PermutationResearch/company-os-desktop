@@ -12,6 +12,9 @@ impl Shell {
     /// chats frame has synced (manual selection wins; no chats → the
     /// new-session canvas shows).
     pub(super) fn boot_select_chat(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.route, Route::Chat) {
+            return;
+        }
         let first = {
             let state = self.state.read(cx);
             if !state.chats_synced || state.selected_chat.is_some() || state.auto_selected {

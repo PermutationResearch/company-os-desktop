@@ -30,6 +30,7 @@
 //!   always ends with `Done { status: Interrupted }`.
 
 mod cursor;
+mod desktop_control;
 mod normalize;
 
 use std::collections::{HashMap, VecDeque};
@@ -118,6 +119,11 @@ fn prepare_session_prompt(
     text: &str,
 ) -> String {
     let prompt = prompt_transform(reasoning, text);
+    if governed && matches!(harness, HarnessId::ClaudeCode | HarnessId::Codex) {
+        return format!(
+            "Company OS delegation contract: this is a governed provider run. Never use the provider's native subagent or Task action, launch another provider runtime, or imply that a provider-native child is governed. When this run has subagent capability enabled, use the Company OS tool `company_os_delegate_subagent`; it creates a governed Company OS child task/run with its own scope, policy, approvals, memory/context, and receipts. Give delegation an explicit bounded role, directive, workspace scope, and completion condition. If the Company OS delegation tool is unavailable, continue without delegation or ask the operator.\n\n{prompt}"
+        );
+    }
     if governed
         && matches!(
             harness,
@@ -942,12 +948,15 @@ fn governed_mcp_servers(runtime: Option<&GovernedRuntime>) -> Result<Vec<Value>,
     .into_iter()
     .map(|(name, value)| json!({ "name": name, "value": value }))
     .collect::<Vec<_>>();
-    Ok(vec![json!({
+    let desktop = desktop_control::descriptor(runtime, command, &env);
+    let mut descriptors = vec![json!({
         "name": "company-os",
         "command": command,
         "args": ["--mcp"],
         "env": env,
-    })])
+    })];
+    descriptors.extend(desktop);
+    Ok(descriptors)
 }
 
 fn require_company_os_run_model(launch: Option<&CompanyOsLaunch>) -> Result<(), HarnessError> {
@@ -1388,6 +1397,7 @@ impl AcpHarness {
             {
                 cmd.env(name, value);
             }
+            cmd.env("HSM_COMPANY_DESKTOP_API_BASE", &runtime.binding.api_base);
         } else {
             crate::compose_child_path(&mut cmd, &exe);
         }
@@ -1806,6 +1816,11 @@ impl Harness for AcpHarness {
             HarnessExecutionLane::LocalDevelopment
         }
     }
+    fn authoritative_prompt_end(&self) -> bool {
+        // ACP session/prompt owns a prompted turn until its response. Tool
+        // completion, usage, and stream silence are not completion signals.
+        true
+    }
     fn supports_steering(&self) -> bool {
         self.spec.id != HarnessId::CompanyOs && self.governed_provider.is_none()
     }
@@ -1847,7 +1862,7 @@ impl Harness for AcpHarness {
                 self.spec.id,
                 HarnessId::OpenRouter | HarnessId::Pi | HarnessId::Omp
             ) {
-                (self.spec.models)()
+                crate::governed_catalog::governed_static_catalog((self.spec.models)())
             } else if let Some(models) = self.models_cache.get() {
                 models.clone()
             } else {
@@ -2365,9 +2380,7 @@ fn advertised_model_values(session_response: &Value) -> String {
         .map(|options| {
             options
                 .iter()
-                .filter(|option| {
-                    option.get("category").and_then(Value::as_str) == Some("model")
-                })
+                .filter(|option| option.get("category").and_then(Value::as_str) == Some("model"))
                 .flat_map(|option| {
                     option
                         .get("options")
@@ -2500,7 +2513,12 @@ fn openrouter_company_os_mcp_events(update: &Value) -> Option<Vec<AgentEvent>> {
             vec![AgentEvent::ToolCall {
                 id: id.to_owned(),
                 call: ToolCall::Mcp {
-                    server: "company-os".to_owned(),
+                    server: if desktop_control::is_desktop_tool(tool) {
+                        "company-os-desktop"
+                    } else {
+                        "company-os"
+                    }
+                    .to_owned(),
                     tool: tool.to_owned(),
                     input: Some(input),
                 },
@@ -2638,14 +2656,20 @@ async fn governed_turn_outcome(
         DoneStatus::Interrupted => "cancelled",
         DoneStatus::Errored => "failed",
     };
+    let usage = crate::company_auth::TurnReceiptUsage {
+        input_tokens: evidence.input_tokens,
+        output_tokens: evidence.output_tokens,
+        tool_calls: evidence.mcp_tools.iter().cloned().collect(),
+    };
     match runtime
         .binding
-        .record_runtime_turn_outcome(
+        .record_runtime_turn_outcome_with_evidence(
             &runtime.grant,
             *turn_sequence,
             outcome,
             Some(&summary),
             error.as_deref(),
+            usage,
         )
         .await
     {
@@ -2836,7 +2860,7 @@ fn verify_native_action_denial(
             server,
             tool,
             input,
-        } if server == "company-os"
+        } if desktop_control::is_company_tool(server, tool)
             && tool.starts_with("company_os_")
             && status.kind == "mcp"
             && status.tool_name == *tool
@@ -2848,6 +2872,23 @@ fn verify_native_action_denial(
             Ok(())
         }
         ToolCall::Mcp { .. } => Err("Company OS denial receipt MCP binding does not match".into()),
+        ToolCall::Unknown {
+            input: Some(arguments),
+            ..
+        } if status.kind == "unsupported"
+            && status.tool_name == "todo"
+            && status.command_digest.as_deref()
+                == Some(mcp_arguments_receipt_digest(arguments).as_str()) =>
+        {
+            // Older hooks sent OMP's presentation-only todo widget through
+            // native-action authority. New hooks bypass it entirely, but an
+            // exact immutable denial from an already-running session must be
+            // recognized as a cancellation rather than killing the turn.
+            Ok(())
+        }
+        ToolCall::Unknown { .. } if status.kind == "unsupported" && status.tool_name == "todo" => {
+            Err("Company OS denial receipt todo binding does not match".into())
+        }
         _ => Err("Company OS denial receipt cannot verify this native action kind".into()),
     }
 }
@@ -2921,7 +2962,8 @@ fn native_action_disposition_for_contract(
             NativeActionDisposition::ReadOnly
         }
         ToolCall::Mcp { server, tool, .. }
-            if server == "company-os" && grant.mcp_tools.iter().any(|allowed| allowed == tool) =>
+            if desktop_control::is_company_tool(server, tool)
+                && grant.mcp_tools.iter().any(|allowed| allowed == tool) =>
         {
             NativeActionDisposition::BrokeredMcp
         }
@@ -4906,7 +4948,7 @@ async fn run_session_inner(
     // instead of watchdog-length. Gated to Claude — the one adapter whose
     // cost semantics are verified end-of-turn-only.
     const COST_HINT_GRACE: Duration = Duration::from_secs(1);
-    let cost_hint_enabled = harness == HarnessId::ClaudeCode;
+    let cost_hint_enabled = false;
     // BLANKET dropped-reply settle, adapter-agnostic: any ACP agent whose
     // prompt response goes missing must not strand the turn. Signals that
     // exist in core ACP stand in for the adapter-specific cost frame: once
@@ -4929,18 +4971,10 @@ async fn run_session_inner(
     // cost-frame hint above, `noRunningTurn` steering evidence); the
     // engine watchdog backstops anything left.
     // `ZERON_ACP_QUIET_SETTLE_MS` overrides; 0 disables.
-    let quiet_settle: Option<Duration> = if cost_hint_enabled {
-        None
-    } else {
-        match std::env::var("ZERON_ACP_QUIET_SETTLE_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-        {
-            Some(0) => None,
-            Some(ms) => Some(Duration::from_millis(ms)),
-            None => Some(Duration::from_secs(30)),
-        }
-    };
+    // Silence is not a turn boundary. The retired env knob is intentionally
+    // ignored: a slow model may pause after text, tools, or usage and still
+    // own the outstanding ACP prompt.
+    let quiet_settle: Option<Duration> = None;
     let mut last_update_at = tokio::time::Instant::now();
     let mut turn_content_seen = false;
     // A steering injection makes the cost hint unsafe for the REST of the
@@ -5869,6 +5903,36 @@ mod tests {
     }
 
     #[test]
+    fn governed_subscription_prompt_forbids_native_subagents() {
+        for harness in [HarnessId::ClaudeCode, HarnessId::Codex] {
+            let prompt = prepare_session_prompt(
+                harness,
+                true,
+                identity_transform,
+                None,
+                "Delegate the bounded research task.",
+            );
+            assert!(prompt.contains("Never use the provider's native subagent or Task action"));
+            assert!(prompt.contains("`company_os_delegate_subagent`"));
+            assert!(prompt.contains("governed Company OS child task/run"));
+        }
+    }
+
+    #[test]
+    fn direct_subscription_prompt_has_no_governed_delegation_contract() {
+        for harness in [HarnessId::ClaudeCode, HarnessId::Codex] {
+            let prompt = prepare_session_prompt(
+                harness,
+                false,
+                identity_transform,
+                None,
+                "Explain this repository.",
+            );
+            assert_eq!(prompt, "Explain this repository.");
+        }
+    }
+
+    #[test]
     fn direct_omp_prompt_does_not_claim_a_governed_company_os_bridge() {
         let prompt = prepare_session_prompt(
             HarnessId::Omp,
@@ -6525,7 +6589,9 @@ mod tests {
             expires_at_unix: i64::MAX,
         };
         let ledger: NativeActionLedger = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let partial = ToolCall::ReadFile { path: String::new() };
+        let partial = ToolCall::ReadFile {
+            path: String::new(),
+        };
         let complete = ToolCall::ReadFile {
             path: "/tmp/notes.md".into(),
         };
@@ -6570,9 +6636,16 @@ mod tests {
     fn turn_receipt_tracks_visible_output() {
         let mut receipt = TurnReceiptEvidence::default();
         assert!(!receipt.saw_output);
-        receipt.observe_event(&AgentEvent::ReasoningDelta { text: "thinking".into() });
-        assert!(!receipt.saw_output, "reasoning alone is not a visible answer");
-        receipt.observe_event(&AgentEvent::TextDelta { text: String::new() });
+        receipt.observe_event(&AgentEvent::ReasoningDelta {
+            text: "thinking".into(),
+        });
+        assert!(
+            !receipt.saw_output,
+            "reasoning alone is not a visible answer"
+        );
+        receipt.observe_event(&AgentEvent::TextDelta {
+            text: String::new(),
+        });
         assert!(!receipt.saw_output, "an empty delta is not output");
         receipt.observe_event(&AgentEvent::TextDelta { text: "hi".into() });
         assert!(receipt.saw_output);
@@ -8195,6 +8268,61 @@ mod tests {
             },
         )
         .expect("an exactly bound typed MCP denial should let the governed turn continue");
+    }
+
+    #[test]
+    fn verified_legacy_omp_todo_denial_is_accepted_for_turn_continuation() {
+        let arguments = json!({
+            "op": "init",
+            "list": [{
+                "phase": "Execution",
+                "items": ["Fix the regression", "Verify the fix"],
+            }],
+        });
+        let command_digest = mcp_arguments_receipt_digest(&arguments);
+        let (grant, reference, mut status) = mcp_denial_fixture("todo", &command_digest);
+        status.kind = "unsupported".into();
+
+        verify_native_action_denial(
+            &grant,
+            &reference,
+            &status,
+            &ToolCall::Unknown {
+                name: "Tracking current work".into(),
+                input: Some(arguments),
+            },
+        )
+        .expect("an exactly bound legacy todo denial should not kill the governed turn");
+    }
+
+    #[test]
+    fn legacy_omp_todo_denial_cannot_be_replayed_for_different_arguments() {
+        let authorized_arguments = json!({
+            "op": "init",
+            "list": [{"phase": "Execution", "items": ["Fix the regression"]}],
+        });
+        let command_digest = mcp_arguments_receipt_digest(&authorized_arguments);
+        let (grant, reference, mut status) = mcp_denial_fixture("todo", &command_digest);
+        status.kind = "unsupported".into();
+
+        let error = verify_native_action_denial(
+            &grant,
+            &reference,
+            &status,
+            &ToolCall::Unknown {
+                name: "Tracking current work".into(),
+                input: Some(json!({
+                    "op": "init",
+                    "list": [{"phase": "Execution", "items": ["Run something else"]}],
+                })),
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            "Company OS denial receipt todo binding does not match"
+        );
     }
 
     #[test]

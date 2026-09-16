@@ -619,7 +619,11 @@ impl Shell {
                 let time_ago: SharedString =
                     format_time_ago(chat.last_message_at.unwrap_or(chat.created_at), now).into();
                 let is_selected = selected.as_deref() == Some(chat.id.as_str());
-                let height = super::CHAT_ROW_HEIGHT;
+                let height = if is_selected {
+                    super::SELECTED_CHAT_ROW_HEIGHT
+                } else {
+                    super::CHAT_ROW_HEIGHT
+                };
                 let harness = chat.config.as_ref().map(|c| c.harness);
                 let element = self.render_chat_row(
                     chat.id.clone(),

@@ -120,9 +120,7 @@ pub fn set_mode(mode: AppearanceMode, cx: &mut App) {
 /// snapshot from here would silently roll back a pane resize the user made
 /// seconds earlier. Reloading keeps this to the one field we own.
 fn persist(mode: AppearanceMode, data_dir: &Path) {
-    let mut settings = UiSettings::load(data_dir);
-    settings.appearance = mode;
-    if let Err(err) = settings.save(data_dir) {
+    if let Err(err) = UiSettings::update(data_dir, |settings| settings.appearance = mode) {
         tracing::warn!(error = %err, "could not persist appearance");
     }
 }

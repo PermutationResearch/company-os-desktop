@@ -26,19 +26,42 @@
 
 const DISABLE_ENV: &str = "ZERON_DISABLE_NOTIFICATIONS";
 
+fn activations() -> &'static std::sync::Mutex<std::collections::VecDeque<String>> {
+    static ACTIVATIONS: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<String>>> =
+        std::sync::OnceLock::new();
+    ACTIVATIONS.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
+}
+
+fn push_activation(chat_id: String) {
+    let mut queue = activations()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if queue.back() != Some(&chat_id) {
+        queue.push_back(chat_id);
+    }
+}
+
+/// Return the next chat selected by a desktop-notification click.
+pub fn take_activation() -> Option<String> {
+    activations()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .pop_front()
+}
+
 /// Post a desktop banner. Call from the main thread (the macOS native path
 /// talks to AppKit); slow paths (spawning a CLI) hop to a background thread.
 /// Silently a no-op when disabled or no notifier is available.
-pub fn post(title: &str, body: &str) {
+pub fn post(title: &str, body: &str, chat_id: &str) {
     if std::env::var_os(DISABLE_ENV).is_some() {
         return;
     }
-    post_impl(title, body);
+    post_impl(title, body, chat_id);
 }
 
 #[cfg(target_os = "macos")]
-fn post_impl(title: &str, body: &str) {
-    if post_user_notification(title, body) {
+fn post_impl(title: &str, body: &str, chat_id: &str) {
+    if post_user_notification(title, body, chat_id) {
         return;
     }
     let script = format!(
@@ -69,7 +92,7 @@ const MACOS_BUNDLE_ID: &std::ffi::CStr = c"com.hsmii.companyos.desktop";
 /// no bundle (dev runs — `defaultUserNotificationCenter` is nil there) and
 /// the installed-app identity can't be adopted either.
 #[cfg(target_os = "macos")]
-fn post_user_notification(title: &str, body: &str) -> bool {
+fn post_user_notification(title: &str, body: &str, chat_id: &str) -> bool {
     use objc::runtime::{Class, Object};
     use objc::{class, msg_send, sel, sel_impl};
     // Defensive lookup (not `class!`, which panics if the class is ever
@@ -77,9 +100,10 @@ fn post_user_notification(title: &str, body: &str) -> bool {
     let Some(center_class) = Class::get("NSUserNotificationCenter") else {
         return false;
     };
-    let (Ok(title), Ok(body)) = (
+    let (Ok(title), Ok(body), Ok(chat_id)) = (
         std::ffi::CString::new(title.replace('\0', "")),
         std::ffi::CString::new(body.replace('\0', "")),
+        std::ffi::CString::new(chat_id.replace('\0', "")),
     ) else {
         return false;
     };
@@ -100,6 +124,9 @@ fn post_user_notification(title: &str, body: &str) -> bool {
         let _: () = msg_send![note, setTitle: ns_title];
         let ns_body: *mut Object = msg_send![class!(NSString), stringWithUTF8String: body.as_ptr()];
         let _: () = msg_send![note, setInformativeText: ns_body];
+        let ns_chat_id: *mut Object =
+            msg_send![class!(NSString), stringWithUTF8String: chat_id.as_ptr()];
+        let _: () = msg_send![note, setIdentifier: ns_chat_id];
         let _: () = msg_send![center, deliverNotification: note];
         let _: () = msg_send![note, release];
     }
@@ -128,6 +155,33 @@ mod delegate {
         YES
     }
 
+    extern "C" fn did_activate(
+        _this: &Object,
+        _sel: Sel,
+        _center: *mut Object,
+        notification: *mut Object,
+    ) {
+        if notification.is_null() {
+            return;
+        }
+        unsafe {
+            let identifier: *mut Object = msg_send![notification, identifier];
+            if !identifier.is_null() {
+                let utf8: *const std::os::raw::c_char = msg_send![identifier, UTF8String];
+                if !utf8.is_null()
+                    && let Ok(chat_id) = std::ffi::CStr::from_ptr(utf8).to_str()
+                    && !chat_id.is_empty()
+                {
+                    super::push_activation(chat_id.to_string());
+                }
+            }
+            let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+            if !app.is_null() {
+                let _: () = msg_send![app, activateIgnoringOtherApps: YES];
+            }
+        }
+    }
+
     /// The leaked delegate singleton (as usize — raw pointers aren't `Sync`).
     /// Leaked deliberately: the center's `delegate` property is weak.
     pub(super) fn always_present() -> *mut Object {
@@ -138,6 +192,10 @@ mod delegate {
             decl.add_method(
                 sel!(userNotificationCenter:shouldPresentNotification:),
                 should_present as extern "C" fn(&Object, Sel, *mut Object, *mut Object) -> BOOL,
+            );
+            decl.add_method(
+                sel!(userNotificationCenter:didActivateNotification:),
+                did_activate as extern "C" fn(&Object, Sel, *mut Object, *mut Object),
             );
             let class = decl.register();
             let instance: *mut Object = msg_send![class, new];
@@ -234,7 +292,7 @@ fn applescript_escape(text: &str) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn post_impl(title: &str, body: &str) {
+fn post_impl(title: &str, body: &str, _chat_id: &str) {
     let (title, body) = (title.to_string(), body.to_string());
     std::thread::spawn(move || {
         // `--` ends option parsing: session titles are model-generated, so a
@@ -253,7 +311,7 @@ fn post_impl(title: &str, body: &str) {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn post_impl(_title: &str, _body: &str) {}
+fn post_impl(_title: &str, _body: &str, _chat_id: &str) {}
 
 #[cfg(test)]
 mod tests {
@@ -268,5 +326,16 @@ mod tests {
         );
         // Raw newlines would end the AppleScript statement mid-literal.
         assert_eq!(applescript_escape("two\nlines\r\n"), "two lines  ");
+    }
+
+    #[test]
+    fn activation_queue_deduplicates_adjacent_clicks_and_preserves_order() {
+        while take_activation().is_some() {}
+        push_activation("chat-a".into());
+        push_activation("chat-a".into());
+        push_activation("chat-b".into());
+        assert_eq!(take_activation().as_deref(), Some("chat-a"));
+        assert_eq!(take_activation().as_deref(), Some("chat-b"));
+        assert_eq!(take_activation(), None);
     }
 }

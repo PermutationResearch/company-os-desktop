@@ -44,6 +44,11 @@ impl SkillIndex {
         let mut seen = HashSet::new();
         for root in roots {
             let root = expand_home(root);
+            // The desktop process and the spawned provider do not necessarily
+            // share a relative cwd. Store canonical paths in the prompt index
+            // so an on-demand native read addresses the file we actually
+            // inspected while building the catalog.
+            let root = fs::canonicalize(&root).unwrap_or(root);
             let mut paths = Vec::new();
             collect_skill_files(&root, &mut paths, MAX_SCAN_FILES);
             paths.sort();
@@ -111,6 +116,7 @@ impl SkillIndex {
         let mut lines = vec![
             "## Relevant skills (index only)".to_owned(),
             "The entries below are the only default skill collection for this turn. Full instructions are not loaded. If one is directly relevant, read its listed `SKILL.md` with your file-reading tool before acting. Do not scan unrelated skill collections unless explicitly requested.".to_owned(),
+            "File-tool contract: every listed path is canonical and exact. Read it as listed. A search tool's `path` names exactly one directory. Never join multiple directories with semicolons or other delimiters; issue one search per directory or search their common workspace root. If a read or search fails, inspect the current directory and target existence, then retry with corrected arguments before concluding the content is missing.".to_owned(),
             String::new(),
         ];
         for entry in &self.entries {
@@ -529,5 +535,37 @@ mod tests {
         let dir = tempdir().unwrap();
         write_skill(dir.path(), "reader", "read files", "full");
         assert_eq!(prompt_with_index(dir.path(), "say hello"), "say hello");
+    }
+
+    #[test]
+    fn prompt_contract_forbids_joining_multiple_search_roots() {
+        let dir = tempdir().unwrap();
+        write_skill(dir.path(), "reader", "read repository files", "full");
+        let prompt = SkillIndex::from_roots(&[dir.path().to_path_buf()])
+            .relevant_to("read repository files", 8)
+            .prompt_block();
+
+        assert!(prompt.contains("Never join multiple directories with semicolons"));
+        assert!(prompt.contains("retry with corrected arguments"));
+    }
+
+    #[test]
+    fn indexed_skill_paths_are_absolute_even_for_relative_roots() {
+        let current = std::env::current_dir().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("zeron-skill-relative-")
+            .tempdir_in(&current)
+            .unwrap();
+        write_skill(dir.path(), "reader", "read repository files", "full");
+        let relative_root = dir.path().strip_prefix(&current).unwrap().to_path_buf();
+        let index = SkillIndex::from_roots(&[relative_root]);
+
+        assert_eq!(index.entries().len(), 1);
+        assert!(index.entries()[0].path.is_absolute());
+        assert!(
+            index
+                .prompt_block()
+                .contains(index.entries()[0].path.to_string_lossy().as_ref())
+        );
     }
 }

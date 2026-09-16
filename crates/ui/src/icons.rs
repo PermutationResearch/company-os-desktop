@@ -145,6 +145,18 @@ icon_assets![
     (GROK_MARK, "grok-mark"),
     (HERMES_MARK, "hermes-mark"),
     (PI_MARK, "pi-mark"),
+    // Company connector provider marks. These are deliberately embedded so
+    // the registry remains available before the web console has loaded.
+    (GITHUB_MARK, "github-mark"),
+    (SLACK_MARK, "slack-mark"),
+    (NOTION_MARK, "notion-mark"),
+    (GMAIL_MARK, "gmail-mark"),
+    (OUTLOOK_MARK, "outlook-mark"),
+    (GOOGLE_ADS_MARK, "google-ads-mark"),
+    (STRIPE_MARK, "stripe-mark"),
+    (OPENAPI_MARK, "openapi-mark"),
+    (BASELAYER_MARK, "baselayer-mark"),
+    (CONNECTOR_MARK, "connector-mark"),
 ];
 
 /// The Claude mark's brand orange (`#D97757`) — zeron keeps it even on the

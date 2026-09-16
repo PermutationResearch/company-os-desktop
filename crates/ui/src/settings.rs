@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 pub mod accounts;
 pub mod appearance;
 pub mod archived;
+pub mod backgrounds;
 pub mod composer;
 pub mod devices;
 pub mod extensions;
@@ -43,6 +44,7 @@ pub const TERMINAL_DEFAULT_HEIGHT: f32 = 280.0;
 pub const SAVE_DEBOUNCE_MS: u64 = 400;
 
 const FILE_NAME: &str = "ui-settings.json";
+static SETTINGS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -95,6 +97,8 @@ pub struct UiSettings {
     pub keymap: KeymapConfig,
     /// Light/dark preference. Defaults to following the OS.
     pub appearance: crate::appearance::AppearanceMode,
+    /// Background shared by new and existing chats on this device.
+    pub chat_background: crate::background::preferences::BackgroundSettings,
 }
 
 impl Default for UiSettings {
@@ -117,6 +121,7 @@ impl Default for UiSettings {
             terminal_open: false,
             keymap: KeymapConfig::default(),
             appearance: crate::appearance::AppearanceMode::default(),
+            chat_background: crate::background::preferences::BackgroundSettings::default(),
         }
     }
 }
@@ -298,6 +303,7 @@ pub fn display_combo(combo: &str) -> String {
 impl UiSettings {
     /// Clamp widths into their legal ranges (also heals NaN to defaults).
     pub fn clamped(mut self) -> Self {
+        self.chat_background.normalize();
         self.sidebar_width = clamp_or(
             self.sidebar_width,
             SIDEBAR_MIN,
@@ -335,6 +341,35 @@ impl UiSettings {
 
     /// Write atomically (temp file + rename) so a crash mid-write never corrupts.
     pub fn save(&self, data_dir: &Path) -> io::Result<()> {
+        let _guard = SETTINGS_WRITE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.write_atomic(data_dir)
+    }
+
+    /// Apply a single preference change to the latest file under the same lock
+    /// used by debounced shell writes.
+    pub fn update(data_dir: &Path, update: impl FnOnce(&mut Self)) -> io::Result<()> {
+        let _guard = SETTINGS_WRITE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut settings = Self::load(data_dir);
+        update(&mut settings);
+        settings.write_atomic(data_dir)
+    }
+
+    /// The shell owns layout/keymap settings. Appearance and background can
+    /// change while its debounced snapshot is waiting on the executor.
+    pub fn save_shell(&self, data_dir: &Path) -> io::Result<()> {
+        Self::update(data_dir, |latest| {
+            let mut snapshot = self.clone();
+            snapshot.appearance = latest.appearance;
+            snapshot.chat_background = latest.chat_background.clone();
+            *latest = snapshot;
+        })
+    }
+
+    fn write_atomic(&self, data_dir: &Path) -> io::Result<()> {
         std::fs::create_dir_all(data_dir)?;
         let path = Self::path(data_dir);
         let tmp = path.with_extension("json.tmp");
@@ -360,6 +395,40 @@ fn clamp_or(value: f32, min: f32, max: f32, default: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_choice_survives_a_queued_layout_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queued_layout = UiSettings::default();
+        queued_layout.sound_enabled = false;
+        queued_layout.save(dir.path()).unwrap();
+
+        UiSettings::update(dir.path(), |settings| {
+            settings.chat_background.selected = "late-session".into();
+            settings.appearance = crate::appearance::AppearanceMode::Light;
+        })
+        .unwrap();
+        queued_layout.sidebar_width = 320.0;
+        queued_layout.save_shell(dir.path()).unwrap();
+
+        let restored = UiSettings::load(dir.path());
+        assert_eq!(
+            restored.chat_background.selected, "late-session",
+            "a queued layout write must preserve the newly selected background"
+        );
+        assert_eq!(
+            restored.appearance,
+            crate::appearance::AppearanceMode::Light
+        );
+        assert_eq!(
+            restored.sidebar_width, 320.0,
+            "the latest layout still saves"
+        );
+        assert!(
+            !restored.sound_enabled,
+            "background selection preserves other preferences"
+        );
+    }
 
     #[test]
     fn round_trip() {
@@ -388,6 +457,7 @@ mod tests {
                 ..KeymapConfig::default()
             },
             appearance: crate::appearance::AppearanceMode::Light,
+            chat_background: crate::background::preferences::BackgroundSettings::default(),
         };
         settings.save(dir.path()).unwrap();
         assert_eq!(UiSettings::load(dir.path()), settings);
@@ -407,6 +477,10 @@ mod tests {
         let loaded = UiSettings::load(dir.path());
         assert_eq!(loaded.appearance, crate::appearance::AppearanceMode::System);
         assert_eq!(loaded.sidebar_width, 300.0);
+        assert_eq!(
+            loaded.chat_background,
+            crate::background::preferences::BackgroundSettings::default()
+        );
         assert!(!loaded.sound_enabled, "other keys still parse");
         assert!(
             loaded.notifications_enabled,

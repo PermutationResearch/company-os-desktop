@@ -22,7 +22,11 @@ const TASK_SCOPE: &str = "company_os:tasks";
 const ACTIVE_COMPANY_SCHEMA_V1: &str = "hsm.company_os.active_company.v1";
 const HOST_MODEL_BINDING_SCHEMA_V1: &str = "hsm.company_os.host_model_binding.v1";
 const HOST_MODEL_BINDING_SOURCE: &str = "zeron_selected";
-const LOCAL_API_STARTUP_ATTEMPTS: usize = 41;
+// Finder launches start the managed Company OS API in a sibling process. A
+// cold verified-runtime start can take longer than the old ten-second retry
+// window while the listener is still being published; keep treating only
+// connection establishment failures as startup noise for a bounded minute.
+const LOCAL_API_STARTUP_ATTEMPTS: usize = 241;
 const LOCAL_API_STARTUP_RETRY_DELAY: Duration = Duration::from_millis(250);
 const TURN_RECEIPT_SUMMARY_MAX_BYTES: usize = 16 * 1024;
 
@@ -401,6 +405,7 @@ fn provider_run_admission_body(
     workspace_root: &str,
     task_id: Option<&str>,
     request_allow_subagents: bool,
+    desktop_control_setting: Option<&str>,
 ) -> Value {
     serde_json::json!({
         "external_run_id": external_run_id,
@@ -419,6 +424,7 @@ fn provider_run_admission_body(
             "policy_version": policy_version,
             "requested_workspace_roots": [workspace_root],
             "request_allow_subagents": request_allow_subagents,
+            "request_desktop_control": desktop_control_setting == Some("1"),
         }
     })
 }
@@ -450,6 +456,30 @@ fn run_admission_error_detail(body: &str) -> Option<String> {
             .take(512)
             .collect(),
     )
+}
+
+/// Typed per-turn evidence attached to a Company OS turn receipt. Zero token
+/// counts mean "the adapter reported nothing" and are sent as null, so the
+/// server never mistakes an unreported turn for a free one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TurnReceiptUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// `server:tool` names observed during the turn, in first-seen order.
+    pub tool_calls: Vec<String>,
+}
+
+impl TurnReceiptUsage {
+    fn prompt_tokens(&self) -> Option<u64> {
+        (self.input_tokens > 0).then_some(self.input_tokens)
+    }
+    fn completion_tokens(&self) -> Option<u64> {
+        (self.output_tokens > 0).then_some(self.output_tokens)
+    }
+    fn total_tokens(&self) -> Option<u64> {
+        let total = self.input_tokens.saturating_add(self.output_tokens);
+        (total > 0).then_some(total)
+    }
 }
 
 impl CompanyOsBinding {
@@ -831,6 +861,9 @@ impl CompanyOsBinding {
                 &workspace_root,
                 task_id.as_deref(),
                 request_allow_subagents,
+                std::env::var("COMPANY_OS_DESKTOP_COMPUTER_CONTROL")
+                    .ok()
+                    .as_deref(),
             ))
             .send()
             .await
@@ -1085,6 +1118,33 @@ impl CompanyOsBinding {
         summary: Option<&str>,
         error: Option<&str>,
     ) -> Result<(), String> {
+        self.record_runtime_turn_outcome_with_evidence(
+            grant,
+            turn_sequence,
+            outcome,
+            summary,
+            error,
+            TurnReceiptUsage::default(),
+        )
+        .await
+    }
+
+    /// Same receipt, plus the typed evidence Company OS projects into its
+    /// ledger columns and OpenTelemetry spans: token usage under
+    /// `receipt.prompt_tokens/completion_tokens/total_tokens` (the server's
+    /// embedded-receipt projection reads exactly those keys) and the MCP tools
+    /// the turn used under `receipt.tool_calls`. Before this, both lived only
+    /// inside the `summary` JSON string, which no server column read, so every
+    /// desktop turn looked tool-less and token-less in fleet views.
+    pub async fn record_runtime_turn_outcome_with_evidence(
+        &self,
+        grant: &CompanyOsRuntimeGrant,
+        turn_sequence: u64,
+        outcome: &str,
+        summary: Option<&str>,
+        error: Option<&str>,
+        usage: TurnReceiptUsage,
+    ) -> Result<(), String> {
         if grant.company_id != self.company_id || grant.provider.trim().is_empty() {
             return Err("invalid Company OS runtime turn receipt".to_owned());
         }
@@ -1140,6 +1200,10 @@ impl CompanyOsBinding {
                         "model_source": grant.host_model_binding.source,
                         "fallback_reason": grant.host_model_binding.fallback_reason,
                         "host_model_binding": grant.host_model_binding,
+                        "prompt_tokens": usage.prompt_tokens(),
+                        "completion_tokens": usage.completion_tokens(),
+                        "total_tokens": usage.total_tokens(),
+                        "tool_calls": usage.tool_calls,
                     }
                 }
             }))
@@ -1752,8 +1816,10 @@ mod tests {
             "/private/tmp",
             Some("00000000-0000-4000-8000-000000000009"),
             true,
+            Some("1"),
         );
 
+        assert_eq!(body["meta"]["request_desktop_control"], true);
         assert_eq!(body["meta"]["execution_mode"], "worker");
         assert_eq!(
             body["meta"]["execution_backend"],
@@ -1766,6 +1832,43 @@ mod tests {
             body["meta"].get("model_source").is_none(),
             "model provenance is derived by Company OS admission, never asserted by the desktop"
         );
+    }
+
+    #[test]
+    fn desktop_control_admission_requires_explicit_installation_setting() {
+        let authorization = VerifiedCompanyAuthorization {
+            company_id: "00000000-0000-0000-0000-000000000001".into(),
+            principal: "owner".into(),
+            scopes: TASK_SCOPE.into(),
+            role: "owner".into(),
+        };
+        let binding =
+            HostModelBinding::zeron_selected("omp", "openai-codex/gpt-5.5", "zeron-desktop:test")
+                .unwrap();
+        for (setting, expected) in [
+            (None, false),
+            (Some(""), false),
+            (Some("0"), false),
+            (Some("true"), false),
+            (Some("1 "), false),
+            (Some("1"), true),
+        ] {
+            let body = provider_run_admission_body(
+                "zeron-desktop:test",
+                "omp",
+                &binding,
+                &authorization,
+                Some("policy-v1"),
+                "/private/tmp",
+                None,
+                false,
+                setting,
+            );
+            assert_eq!(
+                body["meta"]["request_desktop_control"], expected,
+                "unexpected admission request for installation setting {setting:?}"
+            );
+        }
     }
 
     #[test]

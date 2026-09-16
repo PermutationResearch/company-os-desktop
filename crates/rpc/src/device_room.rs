@@ -1012,7 +1012,8 @@ mod tests {
         let (h, p) = decode_device_frame(&valid).expect("valid minimal frame");
         assert_eq!((h.s.as_str(), h.k.as_str()), ("a", "b"));
         assert_eq!(p, vec![9]);
-        assert!(decode_device_frame(&[0xff, 0xff, 0xff, 0xff, 0xff, 0x01]).is_err()); // overflow
+        assert!(decode_device_frame(&[0xff, 0xff, 0xff, 0xff, 0xff, 0x01]).is_err());
+        // overflow
     }
 
     #[test]

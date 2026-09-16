@@ -8,10 +8,11 @@ use company_os_viewport::{
     COMPANY_WORKFLOW_DASHBOARD_SCHEMA, CompanyWorkflowDashboardProjection,
     CompanyWorkflowStoryProjection, WorkflowBranchProjection, WorkflowControllerProjection,
     WorkflowDecisionBlockProjection, WorkflowDecisionChoiceProjection, WorkflowDecisionProjection,
-    WorkflowEconomicsProjection, WorkflowEventProjection, WorkflowEvidenceRef,
-    WorkflowFrameProjection, WorkflowInspectorItemProjection, WorkflowLegalActionProjection,
-    WorkflowNodeProjection, WorkflowRunProjection, WorkflowWaitProjection, provider_display_name,
-    sanitize_public_text,
+    WorkflowDecisionReceiptProjection, WorkflowEconomicsProjection, WorkflowEventProjection,
+    WorkflowEvidenceRef, WorkflowFrameProjection, WorkflowInspectorItemProjection,
+    WorkflowLegalActionProjection, WorkflowNodeProjection, WorkflowRunProjection,
+    WorkflowTrustAxisProjection, WorkflowTrustVerdictProjection, WorkflowWaitProjection,
+    provider_display_name, sanitize_public_text,
 };
 use serde_json::Value;
 
@@ -179,6 +180,7 @@ fn project_story(
     let next_action = story_run.get("next_action").unwrap_or(&Value::Null);
     let blocker = story_run.get("current_blocker").unwrap_or(&Value::Null);
     let economics = project_economics(story.get("economics").unwrap_or(&Value::Null));
+    let trust = project_trust(story.get("trust"));
     let replay_max_event_seq = events
         .iter()
         .map(|event| event.event_seq)
@@ -206,6 +208,7 @@ fn project_story(
         degraded: bool_field(projection, &["degraded"]),
         degraded_reasons: strings(projection.get("reasons")),
         result_withheld: bool_field(projection, &["result_withheld"]),
+        trust,
         nodes,
         frames,
         events,
@@ -225,6 +228,54 @@ fn project_story(
         economics,
         replay_max_event_seq,
     })
+}
+
+fn project_trust(value: Option<&Value>) -> WorkflowTrustVerdictProjection {
+    let Some(value) = value.filter(|value| {
+        field(value, &["schema"]).as_deref() == Some("hsm.company_os.trust_verdict.v1")
+    }) else {
+        return WorkflowTrustVerdictProjection::default();
+    };
+    WorkflowTrustVerdictProjection {
+        schema: "hsm.company_os.trust_verdict.v1".to_owned(),
+        execution_integrity: project_trust_axis(
+            value.get("execution_integrity"),
+            &["pass", "fail", "unknown"],
+            "unknown",
+            "Execution integrity has not been proven",
+        ),
+        outcome_quality: project_trust_axis(
+            value.get("outcome_quality"),
+            &["pass", "fail", "needs_review", "not_evaluated"],
+            "not_evaluated",
+            "Result quality has not been independently evaluated",
+        ),
+        recommendation: field(value, &["recommendation"])
+            .unwrap_or_else(|| "Inspect both trust axes before relying on this result.".to_owned()),
+    }
+}
+
+fn project_trust_axis(
+    value: Option<&Value>,
+    allowed_states: &[&str],
+    fallback_state: &str,
+    fallback_label: &str,
+) -> WorkflowTrustAxisProjection {
+    let value = value.unwrap_or(&Value::Null);
+    let state = field(value, &["state"])
+        .filter(|state| allowed_states.contains(&state.as_str()))
+        .unwrap_or_else(|| fallback_state.to_owned());
+    let reason_codes = strings(value.get("reason_codes"));
+    WorkflowTrustAxisProjection {
+        state,
+        label: field(value, &["label"]).unwrap_or_else(|| fallback_label.to_owned()),
+        reason_codes: if reason_codes.is_empty() {
+            vec!["trust_projection_missing".to_owned()]
+        } else {
+            reason_codes
+        },
+        evidence_refs: refs(value.get("evidence_refs")),
+    }
 }
 
 fn project_node(
@@ -334,11 +385,25 @@ fn project_decision(
         .or_else(|| approval.get("decisionEnvelope"))
         .unwrap_or(&Value::Null);
     let digests = envelope.get("digests").unwrap_or(&Value::Null);
+    let allowed_channels = strings(
+        envelope
+            .get("allowed_channels")
+            .or_else(|| envelope.get("allowedChannels")),
+    );
+    let choices: Vec<WorkflowDecisionChoiceProjection> = rows(envelope, "choices")
+        .iter()
+        .filter_map(project_decision_choice)
+        .filter(|choice| matches!(choice.id.as_str(), "approved" | "rejected"))
+        .collect();
+    let desktop_channel_allowed = allowed_channels
+        .iter()
+        .any(|channel| channel == "company_os_desktop");
+    let status = field(approval, &["status"]).unwrap_or_else(|| "pending".into());
     Some(WorkflowDecisionProjection {
         approval_id: approval_id.clone(),
         frame_id: field(value, &["id"])?,
         node_id: field(value, &["node_id"]).unwrap_or_else(|| "approval".into()),
-        status: field(approval, &["status"]).unwrap_or_else(|| "pending".into()),
+        status: status.clone(),
         risk_domain: field(approval, &["risk_domain"]).unwrap_or_else(|| "workflow".into()),
         risk_level: field(approval, &["risk_level"]).unwrap_or_else(|| "unknown".into()),
         action_type: field(approval, &["action_type"]).unwrap_or_else(|| "workflow".into()),
@@ -347,7 +412,10 @@ fn project_decision(
         requested_by: field(approval, &["requested_by"]),
         decided_by: field(approval, &["decided_by"]),
         expires_at: field(approval, &["expires_at"]),
-        can_decide: allowed.contains(&approval_id),
+        can_decide: status == "pending"
+            && allowed.contains(&approval_id)
+            && desktop_channel_allowed
+            && !choices.is_empty(),
         presentation_revision: int_field(
             envelope,
             &["presentation_revision", "presentationRevision"],
@@ -358,19 +426,16 @@ fn project_decision(
             .unwrap_or_default(),
         request_digest: field(digests, &["request", "request_digest"]).unwrap_or_default(),
         audience: strings(envelope.get("audience")),
-        allowed_channels: strings(
-            envelope
-                .get("allowed_channels")
-                .or_else(|| envelope.get("allowedChannels")),
-        ),
+        allowed_channels,
         presentation: rows(envelope, "presentation")
             .iter()
             .filter_map(project_decision_block)
             .collect(),
-        choices: rows(envelope, "choices")
-            .iter()
-            .filter_map(project_decision_choice)
-            .collect(),
+        choices,
+        receipt: approval
+            .get("decision_receipt")
+            .or_else(|| approval.get("decisionReceipt"))
+            .and_then(project_decision_receipt),
     })
 }
 
@@ -387,6 +452,23 @@ fn project_decision_choice(value: &Value) -> Option<WorkflowDecisionChoiceProjec
         id: field(value, &["id"])?,
         label: field(value, &["label"])?,
         effect: field(value, &["effect"]).unwrap_or_default(),
+    })
+}
+
+fn project_decision_receipt(value: &Value) -> Option<WorkflowDecisionReceiptProjection> {
+    let schema = field(value, &["schema"])?;
+    if schema != "hsm.company_os.workflow_decision_receipt.v1" {
+        return None;
+    }
+    Some(WorkflowDecisionReceiptProjection {
+        schema,
+        event_id: field(value, &["event_id", "eventId"])?,
+        event_seq: int_field(value, &["event_seq", "eventSeq"])?,
+        decision: field(value, &["decision"])?,
+        decided_by: field(value, &["decided_by", "decidedBy"])?,
+        decided_at: field(value, &["decided_at", "decidedAt"])?,
+        source_channel: field(value, &["source_channel", "sourceChannel"])?,
+        idempotency_key: field(value, &["idempotency_key", "idempotencyKey"])?,
     })
 }
 
@@ -595,6 +677,13 @@ mod tests {
                 "external_system":"company-os","task":{"title":"Ship reviewed change","requires_human":true},
                 "next_action":{"label":"Decide approval"},
                 "current_blocker":{"label":"A workflow approval decision is required"}},
+            "trust":{"schema":"hsm.company_os.trust_verdict.v1",
+                "execution_integrity":{"state":"unknown","label":"Settlement pending",
+                    "reason_codes":["settlement_pending"],"evidence_refs":[]},
+                "outcome_quality":{"state":"fail","label":"Independent evaluation failed",
+                    "reason_codes":["quality_evaluation_failed"],
+                    "evidence_refs":[{"kind":"outcome_quality_verdict","id":"quality-1"}]},
+                "recommendation":"Do not rely on the result."},
             "node_tree":[{"node_key":"ship","node_id":"ship","node_kind":"approval","node_order":0,
                 "status":"waiting","latest_frame_id":frame_id,"frame_ids":[frame_id]}],
             "frames":[{"id":frame_id,"node_id":"ship","node_kind":"approval","attempt":1,"status":"waiting",
@@ -637,6 +726,10 @@ mod tests {
         assert!(selected.branches[0].winner);
         assert_eq!(selected.trace.len(), 2);
         assert_eq!(selected.conversation.len(), 1);
+        assert_eq!(selected.trust.execution_integrity.state, "unknown");
+        assert_eq!(selected.trust.outcome_quality.state, "fail");
+        assert_eq!(selected.trust.outcome_quality.evidence_refs.len(), 1);
+        assert_eq!(selected.trust.recommendation, "Do not rely on the result.");
     }
 
     #[test]
@@ -644,6 +737,119 @@ mod tests {
         let runs = json!({"runs":[{"id":"run-a","external_system":"pi","status":"running","started_at":"now"}]});
         let story = json!({"schema":"hsm.company_os.run_story.v1","run":{"id":"run-b"}});
         assert!(project_dashboard("company", &runs, Some(&story), Some("run-a")).is_err());
+    }
+
+    #[test]
+    fn missing_or_invalid_trust_never_defaults_to_pass() {
+        let runs = json!({"runs":[{"id":"run-a","external_system":"pi","status":"success","started_at":"now"}]});
+        let missing = json!({"schema":"hsm.company_os.run_story.v1","run":{"id":"run-a"}});
+        let dashboard = project_dashboard("company", &runs, Some(&missing), Some("run-a")).unwrap();
+        let trust = dashboard.selected_story.unwrap().trust;
+        assert_eq!(trust.execution_integrity.state, "unknown");
+        assert_eq!(trust.outcome_quality.state, "not_evaluated");
+
+        let invalid = json!({
+            "schema":"hsm.company_os.run_story.v1",
+            "run":{"id":"run-a"},
+            "trust":{"schema":"hsm.company_os.trust_verdict.v1",
+                "execution_integrity":{"state":"excellent"},
+                "outcome_quality":{"state":"green"}}
+        });
+        let dashboard = project_dashboard("company", &runs, Some(&invalid), Some("run-a")).unwrap();
+        let trust = dashboard.selected_story.unwrap().trust;
+        assert_eq!(trust.execution_integrity.state, "unknown");
+        assert_eq!(trust.outcome_quality.state, "not_evaluated");
+    }
+
+    #[test]
+    fn desktop_decision_authority_requires_server_authored_choices_and_channel() {
+        let approval_id = "33333333-3333-3333-3333-333333333333";
+        let allowed = HashSet::from([approval_id.to_owned()]);
+        let frame = |envelope: Value| {
+            json!({
+                "id":"22222222-2222-2222-2222-222222222222",
+                "node_id":"ship",
+                "approval":{
+                    "id":approval_id,
+                    "status":"pending",
+                    "decision_envelope":envelope
+                }
+            })
+        };
+
+        let no_choices = project_decision(
+            &frame(json!({"allowed_channels":["company_os_desktop"],"choices":[]})),
+            &allowed,
+        )
+        .unwrap();
+        assert!(!no_choices.can_decide);
+
+        let wrong_channel = project_decision(
+            &frame(json!({
+                "allowed_channels":["company_console"],
+                "choices":[{"id":"approved","label":"Approve","effect":"Continue"}]
+            })),
+            &allowed,
+        )
+        .unwrap();
+        assert!(!wrong_channel.can_decide);
+
+        let unknown_choice = project_decision(
+            &frame(json!({
+                "allowed_channels":["company_os_desktop"],
+                "choices":[{"id":"force","label":"Force","effect":"Bypass policy"}]
+            })),
+            &allowed,
+        )
+        .unwrap();
+        assert!(!unknown_choice.can_decide);
+        assert!(unknown_choice.choices.is_empty());
+
+        let approved = project_decision(
+            &frame(json!({
+                "allowed_channels":["company_os_desktop"],
+                "choices":[{"id":"approved","label":"Approve","effect":"Continue"}]
+            })),
+            &allowed,
+        )
+        .unwrap();
+        assert!(approved.can_decide);
+        assert_eq!(approved.choices.len(), 1);
+        assert_eq!(approved.choices[0].id, "approved");
+
+        let settled = project_decision(
+            &json!({
+                "id":"22222222-2222-2222-2222-222222222222",
+                "node_id":"ship",
+                "approval":{
+                    "id":approval_id,
+                    "status":"approved",
+                    "decision_envelope":{
+                        "allowed_channels":["company_os_desktop"],
+                        "choices":[{"id":"approved","label":"Approve","effect":"Continue"}]
+                    },
+                    "decision_receipt":{
+                        "schema":"hsm.company_os.workflow_decision_receipt.v1",
+                        "event_id":"44444444-4444-4444-4444-444444444444",
+                        "event_seq":9,
+                        "decision":"approved",
+                        "decided_by":"owner",
+                        "decided_at":"2026-09-06T10:00:00Z",
+                        "source_channel":"company_os_desktop",
+                        "idempotency_key":"decision-1"
+                    }
+                }
+            }),
+            &allowed,
+        )
+        .unwrap();
+        assert!(
+            !settled.can_decide,
+            "a settled decision cannot remain actionable"
+        );
+        let receipt = settled.receipt.expect("settled decision receipt");
+        assert_eq!(receipt.event_seq, 9);
+        assert_eq!(receipt.decided_by, "owner");
     }
 
     #[test]

@@ -1,54 +1,32 @@
-# Zeron
+# Company OS Desktop
 
-Control your coding agents (Claude Code, Codex, Cursor, Grok, Hermes, Pi) locally by default, with optional multi-device sync.
+Company OS Desktop is the governed native workspace for operating a company
+with AI. Company OS owns company identity, permissions, task admission,
+approvals, memory, evidence, receipts, and outcomes. Models and agent harnesses
+are interchangeable execution adapters inside that boundary.
 
-![Zeron driving a Claude Code session with a live branch diff sidebar](apps/landing/public/assets/app-screenshot.jpg)
+The production desktop has no direct provider mode. Claude Code, Codex, Pi,
+Oh My Pi, and OpenRouter are selectable only when their runs cross the Company
+OS provider broker. An adapter without a governed broker implementation is not
+registered in the customer runtime.
 
-Every device runs a small engine that stores sessions on that device. A new installation starts in local-only mode without an account or a network connection.
+The canonical customer renderer is `apps/gpuix/`. The reusable Rust engine,
+typed RPC, projections, and packaging remain behind that thin shell. See
+[`COMPANY_OS_FORK.md`](COMPANY_OS_FORK.md) for the authority boundary,
+dogfooding contract, runtime composition, and upstream attribution.
 
-## Install and run locally (Linux)
-
-```bash
-curl -fsSL https://zeron.sh/install.sh | sh
-zeron status
-```
-
-The installer starts the daemon immediately and keeps it running across reboots. No sign-in or sync configuration is required.
-
-Day-to-day:
-
-```bash
-zeron status      # local/synced mode and engine status
-zeron update      # update to the latest release
-zeron daemon start|stop|restart|status
-```
-
-## Optional multi-device sync
-
-Sign in only when you want to open your account's synced workspace. Authentication changes the profile selected by the next engine start, so stop the daemon before changing it:
+## Development
 
 ```bash
-zeron daemon stop
-zeron login
-zeron daemon start
+cargo test -p zeron-harness
+cargo test -p zeron-engine
+bun --cwd apps/gpuix run typecheck
+bun --cwd apps/gpuix test
 ```
 
-You can then start an agent on one synced device and follow or drive it from another. An always-on machine such as a VPS can keep those agents working after you close your laptop.
+Some internal crate names and compatibility environment variables retain the
+upstream Zeron/Comet names while the fork is migrated. They are implementation
+lineage, not a customer brand or an authority boundary.
 
-Signing in does not upload, move, or import existing local sessions. Local sessions and their attachments remain under the local profile and reappear when you return to local-only mode:
-
-```bash
-zeron daemon stop
-zeron logout
-zeron daemon start
-```
-
-`zeron login` and `zeron logout` refuse to modify credentials while an engine owns the data directory. The desktop app follows the same next-restart profile boundary.
-
-On macOS: use the desktop release, or build `zeron` from source and run `zeron daemon install` to install the launchd service.
-
----
-
-Developing or curious how it works? [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/zeronsh/comet) or check out [ARCHITECTURE.md](ARCHITECTURE.md).
-
-Licensed under the [MIT License](LICENSE).
+This fork is based on [`zeronsh/comet`](https://github.com/zeronsh/comet) and
+remains licensed under the [MIT License](LICENSE).

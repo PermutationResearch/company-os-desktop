@@ -40,6 +40,10 @@ pub const MEMORY_HEALTH_SCHEMA: &str = "company_os.desktop_memory_health.v1";
 pub const COMPANY_AGENTS_SCHEMA: &str = "company_os.desktop_agents.v1";
 pub const COMPANY_SKILLS_SCHEMA: &str = "company_os.desktop_skills.v1";
 pub const COMPANY_CONNECTORS_SCHEMA: &str = "company_os.desktop_connectors.v1";
+/// The ranked, evidence-backed decision queue. The server owns ranking and
+/// source eligibility; the desktop only renders this read model and forwards
+/// governed decisions.
+pub const COMPANY_PULSE_SCHEMA: &str = "company_os.outcome_radar.v1";
 
 const MAX_PUBLIC_TEXT_CHARS: usize = 8_192;
 const REDACTED: &str = "[redacted by Company OS]";
@@ -447,6 +451,56 @@ pub struct CompanyHomeProjection {
     pub memory: Option<MemoryHealthProjection>,
 }
 
+/// One ranked opportunity from Company OS' Outcome Radar. This is deliberately
+/// a proposal, not an executable instruction: accepting it must create a
+/// canonical task and record a decision receipt server-side.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PulseOpportunityProjection {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub summary: String,
+    pub source: String,
+    pub evidence_refs: Vec<String>,
+    #[serde(default)]
+    pub owner_persona: Option<String>,
+    pub priority: i32,
+    pub next_action: String,
+    pub requires_human: bool,
+    pub ranking_factors: PulseRankingFactors,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PulseRankingFactors {
+    pub impact: f64,
+    pub urgency: f64,
+    pub confidence: f64,
+    pub effort: f64,
+    pub risk: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PulseSummaryProjection {
+    pub count: usize,
+    pub proposal_only: bool,
+    #[serde(default)]
+    pub source_families: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct CompanyPulseProjection {
+    pub schema: String,
+    pub company_id: String,
+    pub opportunities: Vec<PulseOpportunityProjection>,
+    pub summary: PulseSummaryProjection,
+    pub generated_at: String,
+}
+
 /// One workforce agent projected from the governed `company_agents` roster.
 /// Adapter configuration (which can carry credentials) never crosses this
 /// seam; operational fields the roster editor owns — title, briefing, status,
@@ -526,6 +580,8 @@ pub struct CompanyConnectorProjection {
     pub provider_key: String,
     pub auth_mode: String,
     pub native_runtime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_namespace: Option<String>,
     pub notes: String,
     #[serde(default)]
     pub trigger_kinds: Vec<String>,
@@ -535,6 +591,9 @@ pub struct CompanyConnectorProjection {
     pub linked_accounts: i64,
     #[serde(default)]
     pub catalog_tools: i64,
+    /// Reviewed tools that are installed when an account is connected.
+    #[serde(default)]
+    pub native_tool_count: i64,
 }
 
 /// Secret-free identity for a linked connector account. `auth_state`, access
@@ -1387,6 +1446,45 @@ mod tests {
             compact_follow_up_title("Review the budget"),
             "Review the budget"
         );
+    }
+
+    #[test]
+    fn pulse_projection_decodes_the_authoritative_radar_shape() {
+        let projection: CompanyPulseProjection = serde_json::from_value(serde_json::json!({
+            "schema": COMPANY_PULSE_SCHEMA,
+            "company_id": "company-1",
+            "opportunities": [{
+                "id": "quality:opportunity-1",
+                "kind": "data_quality",
+                "title": "Fix stale customer data",
+                "summary": "A quality check needs review.",
+                "source": "company_data_quality_checks",
+                "evidence_refs": ["company_data_quality_check:check-1"],
+                "owner_persona": "operator",
+                "priority": 90,
+                "next_action": "Review the failing check",
+                "requires_human": true,
+                "ranking_factors": {
+                    "impact": 0.9,
+                    "urgency": 0.8,
+                    "confidence": 0.95,
+                    "effort": 0.2,
+                    "risk": 0.1
+                },
+                "created_at": "2026-08-31T12:00:00Z"
+            }],
+            "summary": {
+                "count": 1,
+                "proposal_only": true,
+                "source_families": ["company_data_quality_checks"]
+            },
+            "generated_at": "2026-08-31T12:01:00Z"
+        }))
+        .unwrap();
+
+        assert_eq!(projection.schema, COMPANY_PULSE_SCHEMA);
+        assert_eq!(projection.opportunities[0].ranking_factors.impact, 0.9);
+        assert!(projection.summary.proposal_only);
     }
 
     #[test]

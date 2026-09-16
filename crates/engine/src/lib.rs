@@ -327,6 +327,7 @@ impl EngineCore {
 
     /// Attach the peer link cache — enables `targetDeviceId` routing and [`Self::dial_device`].
     pub fn set_links(&self, links: Arc<zeron_rpc::LinkCache>) {
+        self.doc_host.set_links(links.clone());
         *self
             .links
             .lock()

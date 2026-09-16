@@ -1,8 +1,9 @@
 //! Selection policy for provider runtimes.
 //!
 //! Provider names are a presentation choice; the execution lane is the trust
-//! decision. Company OS is the default. A direct CLI is available only when a
-//! user explicitly selects the local/development lane.
+//! decision. Company OS Desktop always uses the Company OS broker. Direct
+//! constructors remain available to isolated crate tests, never to the
+//! production desktop policy.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -22,7 +23,14 @@ pub const PROVIDER_BROKER_NAME: &str = "company-os-provider-broker";
 pub const OMP_CODEX_PROVIDER: &str = "openai-codex";
 pub const PROVIDER_READINESS_SCHEMA_V1: &str = "hsm.company_os.provider_readiness.v1";
 pub const PROVIDER_READINESS_BATCH_SCHEMA_V1: &str = "hsm.company_os.provider_readiness_batch.v1";
-const PROVIDER_READINESS_TIMEOUT: Duration = Duration::from_secs(30);
+// A readiness invocation may have to cold-build the typed broker target when
+// the desktop was installed without a pre-warmed command-runner cache. Keep
+// the host probe and the registry operation deadline aligned so that a slow
+// first launch is reported as an ordinary unknown readiness state instead of
+// cancelling every model row at the original 30-second boundary.
+const PROVIDER_READINESS_TIMEOUT: Duration = Duration::from_secs(90);
+const PROVIDER_READINESS_UNAVAILABLE_MESSAGE: &str =
+    "Model availability check is temporarily unavailable";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,27 +108,19 @@ pub async fn probe_model_readiness(broker: &Path, harness: &str, model: &str) ->
     crate::compose_child_path(&mut command, broker);
     let output = match tokio::time::timeout(PROVIDER_READINESS_TIMEOUT, command.output()).await {
         Ok(Ok(output)) if output.status.success() => output,
-        Ok(Ok(output)) => {
-            let detail = String::from_utf8_lossy(&output.stderr);
+        Ok(Ok(_)) => {
             return ModelReadiness::Unknown {
-                message: format!(
-                    "Provider readiness probe failed{}",
-                    detail
-                        .lines()
-                        .find(|line| !line.trim().is_empty())
-                        .map(|line| format!(": {}", line.trim()))
-                        .unwrap_or_default()
-                ),
+                message: PROVIDER_READINESS_UNAVAILABLE_MESSAGE.into(),
             };
         }
-        Ok(Err(error)) => {
+        Ok(Err(_)) => {
             return ModelReadiness::Unknown {
-                message: format!("Provider readiness probe could not start: {error}"),
+                message: PROVIDER_READINESS_UNAVAILABLE_MESSAGE.into(),
             };
         }
         Err(_) => {
             return ModelReadiness::Unknown {
-                message: "Provider readiness probe timed out".into(),
+                message: PROVIDER_READINESS_UNAVAILABLE_MESSAGE.into(),
             };
         }
     };
@@ -325,55 +325,54 @@ pub const PROVIDER_CAPABILITIES: &[ProviderCapability] = &[
         provider: HarnessId::ClaudeCode,
         broker_name: "claude-code",
         supports_company_os: true,
-        supports_local_development: true,
+        supports_local_development: false,
         supports_nested_provider: false,
     },
     ProviderCapability {
         provider: HarnessId::Codex,
         broker_name: "codex",
         supports_company_os: true,
-        supports_local_development: true,
+        supports_local_development: false,
         supports_nested_provider: false,
     },
     ProviderCapability {
         provider: HarnessId::Pi,
         broker_name: "pi",
         supports_company_os: true,
-        supports_local_development: true,
+        supports_local_development: false,
         supports_nested_provider: false,
     },
     ProviderCapability {
         provider: HarnessId::Omp,
         broker_name: "omp",
         supports_company_os: true,
-        supports_local_development: true,
+        supports_local_development: false,
         supports_nested_provider: false,
     },
     ProviderCapability {
         provider: HarnessId::OpenRouter,
         broker_name: "openrouter",
         supports_company_os: true,
-        supports_local_development: true,
+        supports_local_development: false,
         supports_nested_provider: false,
     },
 ];
 
-/// Resolve the desktop's execution lane. Unknown values fail closed to the
-/// governed lane rather than creating a new implicit bypass spelling.
-pub fn configured_lane() -> HarnessExecutionLane {
-    match std::env::var(RUNTIME_MODE_ENV)
-        .ok()
-        .as_deref()
-        .map(str::trim)
-    {
-        Some("direct" | "local" | "development" | "dev") => HarnessExecutionLane::LocalDevelopment,
-        _ => HarnessExecutionLane::CompanyOsBroker,
-    }
+fn lane_for_runtime_mode(_requested: Option<&str>) -> HarnessExecutionLane {
+    HarnessExecutionLane::CompanyOsBroker
 }
 
-/// The ACP provider slots that must cross the Company OS broker in the
-/// governed lane. OpenRouter has both a governed ACP slot and an explicit
-/// direct text-only adapter; Local remains explicitly local by design.
+/// Resolve the desktop's execution lane. The legacy environment variable is
+/// deliberately ignored so an old launch configuration cannot bypass Company
+/// OS admission, policy, scoped tools, approvals, memory, or receipts.
+pub fn configured_lane() -> HarnessExecutionLane {
+    let requested = std::env::var(RUNTIME_MODE_ENV).ok();
+    lane_for_runtime_mode(requested.as_deref().map(str::trim))
+}
+
+/// Provider identities admitted by Company OS Desktop. Every listed adapter
+/// crosses the broker; direct/local constructors are not desktop provider
+/// slots and cannot enter the production registry.
 pub const fn brokered_provider(id: HarnessId) -> bool {
     match id {
         HarnessId::ClaudeCode
@@ -496,9 +495,9 @@ pub fn validate_nested_provider(outer: HarnessId, inner: HarnessId) -> Result<()
 
 pub const fn provider_lane(
     id: HarnessId,
-    configured: HarnessExecutionLane,
+    _configured: HarnessExecutionLane,
 ) -> HarnessExecutionLane {
-    if brokered_provider(id) && matches!(configured, HarnessExecutionLane::CompanyOsBroker) {
+    if brokered_provider(id) {
         HarnessExecutionLane::CompanyOsBroker
     } else {
         HarnessExecutionLane::LocalDevelopment
@@ -510,7 +509,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_explicit_direct_mode_selects_local_provider_execution() {
+    fn desktop_provider_policy_never_selects_local_execution() {
+        for requested in [
+            None,
+            Some("direct"),
+            Some("local"),
+            Some("development"),
+            Some("dev"),
+            Some("unknown"),
+        ] {
+            assert_eq!(
+                lane_for_runtime_mode(requested),
+                HarnessExecutionLane::CompanyOsBroker
+            );
+        }
         assert_eq!(
             provider_lane(HarnessId::ClaudeCode, HarnessExecutionLane::CompanyOsBroker),
             HarnessExecutionLane::CompanyOsBroker
@@ -520,7 +532,7 @@ mod tests {
                 HarnessId::ClaudeCode,
                 HarnessExecutionLane::LocalDevelopment
             ),
-            HarnessExecutionLane::LocalDevelopment
+            HarnessExecutionLane::CompanyOsBroker
         );
         assert_eq!(
             provider_lane(HarnessId::Local, HarnessExecutionLane::CompanyOsBroker),
@@ -533,7 +545,7 @@ mod tests {
         for id in [HarnessId::Codex, HarnessId::Omp, HarnessId::OpenRouter] {
             let capability = provider_capability(id).expect("provider capability");
             assert!(capability.supports_company_os);
-            assert!(capability.supports_local_development);
+            assert!(!capability.supports_local_development);
             assert!(!capability.supports_nested_provider);
             assert_eq!(brokered_provider(id), true);
             assert!(broker_provider_name(id).is_some());
@@ -604,6 +616,29 @@ printf '%s\n' '{"schema":"hsm.company_os.provider_readiness.v1","harness":"codex
         assert_eq!(
             probe_model_readiness(&broker, "codex", "gpt-5.6-sol").await,
             ModelReadiness::Ready
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_provider_probe_never_returns_backend_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("temporary broker directory");
+        let broker = temp.path().join(PROVIDER_BROKER_NAME);
+        std::fs::write(
+            &broker,
+            "#!/bin/sh\nprintf '%s\\n' 'company-os-command-runner: command registry validation failed: [' >&2\nexit 70\n",
+        )
+        .expect("write failing broker fixture");
+        std::fs::set_permissions(&broker, std::fs::Permissions::from_mode(0o755))
+            .expect("make failing broker executable");
+
+        assert_eq!(
+            probe_model_readiness(&broker, "codex", "gpt-5.6-sol").await,
+            ModelReadiness::Unknown {
+                message: PROVIDER_READINESS_UNAVAILABLE_MESSAGE.into(),
+            }
         );
     }
 

@@ -110,11 +110,11 @@ fn dones(events: &[(std::time::Instant, AgentEvent)]) -> Vec<(DoneStatus, Option
         .collect()
 }
 
-/// A generic agent whose prompt response is dropped: content streamed, no
-/// open tool, then silence. The blanket settle must produce a clean Done off
-/// the quiet window, well before the fixture's held-open stream ends.
+/// A dropped prompt response must not be disguised as successful completion
+/// merely because the stream went quiet. Without authoritative turn-end
+/// evidence, the eventual child exit is surfaced as an error.
 #[tokio::test]
-async fn generic_dropped_reply_settles_off_the_quiet_window() {
+async fn generic_dropped_reply_is_not_synthesized_from_silence() {
     init_env();
     let started = std::time::Instant::now();
     let events = run_and_collect(
@@ -123,22 +123,20 @@ async fn generic_dropped_reply_settles_off_the_quiet_window() {
         Duration::from_secs(20),
     )
     .await;
-    assert_eq!(
-        dones(&events),
-        vec![(DoneStatus::Completed, None)],
-        "{events:?}"
-    );
+    let done = dones(&events);
+    assert_eq!(done.len(), 1, "{events:?}");
+    assert_eq!(done[0].0, DoneStatus::Errored, "{events:?}");
+    assert!(done[0].1.is_some(), "{events:?}");
     let done_at = events
         .iter()
         .find(|(_, e)| matches!(e, AgentEvent::Done { .. }))
         .map(|(t, _)| t.duration_since(started))
         .expect("done asserted above");
-    // Window is 1.2s; the fixture holds the stream open for 8s. The Done
-    // must come from the settle, not EOF (margin sized for suite load).
+    // The retired window is 1.2s; the fixture holds the stream open for 8s.
+    // A completion near the old window would be the premature-settle bug.
     assert!(
-        done_at < Duration::from_secs(6),
-        "Done at {done_at:?} — should ride the {QUIET_MS}ms quiet window, \
-         not the 8s stream EOF"
+        done_at >= Duration::from_secs(6),
+        "Done at {done_at:?} — silence incorrectly acted as turn-end evidence"
     );
 }
 
@@ -212,5 +210,36 @@ async fn claude_thinking_silence_never_settles_the_turn() {
     assert!(
         finished < done,
         "the turn must survive silent thinking intact: {events:?}"
+    );
+}
+
+/// Silence after completed output is not an ACP completion signal. Generic
+/// adapters can spend longer than the diagnostic quiet window reasoning after
+/// a tool result, so they must await the authoritative prompt response too.
+#[tokio::test]
+async fn generic_thinking_silence_never_settles_the_turn() {
+    init_env();
+    let events = run_and_collect(
+        AcpHarness::grok(),
+        "scenario:quiet-thinking",
+        Duration::from_secs(20),
+    )
+    .await;
+    assert_eq!(
+        dones(&events),
+        vec![(DoneStatus::Completed, None)],
+        "{events:?}"
+    );
+    let finished = events
+        .iter()
+        .position(|(_, e)| matches!(e, AgentEvent::TextDelta { text } if text == "finished"))
+        .unwrap_or_else(|| panic!("post-quiet text must stay in the prompted turn: {events:?}"));
+    let done = events
+        .iter()
+        .position(|(_, e)| matches!(e, AgentEvent::Done { .. }))
+        .expect("done asserted above");
+    assert!(
+        finished < done,
+        "generic ACP turns must await their prompt response: {events:?}"
     );
 }
