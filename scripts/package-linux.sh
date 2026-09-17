@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 # Linux packaging: build the release binary and produce
 #   target/package/company-os-desktop-<version>-linux-<arch>.tar.gz
-# containing the binary, the .desktop entry, and the icon, plus an install.sh
-# that drops them into ~/.local (XDG) paths.
+# containing the binary, rtk, the .desktop entry (install/linux/) and the icon.
+# The tarball carries no installer of its own: install/install.sh (served as
+# https://<edge>/install.sh) lays it out under ~/.company-os-desktop/app/<ver>
+# after verifying the signed manifest, and the binary installs its own daemon.
 #
 # Usage: scripts/package-linux.sh
 # Env:   PROFILE=debug for a fast unoptimized package (CI smoke); default release.
+#        COMPANY_OS_RELEASE_SIGNING_KEY=<pem> also emits a <tarball>.sig sidecar
+#        (raw Ed25519, base64) for out-of-band checks; the release manifest
+#        signed by scripts/sign-release.sh stays the client's source of truth.
 
 set -euo pipefail
 
@@ -31,26 +36,28 @@ rm -rf "$STAGE" "$TARBALL"
 mkdir -p "$STAGE"
 install -m 755 "$BIN" "$STAGE/company-os-desktop"
 "$ROOT/scripts/fetch-rtk.sh" "$STAGE/rtk" "$STAGE/RTK-LICENSE"
-install -m 644 "$ROOT/dist/zeron.desktop" "$STAGE/company-os-desktop.desktop"
+install -m 644 "$ROOT/install/linux/company-os-desktop.desktop" "$STAGE/company-os-desktop.desktop"
 install -m 644 "$ROOT/dist/zeron.png" "$STAGE/company-os-desktop.png"
 
-cat >"$STAGE/install.sh" <<'INSTALL'
-#!/usr/bin/env bash
-# Install Company OS Desktop into ~/.local (no root needed).
-set -euo pipefail
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-install -Dm755 "$HERE/company-os-desktop" "$HOME/.local/bin/company-os-desktop"
-install -Dm755 "$HERE/rtk" "$HOME/.local/lib/company-os-desktop/rtk"
-install -Dm644 "$HERE/RTK-LICENSE" "$HOME/.local/share/licenses/company-os-desktop/RTK-LICENSE"
-install -Dm644 "$HERE/company-os-desktop.desktop" "$HOME/.local/share/applications/company-os-desktop.desktop"
-install -Dm644 "$HERE/company-os-desktop.png" "$HOME/.local/share/icons/hicolor/1024x1024/apps/company-os-desktop.png"
-command -v update-desktop-database >/dev/null 2>&1 \
-  && update-desktop-database "$HOME/.local/share/applications" || true
-echo "Installed. Make sure ~/.local/bin is on your PATH."
-INSTALL
-chmod 755 "$STAGE/install.sh"
 
 tar -czf "$TARBALL" -C "$OUT_DIR" "$(basename "$STAGE")"
 rm -rf "$STAGE"
+
+# Sidecars: sha256 always; a detached Ed25519 signature only where the
+# release key is present (CI). The installer never reads either — it trusts
+# the signed manifest — but they let a human verify a download by hand.
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd "$OUT_DIR" && sha256sum "$(basename "$TARBALL")" >"$TARBALL.sha256")
+else
+  (cd "$OUT_DIR" && shasum -a 256 "$(basename "$TARBALL")" >"$TARBALL.sha256")
+fi
+if [[ -n "${COMPANY_OS_RELEASE_SIGNING_KEY:-}" ]]; then
+  OPENSSL="${OPENSSL:-openssl}"
+  "$OPENSSL" pkeyutl -sign -inkey "$COMPANY_OS_RELEASE_SIGNING_KEY" -rawin -in "$TARBALL" -out "$TARBALL.sig.bin"
+  "$OPENSSL" base64 -A -in "$TARBALL.sig.bin" >"$TARBALL.sig"
+  printf '\n' >>"$TARBALL.sig"
+  rm -f "$TARBALL.sig.bin"
+  echo "signed: $TARBALL.sig"
+fi
 echo "packaged: $TARBALL"
 tar -tzf "$TARBALL"

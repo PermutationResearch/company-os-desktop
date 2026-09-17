@@ -1,0 +1,15 @@
+#!/bin/sh
+# FAKE_OPENSSL_MODE: real (default; delegates to $FAKE_OPENSSL_REAL, an OpenSSL 3),
+# libressl (no -rawin, like macOS /usr/bin/openssl), missing (exit 127).
+. "$(dirname "$0")/_common"
+fake_log openssl "$@"
+case "${FAKE_OPENSSL_MODE:-real}" in
+  missing) exit 127 ;;
+  libressl)
+    case "${1:-}" in
+      version) echo "LibreSSL 3.3.6"; exit 0 ;;
+      pkeyutl) echo "Usage: pkeyutl [options]"; echo " -verify  Verify with public key"; exit 1 ;;
+      *) exit 1 ;;
+    esac ;;
+  *) exec "${FAKE_OPENSSL_REAL:-/opt/homebrew/opt/openssl@3/bin/openssl}" "$@" ;;
+esac

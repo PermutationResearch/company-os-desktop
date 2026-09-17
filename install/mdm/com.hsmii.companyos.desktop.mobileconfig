@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Company OS Desktop configuration profile (contract §3.8).
+
+  Three payloads:
+    1. Managed preferences for the com.hsmii.companyos.desktop domain. These
+       are HINTS ONLY (OrgId, ApiBase, UpdateChannel, ManagedBy), read through
+       CFPreferences before the environment. No token and no policy travel in
+       this profile: enrollment tokens go through the Jamf script's stdin and
+       the device policy is signed by the company control key at enrollment.
+    2. PPPC (Accessibility, ScreenCapture) so computer control can be enabled
+       without a per-user prompt. The CodeRequirement must be replaced with the
+       release Team ID before deployment.
+    3. Notifications so health alerts are visible on first launch.
+
+  Replace every REPLACE-ME value and regenerate the UUIDs before importing.
+-->
+<plist version="1.0">
+<dict>
+  <key>PayloadType</key><string>Configuration</string>
+  <key>PayloadVersion</key><integer>1</integer>
+  <key>PayloadIdentifier</key><string>com.hsmii.companyos.desktop.profile</string>
+  <key>PayloadUUID</key><string>7E9C6C2A-3B0B-4F0E-9B8B-0C0A2F0D0001</string>
+  <key>PayloadDisplayName</key><string>Company OS Desktop</string>
+  <key>PayloadDescription</key><string>Company OS Desktop managed hints, computer-control permissions and notifications.</string>
+  <key>PayloadOrganization</key><string>REPLACE-ME Company</string>
+  <key>PayloadScope</key><string>System</string>
+  <key>PayloadContent</key>
+  <array>
+    <dict>
+      <key>PayloadType</key><string>com.apple.ManagedClient.preferences</string>
+      <key>PayloadVersion</key><integer>1</integer>
+      <key>PayloadIdentifier</key><string>com.hsmii.companyos.desktop.prefs</string>
+      <key>PayloadUUID</key><string>7E9C6C2A-3B0B-4F0E-9B8B-0C0A2F0D0002</string>
+      <key>PayloadDisplayName</key><string>Company OS Desktop hints</string>
+      <key>PayloadContent</key>
+      <dict>
+        <key>com.hsmii.companyos.desktop</key>
+        <dict>
+          <key>Forced</key>
+          <array>
+            <dict>
+              <key>mcx_preference_settings</key>
+              <dict>
+                <key>OrgId</key><string>REPLACE-ME-company-uuid</string>
+                <key>ApiBase</key><string>http://127.0.0.1:3847</string>
+                <key>UpdateChannel</key><string>stable</string>
+                <key>ManagedBy</key><string>REPLACE-ME Company</string>
+              </dict>
+            </dict>
+          </array>
+        </dict>
+      </dict>
+    </dict>
+    <dict>
+      <key>PayloadType</key><string>com.apple.TCC.configuration-profile-policy</string>
+      <key>PayloadVersion</key><integer>1</integer>
+      <key>PayloadIdentifier</key><string>com.hsmii.companyos.desktop.pppc</string>
+      <key>PayloadUUID</key><string>7E9C6C2A-3B0B-4F0E-9B8B-0C0A2F0D0003</string>
+      <key>PayloadDisplayName</key><string>Company OS Desktop computer control</string>
+      <key>Services</key>
+      <dict>
+        <key>Accessibility</key>
+        <array>
+          <dict>
+            <key>Identifier</key><string>com.hsmii.companyos.desktop</string>
+            <key>IdentifierType</key><string>bundleID</string>
+            <key>CodeRequirement</key><string>identifier "com.hsmii.companyos.desktop" and anchor apple generic and certificate leaf[subject.OU] = "REPLACE-ME-TEAMID"</string>
+            <key>Allowed</key><true/>
+          </dict>
+        </array>
+        <key>ScreenCapture</key>
+        <array>
+          <dict>
+            <key>Identifier</key><string>com.hsmii.companyos.desktop</string>
+            <key>IdentifierType</key><string>bundleID</string>
+            <key>CodeRequirement</key><string>identifier "com.hsmii.companyos.desktop" and anchor apple generic and certificate leaf[subject.OU] = "REPLACE-ME-TEAMID"</string>
+            <key>Authorization</key><string>AllowStandardUserToSetSystemService</string>
+          </dict>
+        </array>
+      </dict>
+    </dict>
+    <dict>
+      <key>PayloadType</key><string>com.apple.notificationsettings</string>
+      <key>PayloadVersion</key><integer>1</integer>
+      <key>PayloadIdentifier</key><string>com.hsmii.companyos.desktop.notifications</string>
+      <key>PayloadUUID</key><string>7E9C6C2A-3B0B-4F0E-9B8B-0C0A2F0D0004</string>
+      <key>PayloadDisplayName</key><string>Company OS Desktop notifications</string>
+      <key>NotificationSettings</key>
+      <array>
+        <dict>
+          <key>BundleIdentifier</key><string>com.hsmii.companyos.desktop</string>
+          <key>NotificationsEnabled</key><true/>
+          <key>AlertType</key><integer>1</integer>
+          <key>BadgesEnabled</key><true/>
+          <key>ShowInNotificationCenter</key><true/>
+        </dict>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>

@@ -9,17 +9,34 @@ name: release
 # Trigger: push a tag `v<version>` matching the workspace version in
 # Cargo.toml (bump it in the same commit), or run manually via
 # workflow_dispatch (builds + uploads artifacts, no release/R2 publish).
+#
+# Release trust (docs/management-plane-contract.md §4): after the artifacts are
+# built, scripts/sign-release.sh signs a v2 manifest and appends a line to the
+# hash-chained release log with the Ed25519 key in the
+# COMPANY_OS_RELEASE_SIGNING_KEY secret (PEM, never in the repo; the matching
+# public key is pinned in install/install.sh and crates/update/src/signing.rs).
+# A weekly `refresh-manifests` job re-signs the current manifests so a frozen
+# edge cannot serve an old-but-valid manifest past its 30-day expiry.
+#
+# Overlap (§4.5): `latest.txt` and the unsigned root manifest.json alias are
+# still published for ONE release (N) so engines older than the signing
+# change keep updating; release N+1 removes them once crates/update refuses
+# unsigned metadata.
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+  schedule:
+    # Weekly manifest refresh (refresh-manifests job only).
+    - cron: "17 6 * * 1"
 
 permissions:
   contents: write
 
 jobs:
   linux:
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -42,10 +59,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: package
         run: scripts/package-linux.sh
+      - name: SBOM (CycloneDX)
+        run: |
+          cargo install cargo-cyclonedx --locked
+          cargo cyclonedx --format json --override-filename sbom -p company-os-desktop
+          ver="$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
+          cp apps/zeron/sbom.cdx.json "target/package/company-os-desktop-$ver-linux-$(uname -m).sbom.cdx.json"
       - uses: actions/upload-artifact@v4
         with:
           name: linux-${{ runner.arch }}
-          path: target/package/*.tar.gz
+          path: |
+            target/package/*.tar.gz
+            target/package/*.tar.gz.sha256
+            target/package/*.sbom.cdx.json
           if-no-files-found: error
 
   # Heads-up: the macOS cfg paths (Keychain in agent_accounts.rs) have never
@@ -60,6 +86,7 @@ jobs:
   #     key (raw .p8 contents), for notarytool. All three present → the package
   #     script notarizes and staples the app + dmg (no Gatekeeper warning).
   macos:
+    if: github.event_name != 'schedule'
     runs-on: macos-latest # Apple silicon
     continue-on-error: true
     env:
@@ -103,6 +130,11 @@ jobs:
             echo "NOTARY_ISSUER_ID=$AC_API_ISSUER_ID"
           } >>"$GITHUB_ENV"
       - name: package dmg
+        # Without a Developer ID the package script fails closed (the curl
+        # installer's Team ID gate rejects ad-hoc bundles). ALLOW_ADHOC keeps
+        # the unsigned dmg buildable for smoke runs of the workflow only.
+        env:
+          ALLOW_ADHOC: ${{ env.CODESIGN_IDENTITY == '' && '1' || '0' }}
         run: scripts/package-macos.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -122,7 +154,10 @@ jobs:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       COMPANY_OS_R2_BUCKET: ${{ secrets.COMPANY_OS_R2_BUCKET }}
+      COMPANY_OS_RELEASE_SIGNING_KEY_PEM: ${{ secrets.COMPANY_OS_RELEASE_SIGNING_KEY }}
+      COMPANY_OS_DESKTOP_BASE_URL: ${{ vars.COMPANY_OS_DESKTOP_BASE_URL || 'https://desktop.hsm-ii.com' }}
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -138,25 +173,110 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+      - name: sign the release (manifest v2, release log, SHA256SUMS)
+        if: env.COMPANY_OS_RELEASE_SIGNING_KEY_PEM != ''
+        run: |
+          # The key lives only in the runner's temp dir for the length of this step.
+          key="$RUNNER_TEMP/cos-release.key"
+          umask 077
+          printf '%s\n' "$COMPANY_OS_RELEASE_SIGNING_KEY_PEM" >"$key"
+          # Append to the live log so the prev-hash chain continues; a missing
+          # log (first signed release) starts the chain.
+          mkdir -p releases
+          curl -fsSL --proto '=https' --tlsv1.2 "$COMPANY_OS_DESKTOP_BASE_URL/releases/release-log.jsonl" \
+            -o releases/release-log.jsonl || rm -f releases/release-log.jsonl
+          channel=stable
+          case "$VERSION" in *-beta*|*-rc*) channel=beta ;; esac
+          COMPANY_OS_RELEASE_SIGNING_KEY="$key" scripts/sign-release.sh "$channel" "$VERSION" \
+            --dist dist --out releases
+          rm -f "$key"
+          echo "CHANNEL=$channel" >>"$GITHUB_ENV"
+      - name: verify the signed release with the built binary
+        if: env.COMPANY_OS_RELEASE_SIGNING_KEY_PEM != ''
+        run: |
+          # The Linux x86_64 tarball carries the binary whose compiled-in keys
+          # must accept what CI just signed (the same cross-check the installer
+          # performs, contract §3.2 step 7 / §4.4).
+          tmp="$(mktemp -d)"
+          tar -xzf "dist/company-os-desktop-$VERSION-linux-x86_64.tar.gz" -C "$tmp" --strip-components=1
+          "$tmp/company-os-desktop" verify-release --manifest "releases/$CHANNEL/manifest.json" \
+            --sig "releases/$CHANNEL/manifest.json.sig" --release-log releases/release-log.jsonl
       - name: upload to the fork-owned Company OS release bucket
         if: env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != '' && env.COMPANY_OS_R2_BUCKET != ''
         run: |
+          put() { npx wrangler@4 r2 object put "$COMPANY_OS_R2_BUCKET/$1" --file "$2" --remote; }
           for f in dist/*; do
-            npx wrangler@4 r2 object put "$COMPANY_OS_R2_BUCKET/$(basename "$f")" \
-              --file "$f" --remote
+            put "$(basename "$f")" "$f"
           done
-          # manifest.json: version + per-artifact sha256 — the auto-updater
-          # (crates/update) verifies downloads against it. Published before
-          # latest.txt so no client ever sees a version without its checksums.
-          manifest=$(jq -n --arg version "$VERSION" '{version: $version, files: {}}')
-          for f in dist/*; do
-            sha=$(sha256sum "$f" | cut -d' ' -f1)
-            manifest=$(jq --arg name "$(basename "$f")" --arg sha "$sha" \
-              '.files[$name] = {sha256: $sha}' <<<"$manifest")
-          done
-          printf '%s' "$manifest" > manifest.json
-          npx wrangler@4 r2 object put "$COMPANY_OS_R2_BUCKET/manifest.json" \
-            --file manifest.json --remote
+          if [ -f "releases/$CHANNEL/manifest.json.sig" ]; then
+            # Signed metadata first (artifacts are already up), so no client
+            # ever resolves a version whose checksums and signature are missing.
+            put "manifests/$VERSION.json" "releases/manifests/$VERSION.json"
+            put "manifests/$VERSION.json.sig" "releases/manifests/$VERSION.json.sig"
+            put "SHA256SUMS" releases/SHA256SUMS
+            put "SHA256SUMS.sig" releases/SHA256SUMS.sig
+            put "release-log.jsonl" releases/release-log.jsonl
+            put "$CHANNEL/manifest.json" "releases/$CHANNEL/manifest.json"
+            put "$CHANNEL/manifest.json.sig" "releases/$CHANNEL/manifest.json.sig"
+            # /releases/manifest.json stays the stable alias during the overlap release.
+            if [ "$CHANNEL" = stable ]; then
+              put manifest.json releases/stable/manifest.json
+              put manifest.json.sig releases/stable/manifest.json.sig
+            fi
+          else
+            # No signing key configured: legacy v1 manifest (unsigned) so the
+            # overlap-release updater still finds checksums. Remove with latest.txt.
+            manifest=$(jq -n --arg version "$VERSION" '{version: $version, files: {}}')
+            for f in dist/*.tar.gz; do
+              sha=$(sha256sum "$f" | cut -d' ' -f1)
+              manifest=$(jq --arg name "$(basename "$f")" --arg sha "$sha" \
+                '.files[$name] = {sha256: $sha}' <<<"$manifest")
+            done
+            printf '%s' "$manifest" > manifest.json
+            put manifest.json manifest.json
+          fi
+          # ONE-RELEASE OVERLAP (§4.5): latest.txt is still written for engines
+          # that predate signed manifests. Delete this block in release N+1.
           printf '%s' "$VERSION" > latest.txt
-          npx wrangler@4 r2 object put "$COMPANY_OS_R2_BUCKET/latest.txt" \
-            --file latest.txt --remote
+          put latest.txt latest.txt
+
+  # Weekly: re-sign the current manifests with a fresh expires_at so a frozen
+  # edge cannot keep serving an old-but-valid manifest forever (§4.1). Only
+  # the manifest bytes change; the release log is untouched because the
+  # logged manifest_sha256 binds the version, not the expiry.
+  refresh-manifests:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      COMPANY_OS_R2_BUCKET: ${{ secrets.COMPANY_OS_R2_BUCKET }}
+      COMPANY_OS_RELEASE_SIGNING_KEY_PEM: ${{ secrets.COMPANY_OS_RELEASE_SIGNING_KEY }}
+      COMPANY_OS_DESKTOP_BASE_URL: ${{ vars.COMPANY_OS_DESKTOP_BASE_URL || 'https://desktop.hsm-ii.com' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: re-sign current manifests
+        if: env.COMPANY_OS_RELEASE_SIGNING_KEY_PEM != '' && env.CLOUDFLARE_API_TOKEN != ''
+        run: |
+          key="$RUNNER_TEMP/cos-release.key"
+          umask 077
+          printf '%s\n' "$COMPANY_OS_RELEASE_SIGNING_KEY_PEM" >"$key"
+          now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          expires="$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ)"
+          put() { npx wrangler@4 r2 object put "$COMPANY_OS_R2_BUCKET/$1" --file "$2" --remote; }
+          for channel in stable beta; do
+            curl -fsSL --proto '=https' --tlsv1.2 "$COMPANY_OS_DESKTOP_BASE_URL/releases/$channel/manifest.json" \
+              -o "$channel.json" || continue
+            # Only published_at/expires_at change; files, version and key_id stay.
+            jq -c --arg p "$now" --arg e "$expires" '.published_at = $p | .expires_at = $e' "$channel.json" \
+              | tr -d '\n' >"$channel.refreshed.json"
+            openssl pkeyutl -sign -inkey "$key" -rawin -in "$channel.refreshed.json" -out "$channel.sig.bin"
+            openssl base64 -A -in "$channel.sig.bin" >"$channel.refreshed.json.sig"
+            put "$channel/manifest.json" "$channel.refreshed.json"
+            put "$channel/manifest.json.sig" "$channel.refreshed.json.sig"
+            if [ "$channel" = stable ]; then
+              put manifest.json "$channel.refreshed.json"
+              put manifest.json.sig "$channel.refreshed.json.sig"
+            fi
+          done
+          rm -f "$key"

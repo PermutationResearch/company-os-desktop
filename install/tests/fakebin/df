@@ -1,0 +1,11 @@
+#!/bin/sh
+# FAKE_DF_AVAIL_KIB=<n> reports that many KiB free (the installer reads column 4
+# of `df -Pk`); otherwise delegates to the real df.
+. "$(dirname "$0")/_common"
+fake_log df "$@"
+if [ -n "${FAKE_DF_AVAIL_KIB:-}" ]; then
+  echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+  echo "fake 1000000 1000 $FAKE_DF_AVAIL_KIB 1% /"
+  exit 0
+fi
+fake_real df "$@"

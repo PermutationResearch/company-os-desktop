@@ -1,0 +1,64 @@
+#!/bin/sh
+# Stand-in for the company-os-desktop binary inside test tarballs. Every
+# invocation is appended to $FAKE_BIN_SPY so a test can prove whether (and
+# with what) the installer ran the downloaded binary.
+#   FAKE_BIN_KEY_ID        release_key_id doctor reports (default 789aeac8)
+#   FAKE_BIN_VERIFY_EXIT   exit code of verify-release (default 0)
+#   FAKE_BIN_DAEMON_EXIT   exit code of daemon install (default 0)
+#   FAKE_BIN_ENROLL_EXIT   exit code of enroll (default 0)
+spy() {
+  if [ -n "${FAKE_ORDER_LOG:-}" ]; then printf 'company-os-desktop %s\n' "$*" >>"$FAKE_ORDER_LOG"; fi
+  [ -n "${FAKE_BIN_SPY:-}" ] || return 0
+  printf '%s\n' "$*" >>"$FAKE_BIN_SPY"
+}
+spy "$@"
+data_dir="${COMPANY_OS_DESKTOP_DATA_DIR:-$HOME/.company-os-desktop}"
+case "${1:-}" in
+  verify-release)
+    if [ "${FAKE_BIN_VERIFY_EXIT:-0}" -ne 0 ]; then
+      echo "verify: BadSignature" >&2
+      exit "$FAKE_BIN_VERIFY_EXIT"
+    fi
+    exit 0 ;;
+  doctor)
+    enrollment="ok"
+    if [ ! -f "$data_dir/enrollment.json" ]; then
+      if grep -q '"method":"airgap"' "$data_dir/install.json" 2>/dev/null; then enrollment="pending"; else enrollment="skipped"; fi
+    fi
+    if [ "${2:-}" = "--json" ]; then
+      printf '{"schema":"company_os.desktop_doctor.v1","installKind":"managed","overall":"ok","checks":[{"id":"install","label":"Install","status":"ok","summary":"managed","detail":{"release_key_id":"%s"}},{"id":"daemon","label":"Daemon","status":"ok","summary":"running","detail":{}},{"id":"engine","label":"Engine","status":"warn","summary":"starting","detail":{}},{"id":"enrollment","label":"Enrollment","status":"%s","summary":"enrollment: %s","detail":{}}]}\n' \
+        "${FAKE_BIN_KEY_ID:-789aeac8}" "$([ "$enrollment" = ok ] && echo ok || echo warn)" "$enrollment"
+    else
+      echo "✓ install  managed"
+      echo "! enrollment  enrollment: $enrollment"
+    fi
+    exit 0 ;;
+  daemon)
+    case "${2:-}" in
+      install)
+        [ "${FAKE_BIN_DAEMON_EXIT:-0}" -eq 0 ] || exit "$FAKE_BIN_DAEMON_EXIT"
+        if [ "$(uname -s)" = "Darwin" ]; then
+          mkdir -p "$HOME/Library/LaunchAgents"
+          : >"$HOME/Library/LaunchAgents/com.hsmii.companyos.desktop.plist"
+          launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.hsmii.companyos.desktop.plist"
+        else
+          mkdir -p "$HOME/.config/systemd/user"
+          : >"$HOME/.config/systemd/user/company-os-desktop.service"
+          systemctl --user daemon-reload
+          if [ "${3:-}" = "--if-changed" ]; then echo "unit unchanged; restart deferred"; else systemctl --user enable --now company-os-desktop.service; fi
+        fi
+        exit 0 ;;
+      status) echo "running (pid 4242)"; exit 0 ;;
+      restart | uninstall) exit 0 ;;
+    esac
+    exit 0 ;;
+  enroll)
+    [ "${FAKE_BIN_ENROLL_EXIT:-0}" -eq 0 ] || { echo "enroll: token rejected (410 reused)" >&2; exit "$FAKE_BIN_ENROLL_EXIT"; }
+    org=""
+    while [ $# -gt 0 ]; do case "$1" in --org) org=$2; shift 2 ;; *) shift ;; esac; done
+    printf '{"schema":"company_os.device_enrollment.v1","company_id":"%s","company_display_name":"Acme","device_id":"3f9a1b2c3d4e5f60a1b2c3d4e5f6a7c1","agent_ref":"company-os-desktop"}\n' "$org" >"$data_dir/enrollment.json"
+    chmod 0600 "$data_dir/enrollment.json"
+    exit 0 ;;
+  unenroll | uninstall) exit 0 ;;
+  *) echo "fake company-os-desktop: unknown verb $*" >&2; exit 2 ;;
+esac

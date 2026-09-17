@@ -1,0 +1,8 @@
+#!/bin/sh
+# Linux hosts have sha256sum; macOS test hosts do not, so delegate to shasum.
+. "$(dirname "$0")/_common"
+fake_log sha256sum "$@"
+if PATH="${FAKEBIN_REAL_PATH:-/usr/bin:/bin}" command -v sha256sum >/dev/null 2>&1; then
+  fake_real sha256sum "$@"
+fi
+fake_real shasum -a 256 "$@"

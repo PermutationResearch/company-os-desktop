@@ -20,10 +20,13 @@ use serde::{Deserialize, Serialize};
 
 mod agent_adaptation;
 mod agent_builder;
+pub mod auth;
 mod client;
 mod desktop_control;
+pub mod device;
 pub mod device_room;
 mod server;
+pub mod telemetry;
 
 pub use agent_adaptation::{
     AgentAdaptMessage, AgentConfigurationDraft, CompanyAgentChangeProposal,
@@ -32,6 +35,8 @@ pub use agent_adaptation::{
 pub use agent_builder::*;
 pub use client::{RpcClient, connect_ws};
 pub use desktop_control::*;
+pub use device::*;
+pub use telemetry::*;
 pub use device_room::{
     DeviceFrameHeader, DeviceLink, HostRelay, HostRelayConfig, LinkCache, LinkCacheConfig,
     NudgeHandler, StaticToken, TokenSource, decode_device_frame, device_room_ws_url,
@@ -331,6 +336,27 @@ pub mod methods {
     /// Download + apply the newest release on the target device (symlink-managed
     /// installs; the service restart is scheduled after the reply flushes).
     pub const APPLY_UPDATE: &str = "ApplyUpdate";
+    // Device plane (docs/management-plane-contract.md §9.2). IPC-only: never
+    // relay-forwardable, never accepts policy content or secrets from the renderer.
+    pub const GET_DOCTOR_REPORT: &str = "GetDoctorReport";
+    pub const REQUEST_REPAIR: &str = "RequestRepair";
+    pub const WATCH_DEVICE_HEALTH: &str = "WatchDeviceHealth";
+    pub const GET_DEVICE_POLICY: &str = "GetDevicePolicy";
+    pub const RESYNC_DEVICE_POLICY: &str = "ResyncDevicePolicy";
+    pub const GET_ENROLLMENT: &str = "GetEnrollment";
+    pub const WATCH_DEVICE_COMMANDS: &str = "WatchDeviceCommands";
+    pub const ACK_DEVICE_COMMAND: &str = "AckDeviceCommand";
+    pub const DECIDE_DEVICE_COMMAND: &str = "DecideDeviceCommand";
+    pub const GET_TELEMETRY_STATUS: &str = "GetTelemetryStatus";
+    pub const SET_TELEMETRY_LOCAL: &str = "SetTelemetryLocal";
+    pub const EXPORT_TELEMETRY_QUEUE: &str = "ExportTelemetryQueue";
+    pub const DELETE_TELEMETRY_QUEUE: &str = "DeleteTelemetryQueue";
+    pub const LIST_HARNESS_GALLERY: &str = "ListHarnessGallery";
+    pub const SAVE_HARNESS_ADAPTER: &str = "SaveHarnessAdapter";
+    pub const DELETE_HARNESS_ADAPTER: &str = "DeleteHarnessAdapter";
+    pub const TEST_HARNESS_ADAPTER: &str = "TestHarnessAdapter";
+    pub const GET_INSTALL_INFO: &str = "GetInstallInfo";
+    pub const GET_STARTUP_TIMINGS: &str = "GetStartupTimings";
 }
 
 /// Minimal identity for the company bound by the host, never a client-selected tenant.

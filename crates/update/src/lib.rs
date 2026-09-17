@@ -4,9 +4,14 @@
 //!
 //! Release layout (see `.github/workflows/release.yml` and `edge/src/install.sh`):
 //! artifacts live in the `comet-native-releases` R2 bucket, served pre-auth at
-//! `{edge}/releases/*`. `manifest.json` carries the latest version plus a
-//! sha256 per artifact; `latest.txt` (version only) remains as the fallback for
-//! releases published before the manifest existed.
+//! `{edge}/releases/*`. Signed metadata (management-plane contract §4):
+//! `releases/<channel>/manifest.json` + `.sig` (Ed25519 under the keys in
+//! [`signing`]), `releases/manifests/<ver>.json` + `.sig` for pinned versions,
+//! and the hash-chained `releases/release-log.jsonl` ([`release_log`]).
+//! `latest.txt` is never consulted. During the overlap release an unsigned v1
+//! manifest (no `schema`) is still accepted with `signature_ok = false`
+//! ([`ACCEPT_UNSIGNED_V1_MANIFEST`]); the release after it refuses unsigned
+//! metadata.
 //!
 //! Install kinds and their update paths:
 //! - **Managed** (`~/.company-os-desktop/app/<ver>` + `current` symlink — the
@@ -16,6 +21,10 @@
 //! - **MacApp** (running out of an app bundle): download the app tarball, swap the
 //!   bundle directory, relaunch. Driven by the UI.
 //! - **Unmanaged** (source builds, hand-copied binaries): report only.
+
+pub mod policy;
+pub mod release_log;
+pub mod signing;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -28,10 +37,26 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::watch;
 
+pub use policy::{PIN_NOT_IN_LOG, ReleaseDecision, UpdateChannel, UpdatePolicy, evaluate_release};
+pub use release_log::{
+    ReleaseLog, ReleaseLogLine, check_not_rollback, load_seen_head, parse_and_verify,
+    store_seen_head,
+};
+pub use signing::{
+    MANIFEST_SCHEMA_V2, PINNED_RELEASE_KEYS, PINNED_TEAM_ID, PinnedKey, SigningError,
+    VerifiedManifest, key_id, verify_manifest,
+};
+
 /// The version compiled into this binary (the workspace version).
 pub const fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
+
+/// Overlap release (N, §4.5): a manifest without `schema` is v1 and ships no
+/// signature; it is accepted with a warning so devices updating from the
+/// pre-signing edge layout are not stranded. Release N+1 flips this to
+/// `false` and every manifest must verify.
+pub const ACCEPT_UNSIGNED_V1_MANIFEST: bool = true;
 
 /// Background check cadence.
 const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
@@ -47,20 +72,46 @@ const IDLE_RECHECK: std::time::Duration = std::time::Duration::from_secs(5 * 60)
 // Release metadata
 // ---------------------------------------------------------------------------
 
-/// `{edge}/releases/manifest.json` — written by the release workflow.
+/// `{edge}/releases/<channel>/manifest.json` — written and signed by the
+/// release workflow (§4.1). v1 manifests (overlap release only) carry just
+/// `version` and `files`; every v2 field defaults so both parse.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
+    /// [`MANIFEST_SCHEMA_V2`] for signed manifests; empty for v1.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub schema: String,
     pub version: String,
-    /// Artifact file name → metadata. Empty for pre-manifest releases resolved
-    /// via `latest.txt` — downloads then skip checksum verification (with a log).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub channel: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub published_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub expires_at: String,
+    /// Installs older than this are updated even when `auto_apply` is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_version_min: Option<String>,
+    /// Which pinned key signed the bytes (`signing::key_id`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_id: String,
+    /// Artifact file name → metadata. Empty for pre-manifest releases —
+    /// downloads then skip checksum verification (with a log).
     #[serde(default)]
     pub files: BTreeMap<String, FileMeta>,
+}
+
+impl Manifest {
+    pub fn is_v2(&self) -> bool {
+        self.schema == MANIFEST_SCHEMA_V2
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FileMeta {
     #[serde(default)]
     pub sha256: Option<String>,
+    /// Exact byte length; a download that differs is discarded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
 }
 
 /// Artifact-name platform pair — `uname`-style strings matching the packaging
@@ -91,7 +142,7 @@ pub fn mac_app_artifact(version: &str) -> String {
 }
 
 /// Strictly-newer dotted-numeric compare (`0.1.10` > `0.1.9` > `0.1`).
-/// Unparseable versions never count as newer — a garbage `latest.txt` must not
+/// Unparseable versions never count as newer — garbage metadata must not
 /// trigger an update loop.
 pub fn version_newer(latest: &str, current: &str) -> bool {
     fn parts(v: &str) -> Option<Vec<u64>> {
@@ -109,45 +160,139 @@ pub fn version_newer(latest: &str, current: &str) -> bool {
     }
 }
 
-/// Fetch the newest release metadata: `manifest.json`, falling back to
-/// `latest.txt` (version only, no checksums) for pre-manifest releases.
-pub async fn fetch_latest(edge_url: &str) -> anyhow::Result<Manifest> {
+// ---------------------------------------------------------------------------
+// Fetching release metadata
+// ---------------------------------------------------------------------------
+
+/// Fetch and verify the release `policy` selects: the pinned version's own
+/// manifest, else the channel manifest. A v2 manifest must verify under a
+/// pinned key (`verify: <SigningError>` otherwise); a v1 manifest is accepted
+/// unsigned only while [`ACCEPT_UNSIGNED_V1_MANIFEST`] holds. `latest.txt` is
+/// never read.
+pub async fn fetch_manifest(
+    edge_url: &str,
+    policy: &UpdatePolicy,
+) -> anyhow::Result<VerifiedManifest> {
     let base = edge_url.trim_end_matches('/');
     let client = http_client()?;
-    let manifest_url = format!("{base}/releases/manifest.json");
-    match client.get(&manifest_url).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            let manifest: Manifest = resp.json().await.context("parsing manifest.json")?;
-            if manifest.version.trim().is_empty() {
-                bail!("manifest.json has an empty version");
-            }
-            return Ok(manifest);
+    if let Some(pin) = policy.pin() {
+        let url = format!("{base}/releases/manifests/{pin}.json");
+        let Some(verified) = load_manifest_at(&client, &url).await? else {
+            bail!("pinned version {pin} has no release manifest at {url}");
+        };
+        if verified.manifest.version.trim() != pin {
+            bail!(
+                "{url} describes {} but the policy pins {pin}",
+                verified.manifest.version
+            );
         }
-        Ok(resp) => {
-            tracing::debug!(status = %resp.status(), "manifest.json unavailable; trying latest.txt")
-        }
-        Err(err) => tracing::debug!(error = %err, "manifest.json fetch failed; trying latest.txt"),
+        return Ok(verified);
     }
-    let latest_url = format!("{base}/releases/latest.txt");
-    let version = client
-        .get(&latest_url)
+    let dir = policy.channel.release_dir();
+    let url = format!("{base}/releases/{dir}/manifest.json");
+    if let Some(verified) = load_manifest_at(&client, &url).await? {
+        let channel = verified.manifest.channel.trim();
+        if !channel.is_empty() && channel != dir {
+            bail!("{url} is a {channel} manifest, not {dir}");
+        }
+        return Ok(verified);
+    }
+    // Pre-channel edges (overlap release) publish one manifest at the root.
+    if dir == "stable" {
+        let legacy = format!("{base}/releases/manifest.json");
+        if let Some(verified) = load_manifest_at(&client, &legacy).await? {
+            return Ok(verified);
+        }
+    }
+    bail!("no release manifest at {url}")
+}
+
+/// GET one manifest; `Ok(None)` on 404. v2 bodies fetch and verify their
+/// `.sig`; v1 bodies take the overlap path.
+async fn load_manifest_at(
+    client: &reqwest::Client,
+    url: &str,
+) -> anyhow::Result<Option<VerifiedManifest>> {
+    let resp = client
+        .get(url)
         .send()
         .await
-        .context("fetching latest.txt")?
-        .error_for_status()
-        .context("fetching latest.txt")?
-        .text()
-        .await
-        .context("reading latest.txt")?
-        .trim()
-        .to_string();
-    if version.is_empty() {
-        bail!("latest.txt is empty");
+        .with_context(|| format!("fetching {url}"))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
     }
-    Ok(Manifest {
-        version,
-        files: BTreeMap::new(),
-    })
+    let bytes = resp
+        .error_for_status()
+        .with_context(|| format!("fetching {url}"))?
+        .bytes()
+        .await
+        .with_context(|| format!("reading {url}"))?;
+    let manifest: Manifest =
+        serde_json::from_slice(&bytes).with_context(|| format!("parsing {url}"))?;
+    if manifest.version.trim().is_empty() {
+        bail!("{url} has an empty version");
+    }
+    if manifest.is_v2() {
+        let sig_url = format!("{url}.sig");
+        let sig = client
+            .get(&sig_url)
+            .send()
+            .await
+            .with_context(|| format!("fetching {sig_url}"))?
+            .error_for_status()
+            .with_context(|| format!("fetching {sig_url}: a v2 manifest must be signed"))?
+            .text()
+            .await
+            .with_context(|| format!("reading {sig_url}"))?;
+        let verified =
+            verify_manifest(&bytes, &sig).map_err(|err| anyhow::anyhow!("verify: {err}"))?;
+        return Ok(Some(verified));
+    }
+    if !ACCEPT_UNSIGNED_V1_MANIFEST {
+        bail!("{url} is an unsigned v1 manifest; signed release metadata is required");
+    }
+    tracing::warn!(
+        url,
+        version = %manifest.version,
+        "unsigned v1 release manifest accepted (overlap release); no signature checked"
+    );
+    Ok(Some(VerifiedManifest {
+        manifest,
+        key_id: String::new(),
+        manifest_sha256: hex::encode(Sha256::digest(&bytes)),
+        signature_ok: false,
+    }))
+}
+
+/// Fetch and verify `releases/release-log.jsonl` (§4.2).
+pub async fn fetch_release_log(edge_url: &str) -> anyhow::Result<ReleaseLog> {
+    let url = format!(
+        "{}/releases/release-log.jsonl",
+        edge_url.trim_end_matches('/')
+    );
+    let bytes = http_client()?
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("fetching {url}"))?
+        .error_for_status()
+        .with_context(|| format!("fetching {url}"))?
+        .bytes()
+        .await
+        .with_context(|| format!("reading {url}"))?;
+    parse_and_verify(&bytes).map_err(|err| anyhow::anyhow!("verify: {err}"))
+}
+
+/// Newest stable release under the default policy. Kept for the callers that
+/// predate [`fetch_manifest`]; unlike its namesake it never falls back to
+/// `latest.txt`.
+#[deprecated(
+    note = "use fetch_manifest(edge_url, &UpdatePolicy) — it carries the signature verdict"
+)]
+pub async fn fetch_latest(edge_url: &str) -> anyhow::Result<Manifest> {
+    Ok(fetch_manifest(edge_url, &UpdatePolicy::default())
+        .await?
+        .manifest)
 }
 
 fn http_client() -> anyhow::Result<reqwest::Client> {
@@ -200,13 +345,25 @@ fn detect_install_from(exe: &Path, home: Option<&Path>) -> InstallKind {
     InstallKind::Unmanaged
 }
 
+/// `device_root` (§2): `COMPANY_OS_DESKTOP_DATA_DIR`, the legacy
+/// `ZERON_DATA_DIR`, else `~/.company-os-desktop`.
+pub fn default_data_dir() -> Option<PathBuf> {
+    ["COMPANY_OS_DESKTOP_DATA_DIR", "ZERON_DATA_DIR"]
+        .into_iter()
+        .find_map(|name| std::env::var_os(name).filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".company-os-desktop"))
+        })
+}
+
 // ---------------------------------------------------------------------------
 // Download + verify
 // ---------------------------------------------------------------------------
 
-/// Stream `{edge}/releases/<file>` to `dest`, verifying the manifest sha256 when
-/// present. Writes through a `.partial` sidecar so an interrupted download never
-/// leaves a plausible-looking artifact behind.
+/// Stream `{edge}/releases/<file>` to `dest`, verifying the manifest sha256
+/// and size when present. Writes through a `.partial` sidecar so an
+/// interrupted download never leaves a plausible-looking artifact behind.
 pub async fn download_release_file(
     edge_url: &str,
     manifest: &Manifest,
@@ -214,7 +371,9 @@ pub async fn download_release_file(
     dest: &Path,
 ) -> anyhow::Result<()> {
     let url = format!("{}/releases/{file}", edge_url.trim_end_matches('/'));
-    let expected = manifest.files.get(file).and_then(|m| m.sha256.as_deref());
+    let meta = manifest.files.get(file);
+    let expected = meta.and_then(|m| m.sha256.as_deref());
+    let expected_size = meta.and_then(|m| m.size);
     if expected.is_none() {
         tracing::warn!(
             file,
@@ -229,18 +388,41 @@ pub async fn download_release_file(
         .with_context(|| format!("downloading {url}"))?
         .error_for_status()
         .with_context(|| format!("downloading {url}"))?;
+    if let (Some(size), Some(advertised)) = (expected_size, resp.content_length())
+        && advertised != size
+    {
+        bail!("size mismatch for {file}: manifest says {size} bytes, server offers {advertised}");
+    }
     let mut out = tokio::fs::File::create(&partial)
         .await
         .with_context(|| format!("creating {}", partial.display()))?;
     let mut hasher = Sha256::new();
+    let mut written: u64 = 0;
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("reading download stream")?;
+        written += chunk.len() as u64;
+        // Stop at the first byte past the manifest size rather than filling
+        // the disk with whatever the edge is really serving.
+        if expected_size.is_some_and(|size| written > size) {
+            drop(out);
+            tokio::fs::remove_file(&partial).await.ok();
+            bail!(
+                "size mismatch for {file}: manifest says {} bytes, download is longer",
+                expected_size.unwrap_or(0)
+            );
+        }
         hasher.update(&chunk);
         out.write_all(&chunk).await.context("writing download")?;
     }
     out.flush().await.ok();
     drop(out);
+    if let Some(size) = expected_size
+        && written != size
+    {
+        tokio::fs::remove_file(&partial).await.ok();
+        bail!("size mismatch for {file}: manifest says {size} bytes, got {written}");
+    }
     if let Some(expected) = expected {
         let actual = format!("{:x}", hasher.finalize());
         if !actual.eq_ignore_ascii_case(expected.trim()) {
@@ -483,21 +665,42 @@ pub struct UpdateStatus {
     pub checked_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// `stable` | `beta` | `manual` — the policy the check ran under.
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_version: Option<String>,
+    /// False for an unsigned v1 manifest (overlap release) and before any check.
+    #[serde(default)]
+    pub signature_ok: bool,
+    /// The pinned key that signed the latest manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    /// Why policy refuses to apply the latest version, when it does; the UI
+    /// shows it instead of an Apply button.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_blocks_apply: Option<String>,
 }
 
 impl UpdateStatus {
-    fn initial() -> Self {
+    fn initial(policy: &UpdatePolicy) -> Self {
         Self {
             current_version: current_version().to_string(),
             latest_version: None,
             update_available: false,
             checked_at: None,
             error: None,
+            channel: policy.channel.as_str().to_string(),
+            pinned_version: policy.pin().map(str::to_string),
+            signature_ok: false,
+            key_id: None,
+            policy_blocks_apply: None,
         }
     }
 }
 
-/// `ZERON_AUTO_UPDATE=1|true|yes` — headless daemons apply updates themselves.
+/// `ZERON_AUTO_UPDATE=1|true|yes` — legacy headless opt-in, read-only
+/// fallback for daemons installed before `UpdatePolicy.auto_apply` existed.
 fn auto_update_enabled() -> bool {
     std::env::var("ZERON_AUTO_UPDATE")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
@@ -510,15 +713,22 @@ pub type QuiescentCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Background release checker: polls `{edge}/releases` on a 6h cadence and
 /// publishes [`UpdateStatus`] over a watch channel (the `UpdateStatus` RPC
-/// stream). Managed installs with `ZERON_AUTO_UPDATE` set stage + apply + service
-/// restart on their own — but only in a quiet window: while `quiescent` reports
-/// activity, the apply defers and re-probes every [`IDLE_RECHECK`].
+/// stream). Managed installs whose policy says `auto_apply` (or that are
+/// below `required_version_min`) stage + apply + service-restart on their
+/// own — but only in a quiet window: while `quiescent` reports activity, the
+/// apply defers and re-probes every [`IDLE_RECHECK`]. A policy change wakes
+/// the loop.
 #[derive(Clone)]
 pub struct Updater {
     edge_url: String,
     status_tx: Arc<watch::Sender<UpdateStatus>>,
     check_tx: Arc<watch::Sender<u64>>,
     quiescent: Option<QuiescentCheck>,
+    policy_rx: watch::Receiver<UpdatePolicy>,
+    /// Keeps a default policy channel open for [`Updater::spawn`] callers.
+    _policy_keepalive: Option<Arc<watch::Sender<UpdatePolicy>>>,
+    /// `device_root`; `None` disables the seen-head and update-log writes.
+    data_dir: Option<PathBuf>,
     /// Flips to true exactly once; the check loop selects against it so
     /// cancellation lands at any await point (no tokio-util in this crate).
     shutdown_tx: Arc<watch::Sender<bool>>,
@@ -526,9 +736,33 @@ pub struct Updater {
 }
 
 impl Updater {
-    /// Spawn the check loop (must run on a tokio runtime).
+    /// Spawn the check loop under the default policy (stable, no pin,
+    /// auto-apply only via `ZERON_AUTO_UPDATE`). Must run on a tokio runtime.
     pub fn spawn(edge_url: String, quiescent: Option<QuiescentCheck>) -> Self {
-        let (status_tx, _) = watch::channel(UpdateStatus::initial());
+        let (policy_tx, policy_rx) = watch::channel(UpdatePolicy::default());
+        let mut updater = Self::spawn_in(edge_url, quiescent, policy_rx, default_data_dir());
+        updater._policy_keepalive = Some(Arc::new(policy_tx));
+        updater
+    }
+
+    /// Spawn the check loop under a live policy; `device_root` comes from
+    /// [`default_data_dir`].
+    pub fn spawn_with_policy(
+        edge_url: String,
+        quiescent: Option<QuiescentCheck>,
+        policy: watch::Receiver<UpdatePolicy>,
+    ) -> Self {
+        Self::spawn_in(edge_url, quiescent, policy, default_data_dir())
+    }
+
+    /// [`Updater::spawn_with_policy`] with an explicit `device_root`.
+    pub fn spawn_in(
+        edge_url: String,
+        quiescent: Option<QuiescentCheck>,
+        policy: watch::Receiver<UpdatePolicy>,
+        data_dir: Option<PathBuf>,
+    ) -> Self {
+        let (status_tx, _) = watch::channel(UpdateStatus::initial(&policy.borrow()));
         let (check_tx, _) = watch::channel(0);
         let (shutdown_tx, _) = watch::channel(false);
         let updater = Self {
@@ -536,11 +770,17 @@ impl Updater {
             status_tx: Arc::new(status_tx),
             check_tx: Arc::new(check_tx),
             quiescent,
+            policy_rx: policy,
+            _policy_keepalive: None,
+            data_dir,
             shutdown_tx: Arc::new(shutdown_tx),
             check_task: Arc::new(std::sync::Mutex::new(None)),
         };
+        // Subscribe before the task exists so a `check_now()` issued right
+        // after `spawn` is never lost to the 20 s initial delay.
+        let checks = updater.check_tx.subscribe();
         let for_loop = updater.clone();
-        let task = tokio::spawn(async move { for_loop.check_loop().await });
+        let task = tokio::spawn(async move { for_loop.check_loop(checks).await });
         *updater.check_task.lock().unwrap() = Some(task);
         updater
     }
@@ -564,6 +804,13 @@ impl Updater {
         self.status_tx.subscribe()
     }
 
+    /// The policy the next check runs under (legacy env opt-in folded in).
+    pub fn policy(&self) -> UpdatePolicy {
+        let mut policy = self.policy_rx.borrow().clone();
+        policy.auto_apply |= auto_update_enabled();
+        policy
+    }
+
     /// Wake the release checker immediately, for example when authentication
     /// recovers after the process started offline.
     pub fn check_now(&self) {
@@ -575,7 +822,7 @@ impl Updater {
         self.quiescent.as_ref().is_none_or(|check| check())
     }
 
-    async fn check_loop(&self) {
+    async fn check_loop(&self, mut checks: watch::Receiver<u64>) {
         let mut shutdown = self.shutdown_tx.subscribe();
         // Shutdown must cut the loop at ANY await point — including mid
         // `check_once()` / `auto_apply_when_idle()` HTTP — so the whole body
@@ -583,16 +830,17 @@ impl Updater {
         tokio::select! {
             _ = shutdown.wait_for(|stop| *stop) => {}
             _ = async {
-                let mut checks = self.check_tx.subscribe();
+                let mut policy = self.policy_rx.clone();
                 tokio::select! {
                     _ = tokio::time::sleep(CHECK_INITIAL_DELAY) => {}
                     _ = checks.changed() => {}
+                    _ = policy_changed(&mut policy) => {}
                 }
                 loop {
-                    let ok = self.check_once().await;
-                    if ok
-                        && self.status_tx.borrow().update_available
-                        && auto_update_enabled()
+                    let decision = self.check_once().await;
+                    let ok = decision.is_some();
+                    if let Some(decision) = decision
+                        && decision.apply
                         && let InstallKind::Managed { .. } = detect_install()
                     {
                         self.auto_apply_when_idle().await;
@@ -600,22 +848,62 @@ impl Updater {
                     tokio::select! {
                         _ = tokio::time::sleep(if ok { CHECK_INTERVAL } else { CHECK_RETRY }) => {}
                         _ = checks.changed() => {}
+                        _ = policy_changed(&mut policy) => {}
                     }
                 }
             } => {}
         }
     }
 
+    /// Fetch under the current policy, gate through the release log, and
+    /// persist the log head + update-log line once everything verified.
+    async fn resolve(&self) -> anyhow::Result<(VerifiedManifest, ReleaseDecision)> {
+        let policy = self.policy();
+        let verified = fetch_manifest(&self.edge_url, &policy).await?;
+        let log = if verified.signature_ok {
+            match fetch_release_log(&self.edge_url).await {
+                Ok(log) => Some(log),
+                Err(err) => {
+                    tracing::warn!(error = %err, "release log fetch failed");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let seen = self.data_dir.as_deref().and_then(load_seen_head);
+        let decision = evaluate_release(
+            current_version(),
+            &policy,
+            &verified,
+            log.as_ref(),
+            seen.as_deref(),
+        );
+        if decision.status.error.is_none()
+            && let (Some(log), Some(dir)) = (&log, &self.data_dir)
+        {
+            if let Err(err) = store_seen_head(dir, &log.head) {
+                tracing::warn!(error = %err, "seen-log-head write failed");
+            }
+            if let Err(err) = append_update_log(dir, &verified) {
+                tracing::warn!(error = %err, "update-log append failed");
+            }
+        }
+        Ok((verified, decision))
+    }
+
     /// Sessions must never die to an update: pre-stage the download now
     /// (harmless while busy), wait for a quiet window (no live runs, no open
-    /// terminals), then apply — which re-fetches the manifest (so a long defer
-    /// lands on whatever is newest) and reuses the staged dir, keeping the
+    /// terminals), then apply — which re-resolves (so a long defer lands on
+    /// whatever policy now allows) and reuses the staged dir, keeping the
     /// idle→restart gap to well under a second.
     async fn auto_apply_when_idle(&self) {
         if let InstallKind::Managed { app_root } = detect_install() {
-            match fetch_latest(&self.edge_url).await {
-                Ok(manifest) if version_newer(&manifest.version, current_version()) => {
-                    if let Err(err) = stage_headless(&self.edge_url, &manifest, &app_root).await {
+            match self.resolve().await {
+                Ok((verified, decision)) if decision.apply => {
+                    if let Err(err) =
+                        stage_headless(&self.edge_url, &verified.manifest, &app_root).await
+                    {
                         tracing::warn!(error = %err, "auto-update staging failed");
                         return;
                     }
@@ -635,7 +923,7 @@ impl Updater {
             }
             tokio::time::sleep(IDLE_RECHECK).await;
         }
-        match self.apply().await {
+        match self.apply_inner(true).await {
             Ok(version) => {
                 tracing::info!(%version, "auto-update applied; service restarting")
             }
@@ -643,51 +931,74 @@ impl Updater {
         }
     }
 
-    /// One check; returns false on fetch failure (retry sooner).
-    async fn check_once(&self) -> bool {
-        match fetch_latest(&self.edge_url).await {
-            Ok(manifest) => {
-                let status = UpdateStatus {
-                    current_version: current_version().to_string(),
-                    update_available: version_newer(&manifest.version, current_version()),
-                    latest_version: Some(manifest.version),
-                    checked_at: Some(now_ms()),
-                    error: None,
-                };
+    /// One check; `None` on failure (retry sooner). A manual channel
+    /// publishes its status without touching the network.
+    async fn check_once(&self) -> Option<ReleaseDecision> {
+        let policy = self.policy();
+        if policy.channel == UpdateChannel::Manual {
+            let status = UpdateStatus::initial(&policy);
+            self.status_tx.send_replace(status.clone());
+            return Some(ReleaseDecision {
+                status,
+                apply: false,
+                forced: false,
+            });
+        }
+        match self.resolve().await {
+            Ok((_, decision)) => {
+                let status = &decision.status;
                 if status.update_available {
                     tracing::info!(
                         latest = status.latest_version.as_deref().unwrap_or(""),
                         current = %status.current_version,
+                        blocked = status.policy_blocks_apply.as_deref().unwrap_or(""),
                         "update available"
                     );
                 }
-                self.status_tx.send_replace(status);
-                true
+                let failed = status.error.is_some();
+                self.status_tx.send_replace(status.clone());
+                (!failed).then_some(decision)
             }
             Err(err) => {
                 tracing::debug!(error = %err, "update check failed");
                 self.status_tx
                     .send_modify(|s| s.error = Some(format!("{err:#}")));
-                false
+                None
             }
         }
     }
 
     /// Stage + apply the newest release on THIS device (managed installs only),
     /// then restart the service after a short delay so the caller's RPC reply
-    /// flushes before systemd/launchd kills this process.
+    /// flushes before systemd/launchd kills this process. An explicit apply
+    /// ignores `auto_apply` but never a pin, a rollback refusal or a manual
+    /// channel's missing manifest.
     pub async fn apply(&self) -> anyhow::Result<String> {
+        self.apply_inner(false).await
+    }
+
+    async fn apply_inner(&self, require_auto: bool) -> anyhow::Result<String> {
         let InstallKind::Managed { app_root } = detect_install() else {
             bail!(
                 "this install is not update-managed — the desktop app updates from its UI; \
                  source builds update via git"
             );
         };
-        let manifest = fetch_latest(&self.edge_url).await?;
-        if !version_newer(&manifest.version, current_version()) {
+        let (verified, decision) = self.resolve().await?;
+        if let Some(err) = decision.status.error {
+            bail!("{err}");
+        }
+        if let Some(reason) = decision.status.policy_blocks_apply {
+            bail!("update blocked by policy: {reason}");
+        }
+        if !decision.status.update_available {
             bail!("already up to date ({})", current_version());
         }
-        stage_headless(&self.edge_url, &manifest, &app_root).await?;
+        if require_auto && !decision.apply {
+            bail!("policy no longer asks for an automatic apply");
+        }
+        let manifest = &verified.manifest;
+        stage_headless(&self.edge_url, manifest, &app_root).await?;
         apply_headless(&app_root, &manifest.version)?;
         tokio::spawn(async {
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
@@ -695,11 +1006,39 @@ impl Updater {
                 tracing::warn!(error = %err, "service restart failed — restart the engine to finish the update");
             }
         });
-        Ok(manifest.version)
+        Ok(manifest.version.clone())
     }
 }
 
-fn now_ms() -> i64 {
+/// Resolves when the policy changes; never resolves once the sender is gone
+/// (a closed channel must not spin the loop).
+async fn policy_changed(rx: &mut watch::Receiver<UpdatePolicy>) {
+    if rx.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// `updates/update-log.jsonl` (§2): one line per verified manifest.
+fn append_update_log(data_dir: &Path, verified: &VerifiedManifest) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let dir = data_dir.join("updates");
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let line = serde_json::json!({
+        "at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "version": verified.manifest.version,
+        "channel": verified.manifest.channel,
+        "key_id": verified.key_id,
+        "manifest_sha256": verified.manifest_sha256,
+    });
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("update-log.jsonl"))
+        .context("opening update-log.jsonl")?;
+    writeln!(file, "{line}").context("appending update-log.jsonl")
+}
+
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -707,106 +1046,4 @@ fn now_ms() -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn version_compare() {
-        assert!(version_newer("0.1.1", "0.1.0"));
-        assert!(version_newer("0.2.0", "0.1.9"));
-        assert!(version_newer("0.1.10", "0.1.9"));
-        assert!(version_newer("v0.1.1", "0.1.0"));
-        assert!(version_newer("0.1.0.1", "0.1.0"));
-        assert!(!version_newer("0.1.0", "0.1.0"));
-        assert!(!version_newer("0.1.0", "0.1.1"));
-        // Garbage never counts as newer.
-        assert!(!version_newer("", "0.1.0"));
-        assert!(!version_newer("nightly", "0.1.0"));
-    }
-
-    #[test]
-    fn install_kind_detection() {
-        assert_eq!(
-            detect_install_from(
-                Path::new("/home/u/.company-os-desktop/app/0.1.1/company-os-desktop"),
-                Some(Path::new("/home/u")),
-            ),
-            InstallKind::Managed {
-                app_root: PathBuf::from("/home/u/.company-os-desktop/app")
-            }
-        );
-        assert_eq!(
-            detect_install_from(
-                Path::new("/Applications/Company OS.app/Contents/MacOS/company-os-desktop"),
-                Some(Path::new("/Users/u")),
-            ),
-            InstallKind::MacApp {
-                bundle: PathBuf::from("/Applications/Company OS.app")
-            }
-        );
-        // A path merely containing `.app` without the bundle layout is not a bundle.
-        assert_eq!(
-            detect_install_from(Path::new("/tmp/foo.app/company-os-desktop"), None),
-            InstallKind::Unmanaged
-        );
-        assert_eq!(
-            detect_install_from(
-                Path::new("/src/target/release/company-os-desktop"),
-                Some(Path::new("/home/u"))
-            ),
-            InstallKind::Unmanaged
-        );
-    }
-
-    #[test]
-    fn artifact_names_match_packaging() {
-        let (os, arch) = platform_key();
-        assert!(headless_artifact("0.2.0").starts_with("company-os-desktop-0.2.0-"));
-        assert_eq!(
-            headless_artifact("0.2.0"),
-            format!("company-os-desktop-0.2.0-{os}-{arch}.tar.gz")
-        );
-        assert!(mac_app_artifact("0.2.0").ends_with("-app.tar.gz"));
-    }
-
-    #[test]
-    fn manifest_parses_with_and_without_files() {
-        let full: Manifest = serde_json::from_str(
-            r#"{"version":"0.1.1","files":{"company-os-desktop-0.1.1-linux-x86_64.tar.gz":{"sha256":"abc"}}}"#,
-        )
-        .unwrap();
-        assert_eq!(full.version, "0.1.1");
-        assert_eq!(
-            full.files["company-os-desktop-0.1.1-linux-x86_64.tar.gz"]
-                .sha256
-                .as_deref(),
-            Some("abc")
-        );
-        let bare: Manifest = serde_json::from_str(r#"{"version":"0.1.1"}"#).unwrap();
-        assert!(bare.files.is_empty());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn headless_symlink_swap() {
-        let tmp = tempfile::tempdir().unwrap();
-        let app_root = tmp.path().join("app");
-        for ver in ["0.1.0", "0.1.1"] {
-            std::fs::create_dir_all(app_root.join(ver)).unwrap();
-            std::fs::write(app_root.join(ver).join("company-os-desktop"), ver).unwrap();
-        }
-        apply_headless(&app_root, "0.1.0").unwrap();
-        assert_eq!(
-            std::fs::read_link(app_root.join("current")).unwrap(),
-            app_root.join("0.1.0")
-        );
-        // Swap over an existing symlink.
-        apply_headless(&app_root, "0.1.1").unwrap();
-        assert_eq!(
-            std::fs::read_link(app_root.join("current")).unwrap(),
-            app_root.join("0.1.1")
-        );
-        // Unstaged version refuses.
-        assert!(apply_headless(&app_root, "0.2.0").is_err());
-    }
-}
+mod tests;

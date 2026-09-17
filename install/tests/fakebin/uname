@@ -1,0 +1,9 @@
+#!/bin/sh
+# FAKE_UNAME_S / FAKE_UNAME_M override the kernel name and machine so both
+# installer platform paths run on one host.
+. "$(dirname "$0")/_common"
+case "${1:-}" in
+  -s) printf '%s\n' "${FAKE_UNAME_S:-$(fake_real uname -s)}" ;;
+  -m) printf '%s\n' "${FAKE_UNAME_M:-$(fake_real uname -m)}" ;;
+  *) fake_real uname "$@" ;;
+esac

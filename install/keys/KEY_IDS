@@ -1,0 +1,4 @@
+# Release signing keys pinned by install/install.sh and crates/update/src/signing.rs.
+# key_id = first 8 hex of sha256(raw 32-byte Ed25519 public key).
+# <key_id>  <file>                       <status>
+789aeac8  cos-release-dev-2026.pub    DEVELOPMENT ONLY — replaced by the CI-custody key before any public release

@@ -1,0 +1,19 @@
+{
+  "channel": "stable",
+  "expires_at": "2026-10-17T04:24:46Z",
+  "files": {
+    "company-os-desktop-0.3.0-linux-x86_64.tar.gz": {
+      "sha256": "3c69e79148a5746d5d5cec3483d4ab4dbcc268d0ccf0c1d7025e2c83b1dc01f8",
+      "size": 48211234
+    },
+    "company-os-desktop-0.3.0-macos-arm64-app.tar.gz": {
+      "sha256": "7c69102bae7bb84355e1c2bcf6ef0210e37eacf3098d6e88d527127a3ddc8075",
+      "size": 61233120
+    }
+  },
+  "key_id": "789aeac8",
+  "published_at": "2026-09-17T04:24:46Z",
+  "required_version_min": "0.2.4",
+  "schema": "company-os-desktop.release-manifest.v2",
+  "version": "0.3.0"
+}

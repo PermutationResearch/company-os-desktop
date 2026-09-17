@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Company OS
+Comment=Company OS Desktop — governed agent workspace
+Exec=company-os-desktop %U
+Icon=company-os-desktop
+Terminal=false
+Categories=Development;Utility;
+MimeType=x-scheme-handler/zeron;
+StartupWMClass=company-os-desktop

@@ -6,6 +6,10 @@
 #
 # Usage: scripts/package-macos.sh
 # Env:   CODESIGN_IDENTITY="Developer ID Application: …" to sign the bundle.
+#        Without it the script FAILS CLOSED: the curl installer's macOS gate
+#        (codesign Team ID + spctl, contract §3.2 step 6) rejects an ad-hoc
+#        bundle, so an unsigned package is only useful for local development
+#        and must be asked for explicitly with ALLOW_ADHOC=1.
 #        NOTARY_KEY_PATH + NOTARY_KEY_ID + NOTARY_ISSUER_ID — App Store Connect
 #        API key (.p8) for notarization; all three set → notarize + staple the
 #        app and the dmg, which removes the Gatekeeper warning entirely.
@@ -33,6 +37,17 @@ printf '%s\n' "$ROOT/../.." >"$APP/Contents/Resources/hsmii-home"
   "$APP/Contents/Resources/bin/rtk" \
   "$APP/Contents/Resources/licenses/rtk/LICENSE"
 sed "s/__VERSION__/$VERSION/" "$ROOT/dist/macos/Info.plist" >"$APP/Contents/Info.plist"
+# Merge the fork's keys (bundle id, zeron:// URL type, PPPC usage strings) —
+# install/macos/Info.plist.additions is a complete plist so PlistBuddy can
+# parse it; Merge adds its top-level keys without disturbing the base plist.
+# Keys that already exist in the base are deleted first so the fork's value wins.
+for key in CFBundleIdentifier CFBundleURLTypes LSApplicationCategoryType; do
+  /usr/libexec/PlistBuddy -c "Delete :$key" "$APP/Contents/Info.plist" 2>/dev/null || true
+done
+/usr/libexec/PlistBuddy -c "Merge $ROOT/install/macos/Info.plist.additions" "$APP/Contents/Info.plist"
+plutil -lint "$APP/Contents/Info.plist" >/dev/null
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")" == "com.hsmii.companyos.desktop" ]] \
+  || { echo "package-macos: CFBundleIdentifier is not com.hsmii.companyos.desktop after the merge" >&2; exit 1; }
 
 # Icon: iconset from the pre-masked macOS icon (squircle + margins + shadow
 # baked into dist/macos/icon-1024.png — sips can't alpha-mask, so the mask is
@@ -51,10 +66,16 @@ if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
   # Hardened runtime + secure timestamp are both notarization requirements.
   # (No --deep: Apple deprecated it; the bundle is a single Mach-O anyway.)
   codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$APP"
-else
-  # Ad-hoc signature so the app launches on Apple silicon (Gatekeeper still
-  # requires right-click → Open on first launch without notarization).
+  codesign --verify --deep --strict "$APP"
+elif [[ "${ALLOW_ADHOC:-0}" == "1" ]]; then
+  # Dev-only: ad-hoc signature so the app launches on Apple silicon. Such a
+  # bundle never passes the installer's Team ID gate and must not be published.
+  echo "package-macos: ALLOW_ADHOC=1 — ad-hoc signing; this bundle is NOT installable through install.sh" >&2
   codesign --deep --force --sign - "$APP"
+else
+  echo "package-macos: CODESIGN_IDENTITY is unset. Refusing to produce an ad-hoc-signed bundle:" >&2
+  echo "  the curl installer rejects it (exit 13). Set CODESIGN_IDENTITY, or ALLOW_ADHOC=1 for a local dev build." >&2
+  exit 13
 fi
 
 # notarize <path>: submit to Apple and wait for the verdict. A rejection may

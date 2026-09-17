@@ -1,0 +1,14 @@
+#!/bin/sh
+# --verify exits FAKE_CODESIGN_VERIFY_EXIT (default 0); -dv prints the
+# TeamIdentifier FAKE_CODESIGN_TEAM_ID (default TESTTEAM01) on stderr like the real tool.
+. "$(dirname "$0")/_common"
+fake_log codesign "$@"
+case "${1:-}" in
+  --verify) exit "${FAKE_CODESIGN_VERIFY_EXIT:-0}" ;;
+  -dv | -d)
+    echo "Executable=/fake/Company OS.app/Contents/MacOS/company-os-desktop" >&2
+    echo "Identifier=com.hsmii.companyos.desktop" >&2
+    echo "TeamIdentifier=${FAKE_CODESIGN_TEAM_ID:-TESTTEAM01}" >&2
+    exit 0 ;;
+  *) exit 0 ;;
+esac

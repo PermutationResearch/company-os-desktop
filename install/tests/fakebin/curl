@@ -1,0 +1,28 @@
+#!/bin/sh
+# Fake curl: serves $COMPANY_OS_DESKTOP_BASE_URL/<path> from $FAKE_CURL_ROOT/<path>.
+# FAKE_CURL_EXIT=<n> fails every call with n (airgap test: 7).
+# The loopback health probe (-w %{http_code}) prints $FAKE_HEALTH_CODE (default 000).
+. "$(dirname "$0")/_common"
+fake_log curl "$@"
+[ "${FAKE_CURL_EXIT:-0}" -eq 0 ] || exit "$FAKE_CURL_EXIT"
+out=""
+url=""
+want_code=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out=$2; shift 2 ;;
+    -w) want_code=1; shift 2 ;;
+    --proto | --max-time) shift 2 ;;
+    -*) shift ;;
+    *) url=$1; shift ;;
+  esac
+done
+if [ "$want_code" -eq 1 ]; then
+  printf '%s' "${FAKE_HEALTH_CODE:-000}"
+  exit 0
+fi
+base="${COMPANY_OS_DESKTOP_BASE_URL:-https://desktop.hsm-ii.com}"
+rel="${url#"$base"/}"
+src="${FAKE_CURL_ROOT:-/nonexistent}/$rel"
+[ -f "$src" ] || exit 22
+if [ -n "$out" ]; then cp "$src" "$out"; else cat "$src"; fi

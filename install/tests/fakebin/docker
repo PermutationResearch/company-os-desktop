@@ -1,0 +1,6 @@
+#!/bin/sh
+# Must never be invoked by the uninstaller; the log proves it.
+. "$(dirname "$0")/_common"
+fake_log docker "$@"
+echo "fake docker invoked" >&2
+exit 1

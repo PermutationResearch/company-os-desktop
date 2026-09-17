@@ -1,0 +1,4 @@
+#!/bin/sh
+. "$(dirname "$0")/_common"
+fake_log launchctl "$@"
+exit 0

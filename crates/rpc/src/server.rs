@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -12,6 +13,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{
 };
 use tokio_tungstenite::tungstenite::http::StatusCode;
 
+use crate::auth::{self, SharedRpcToken};
 use crate::{ClientFrame, RpcError, RpcReply, RpcService, ServerFrame};
 
 /// Serve one connection: read client frames from `inbound`, write server frames to `out`.
@@ -121,23 +123,74 @@ async fn handle_request(
     }
 }
 
+/// How long an accepted socket may stay silent before it is closed.
+///
+/// Belt and braces under the handshake token check (contract §9.1): a client
+/// that authenticated and then never sends an RPC frame is holding a
+/// connection for no reason this protocol recognises. Control frames do not
+/// count — tungstenite answers pings itself, and a client that only pings has
+/// still not spoken RPC. The deadline guards the first frame only; an idle
+/// subscriber after that is a normal viewport.
+pub(crate) const FIRST_FRAME_DEADLINE: Duration = Duration::from_secs(5);
+
 /// Accept WebSocket connections forever, serving each with `service`.
+///
+/// Token-less, and therefore fail-closed: no token file is written, the
+/// acceptor checks against a value that exists only in this process, and
+/// every dial is refused with `rpc: unauthenticated local client`. It exists
+/// so callers that predate token auth still compile; an engine that wants
+/// clients calls [`serve_ws_listener_with_token`] with the token it wrote
+/// through [`auth::write_token`].
 pub async fn serve_ws_listener(listener: TcpListener, service: Arc<dyn RpcService>) {
+    tracing::warn!(
+        "rpc: serving the IPC port without a token file; every dial will be refused"
+    );
+    serve_ws_listener_with_token(listener, service, auth::unshared()).await
+}
+
+/// Accept WebSocket connections forever, serving each with `service`, and
+/// admit only handshakes that carry [`auth::HEADER`] equal to `token`.
+pub async fn serve_ws_listener_with_token(
+    listener: TcpListener,
+    service: Arc<dyn RpcService>,
+    token: SharedRpcToken,
+) {
+    serve_ws_listener_with(listener, service, token, FIRST_FRAME_DEADLINE).await
+}
+
+/// [`serve_ws_listener_with_token`] with an explicit first-frame deadline, so
+/// a test can prove the idle close without waiting the production 5 s.
+pub(crate) async fn serve_ws_listener_with(
+    listener: TcpListener,
+    service: Arc<dyn RpcService>,
+    token: SharedRpcToken,
+    first_frame_deadline: Duration,
+) {
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
                 tracing::debug!(%peer, "rpc: connection accepted");
-                tokio::spawn(serve_ws_socket(stream, service.clone()));
+                tokio::spawn(serve_ws_socket(
+                    stream,
+                    service.clone(),
+                    token.clone(),
+                    first_frame_deadline,
+                ));
             }
             Err(err) => {
                 tracing::warn!(error = %err, "rpc: accept failed");
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
     }
 }
 
-async fn serve_ws_socket(stream: TcpStream, service: Arc<dyn RpcService>) {
+async fn serve_ws_socket(
+    stream: TcpStream,
+    service: Arc<dyn RpcService>,
+    token: SharedRpcToken,
+    first_frame_deadline: Duration,
+) {
     // Native viewports dial this socket with a bare `connect_async` and send
     // no `Origin` header. A browser always attaches `Origin` to a WebSocket
     // handshake and cannot forge or suppress it from script, and WebSockets
@@ -145,10 +198,15 @@ async fn serve_ws_socket(stream: TcpStream, service: Arc<dyn RpcService>) {
     // that carries `Origin` keeps a page the user happens to visit from
     // reaching this local socket. Keep this check.
     //
+    // Origin keeps browsers out; the token keeps other local users out. Both
+    // are decided here, in the handshake, so an unauthenticated peer never
+    // gets a socket to send a frame on. The token is read from the shared
+    // handle per handshake, not captured, so a rotation is seen at once.
+    //
     // The large `Err` (ErrorResponse) is the shape tungstenite's Callback
     // trait requires; it can't be boxed away here.
     #[allow(clippy::result_large_err)]
-    let reject_cross_origin = |req: &HandshakeRequest, resp: HandshakeResponse| {
+    let admit = |req: &HandshakeRequest, resp: HandshakeResponse| {
         if let Some(origin) = req.headers().get("origin") {
             tracing::warn!(
                 origin = %String::from_utf8_lossy(origin.as_bytes()),
@@ -158,9 +216,23 @@ async fn serve_ws_socket(stream: TcpStream, service: Arc<dyn RpcService>) {
             *err.status_mut() = StatusCode::FORBIDDEN;
             return Err(err);
         }
+        let presented = req.headers().get(auth::HEADER).map(|v| v.as_bytes());
+        let authenticated = {
+            let current = token.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+            presented.is_some_and(|value| auth::token_matches(value, current.as_bytes()))
+        };
+        if !authenticated {
+            tracing::warn!(
+                header_present = presented.is_some(),
+                "rpc: rejecting handshake without the current rpc-token"
+            );
+            let mut err = ErrorResponse::new(Some("rpc: unauthenticated local client".to_string()));
+            *err.status_mut() = StatusCode::UNAUTHORIZED;
+            return Err(err);
+        }
         Ok(resp)
     };
-    let ws = match tokio_tungstenite::accept_hdr_async(stream, reject_cross_origin).await {
+    let ws = match tokio_tungstenite::accept_hdr_async(stream, admit).await {
         Ok(ws) => ws,
         Err(err) => {
             tracing::warn!(error = %err, "rpc: websocket handshake failed");
@@ -171,10 +243,22 @@ async fn serve_ws_socket(stream: TcpStream, service: Arc<dyn RpcService>) {
     let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
     let (in_tx, in_rx) = mpsc::channel::<String>(256);
 
-    // Pump: socket <-> string channels. Ends when either side closes.
+    // Pump: socket <-> string channels. Ends when either side closes, or when
+    // the peer has not sent its first RPC frame by the deadline.
     let pump = tokio::spawn(async move {
+        let first_frame = tokio::time::sleep(first_frame_deadline);
+        tokio::pin!(first_frame);
+        let mut seen_frame = false;
         loop {
             tokio::select! {
+                _ = &mut first_frame, if !seen_frame => {
+                    tracing::warn!(
+                        deadline_ms = first_frame_deadline.as_millis() as u64,
+                        "rpc: closing accepted socket that sent no frame by the deadline"
+                    );
+                    let _ = sink.send(WsMessage::Close(None)).await;
+                    break;
+                }
                 frame = out_rx.recv() => match frame {
                     Some(text) => {
                         if sink.send(WsMessage::Text(text)).await.is_err() {
@@ -188,6 +272,7 @@ async fn serve_ws_socket(stream: TcpStream, service: Arc<dyn RpcService>) {
                 },
                 message = ws_stream.next() => match message {
                     Some(Ok(WsMessage::Text(text))) => {
+                        seen_frame = true;
                         if in_tx.send(text).await.is_err() {
                             break;
                         }

@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use futures::{SinkExt, StreamExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::Request as HandshakeRequest;
 
 use crate::{ClientFrame, RpcError, ServerFrame};
 
@@ -212,12 +214,39 @@ async fn route_frame(shared: &Arc<Shared>, out: &mpsc::Sender<String>, frame: Se
 /// stranger on port 27654 would hang the app at boot rather than degrade it.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Dial a WebSocket RPC server (`ws://127.0.0.1:{ipc_port}`).
+/// Dial a WebSocket RPC server without presenting a token.
+///
+/// Token-less by design and only for servers that do not require one — the
+/// in-memory and test paths, and servers outside this workspace. The engine's
+/// loopback IPC refuses this dial with `rpc: unauthenticated local client`
+/// (contract §9.1); dial it with [`connect_ws_with_token`] and the value from
+/// [`crate::auth::read_token`].
 pub async fn connect_ws(url: &str) -> Result<RpcClient, RpcError> {
-    let (ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(url))
+    let request = url
+        .into_client_request()
+        .map_err(|e| RpcError::Transport(e.to_string()))?;
+    dial(url, request).await
+}
+
+/// Dial the engine's loopback IPC (`ws://127.0.0.1:{ipc_port}`) presenting the
+/// rpc-token in the [`crate::auth::HEADER`] header. A refused handshake
+/// surfaces as `RpcError::Transport` carrying the server's exact reason.
+pub async fn connect_ws_with_token(url: &str, token: &str) -> Result<RpcClient, RpcError> {
+    let mut request = url
+        .into_client_request()
+        .map_err(|e| RpcError::Transport(e.to_string()))?;
+    let value = token
+        .parse()
+        .map_err(|_| RpcError::Transport("rpc-token is not a valid header value".into()))?;
+    request.headers_mut().insert(crate::auth::HEADER, value);
+    dial(url, request).await
+}
+
+async fn dial(url: &str, request: HandshakeRequest) -> Result<RpcClient, RpcError> {
+    let (ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request))
         .await
         .map_err(|_| RpcError::Transport(format!("timed out dialing {url}")))?
-        .map_err(|e| RpcError::Transport(e.to_string()))?;
+        .map_err(handshake_error)?;
     let (mut sink, mut stream) = ws.split();
     let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
     let (in_tx, in_rx) = mpsc::channel::<String>(256);
@@ -248,4 +277,26 @@ pub async fn connect_ws(url: &str) -> Result<RpcClient, RpcError> {
         }
     });
     Ok(RpcClient::new(out_tx, in_rx))
+}
+
+/// A refused handshake carries its reason in the HTTP body (`origin not
+/// allowed on local IPC`, `rpc: unauthenticated local client`); tungstenite's
+/// `Display` only shows the status. Surface the body so a CLI verb can print
+/// why it was turned away.
+fn handshake_error(err: tokio_tungstenite::tungstenite::Error) -> RpcError {
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(response) => {
+            let reason = response
+                .body()
+                .as_deref()
+                .and_then(|body| std::str::from_utf8(body).ok())
+                .map(str::trim)
+                .filter(|body| !body.is_empty());
+            match reason {
+                Some(reason) => RpcError::Transport(reason.to_string()),
+                None => RpcError::Transport(format!("HTTP error: {}", response.status())),
+            }
+        }
+        other => RpcError::Transport(other.to_string()),
+    }
 }

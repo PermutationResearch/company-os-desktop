@@ -1,0 +1,15 @@
+# Sourced by every fake. Appends the invocation to $FAKEBIN_LOG (when set) and
+# resolves the real tool for the fakes that delegate.
+fake_log() {
+  if [ -n "${FAKE_ORDER_LOG:-}" ]; then printf '%s\n' "$*" >>"$FAKE_ORDER_LOG"; fi
+  [ -n "${FAKEBIN_LOG:-}" ] || return 0
+  printf '%s' "$1" >>"$FAKEBIN_LOG"
+  shift
+  for a in "$@"; do printf ' %s' "$a" >>"$FAKEBIN_LOG"; done
+  printf '\n' >>"$FAKEBIN_LOG"
+}
+fake_real() { # fake_real <tool> -> exec the real tool with the remaining args
+  tool=$1
+  shift
+  PATH="${FAKEBIN_REAL_PATH:-/usr/bin:/bin:/usr/sbin:/sbin}" exec "$tool" "$@"
+}

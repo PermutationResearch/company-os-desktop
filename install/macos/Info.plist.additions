@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Keys merged into Company OS.app/Contents/Info.plist by scripts/package-macos.sh
+  (PlistBuddy, one Merge call). Keep this file a complete, valid plist so
+  PlistBuddy can parse it; only the keys below are added to the bundle.
+  - CFBundleIdentifier pins the launchd label / Keychain namespace (ADR 0004).
+  - CFBundleURLTypes registers zeron:// (the launcher's attach deep link).
+  - The usage descriptions are required by PPPC for computer control.
+-->
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.hsmii.companyos.desktop</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>com.hsmii.companyos.desktop.link</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>zeron</string>
+      </array>
+    </dict>
+  </array>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.developer-tools</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Company OS drives other applications only when you enable computer control.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Company OS captures the screen only during a computer-control session you started.</string>
+  <key>NSAccessibilityUsageDescription</key>
+  <string>Company OS needs Accessibility to click and type for you during computer control.</string>
+</dict>
+</plist>
