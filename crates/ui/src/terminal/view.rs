@@ -546,7 +546,7 @@ impl gpui::Element for TerminalElement {
         // to the pty (the command runs), only the painted run lost a cell.
         // The landing page disables the same three features on its ASCII art
         // for the same reason.
-        let mut mono = font(theme.font_mono.clone());
+        let mut mono = font(theme.font_terminal.clone());
         mono.features = gpui::FontFeatures(std::sync::Arc::new(vec![
             ("liga".into(), 0),
             ("calt".into(), 0),

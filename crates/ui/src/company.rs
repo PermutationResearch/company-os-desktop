@@ -42,6 +42,8 @@ pub enum CompanyHomeEvent {
     OpenSkills,
     OpenWorkflows,
     OpenRun(String),
+    /// A trace's governed VCS evidence points at this immutable Git commit.
+    OpenGitCommit(zeron_proto::GitHistoryCommit),
     OpenConnectors,
     OpenConversation(String),
 }
@@ -383,6 +385,7 @@ pub struct CompanyHomePage {
     traces_open: bool,
     beads_panel: Option<Entity<beads::BeadsPanel>>,
     traces_panel: Option<Entity<traces::TraceExplorerPage>>,
+    trace_events: Option<Subscription>,
     _input_events: Vec<Subscription>,
 }
 
@@ -449,7 +452,16 @@ impl CompanyHomePage {
                 panel.update(cx, |panel, cx| panel.refresh(cx));
             } else {
                 let state = self.state.clone();
-                self.traces_panel = Some(cx.new(|cx| traces::TraceExplorerPage::new(state, cx)));
+                let panel = cx.new(|cx| traces::TraceExplorerPage::new(state, cx));
+                self.trace_events = Some(cx.subscribe(
+                    &panel,
+                    |_, _, event: &traces::TraceExplorerEvent, cx| match event {
+                        traces::TraceExplorerEvent::OpenGitCommit(commit) => {
+                            cx.emit(CompanyHomeEvent::OpenGitCommit(commit.clone()));
+                        }
+                    },
+                ));
+                self.traces_panel = Some(panel);
             }
         }
         cx.notify();
@@ -531,6 +543,7 @@ impl CompanyHomePage {
             traces_open: false,
             beads_panel: None,
             traces_panel: None,
+            trace_events: None,
             _input_events: input_events,
         };
         page.load(cx);

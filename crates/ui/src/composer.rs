@@ -2555,7 +2555,7 @@ impl ComposerInput {
         // + `code_text` violet) over the rounded `code_wash` painted beneath.
         let (chip_font, chip_color) = {
             let theme = self.input_theme(cx);
-            (gpui::font(theme.font_mono.clone()), theme.code_text)
+            (gpui::font(theme.font_source.clone()), theme.code_text)
         };
         let run_for = |len: usize, underline: bool, chip: bool| TextRun {
             len,
@@ -2843,7 +2843,7 @@ impl Render for MentionPathTooltip {
                 .border_1()
                 .border_color(theme.border_strong)
                 .bg(theme.surface_raised)
-                .font_family(theme.font_mono.clone())
+                .font_family(theme.font_source.clone())
                 .text_size(px(11.0))
                 .text_color(theme.text_muted)
                 .child(self.path.clone()),

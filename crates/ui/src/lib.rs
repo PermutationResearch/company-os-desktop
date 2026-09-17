@@ -39,6 +39,7 @@ pub mod syntax_cache;
 pub mod terminal;
 pub mod theme;
 pub mod transcript;
+pub mod typography;
 pub mod workflow_story;
 
 use std::borrow::Cow;
@@ -156,6 +157,7 @@ pub fn run_app(config: UiConfig, app_quit_hook: Option<AppQuitHook>) {
         let data_dir = config.boot().data_dir.clone();
         let ui_settings = settings::UiSettings::load(&data_dir);
         appearance::init(ui_settings.appearance, data_dir.clone(), cx);
+        typography::init(ui_settings.code_fonts, data_dir.clone(), cx);
         background::init(ui_settings.chat_background, data_dir, cx);
         composer::init(cx);
         terminal::panel::init(cx);

@@ -12,11 +12,12 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, Entity, Render, SharedString, Subscription, Task, Window, div, prelude::*,
-    px,
+    AnyElement, Context, Entity, EventEmitter, Render, SharedString, Subscription, Task, Window,
+    div, prelude::*, px,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use zeron_proto::GitHistoryCommit;
 use zeron_rpc::methods;
 
 use crate::composer::{ComposerInput, ComposerInputEvent};
@@ -501,6 +502,63 @@ struct Investigation {
     citations: Vec<Citation>,
 }
 
+/// An immutable Git commit already bound to a Company OS run by the governed
+/// VCS rewind ledger. The desktop never infers this from a current checkout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TraceGitCommit {
+    sha: String,
+    phase_boundary: String,
+}
+
+fn is_git_commit_sha(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Pull only Git commit identities out of the server-authoritative run story.
+/// Jujutsu change IDs deliberately stay out of this list: the existing History
+/// pane is a Git surface and must not pretend to resolve a different VCS.
+fn trace_git_commits(run_story: &Value) -> Vec<TraceGitCommit> {
+    let rewind_points = run_story
+        .pointer("/evidence/receipts/rewind_points")
+        .or_else(|| run_story.pointer("/receipts/rewind_points"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    let mut commits = Vec::new();
+    for point in rewind_points {
+        if point.get("backend").and_then(Value::as_str) != Some("git") {
+            continue;
+        }
+        let Some(sha) = point.get("vcs_commit_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !is_git_commit_sha(sha)
+            || commits
+                .iter()
+                .any(|commit: &TraceGitCommit| commit.sha == sha)
+        {
+            continue;
+        }
+        commits.push(TraceGitCommit {
+            sha: sha.to_owned(),
+            phase_boundary: point
+                .get("phase_boundary")
+                .and_then(Value::as_str)
+                .unwrap_or("recorded")
+                .to_owned(),
+        });
+    }
+    commits
+}
+
+pub enum TraceExplorerEvent {
+    /// Open the exact Git commit evidenced by the selected trace in the
+    /// existing pinned commit-diff surface.
+    OpenGitCommit(GitHistoryCommit),
+}
+
+impl EventEmitter<TraceExplorerEvent> for TraceExplorerPage {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StreamState {
     Connecting,
@@ -517,6 +575,7 @@ pub struct TraceExplorerPage {
     selected_trace_id: Option<String>,
     selected_run_id: Option<String>,
     selected_span_id: Option<String>,
+    git_commits: Vec<TraceGitCommit>,
     stream_state: StreamState,
     error: Option<SharedString>,
     asking: bool,
@@ -559,6 +618,7 @@ impl TraceExplorerPage {
             selected_trace_id: None,
             selected_run_id: None,
             selected_span_id: None,
+            git_commits: Vec::new(),
             stream_state: StreamState::Connecting,
             error: None,
             asking: false,
@@ -733,15 +793,16 @@ impl TraceExplorerPage {
 
     fn select_trace(&mut self, trace_id: String, run_id: Option<String>, cx: &mut Context<Self>) {
         self.selected_trace_id = Some(trace_id.clone());
-        self.selected_run_id = run_id;
+        self.selected_run_id = run_id.clone();
         self.selected_span_id = None;
+        self.git_commits.clear();
         self.spans = None;
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             cx.notify();
             return;
         };
         self.refresh_task = Some(cx.spawn(async move |this, cx| {
-            let result = engine
+            let spans = engine
                 .client()
                 .call(
                     methods::QUERY_COMPANY_TRACES,
@@ -754,13 +815,25 @@ impl TraceExplorerPage {
                 .and_then(|value| {
                     TraceQueryProjection::parse(value).map_err(zeron_rpc::RpcError::Failed)
                 });
+            let story = match run_id
+                .as_deref()
+                .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+            {
+                Some(run_id) => engine
+                    .client()
+                    .call(methods::READ_COMPANY_RUN_STORY, json!({ "runId": run_id }))
+                    .await
+                    .ok(),
+                None => None,
+            };
             this.update(cx, |page, cx| {
-                match result {
+                match spans {
                     Ok(projection) => page.spans = Some(projection),
                     Err(error) => {
                         page.error = Some(format!("Span sequence is unavailable: {error}").into())
                     }
                 }
+                page.git_commits = story.as_ref().map(trace_git_commits).unwrap_or_default();
                 cx.notify();
             })
             .ok();
@@ -1105,6 +1178,101 @@ impl TraceExplorerPage {
             .into_any_element()
     }
 
+    fn render_git_commits(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        if self.selected_run_id.is_none() {
+            return div()
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
+                .child("Select a run to load its governed Git evidence.")
+                .into_any_element();
+        }
+        if self.git_commits.is_empty() {
+            return div()
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
+                .child("No Git commit evidence is recorded for this run.")
+                .into_any_element();
+        }
+        let can_open = self
+            .state
+            .read(cx)
+            .selected_chat_row()
+            .and_then(|chat| chat.cwd.as_ref())
+            .is_some();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .children(self.git_commits.iter().enumerate().map(|(index, commit)| {
+                let sha = commit.sha.clone();
+                let phase = commit.phase_boundary.clone();
+                let open_commit = GitHistoryCommit {
+                    sha: sha.clone(),
+                    parent_shas: Vec::new(),
+                    subject: format!("Trace commit {}", short_id(&sha)),
+                    author_name: String::new(),
+                    author_email: String::new(),
+                    authored_at: String::new(),
+                    refs: Vec::new(),
+                };
+                div()
+                    .id(("trace-git-commit", index))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .when(can_open, |element| {
+                        element
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.element_hover))
+                            .on_click(cx.listener(move |page, _, _, cx| {
+                                cx.emit(TraceExplorerEvent::OpenGitCommit(open_commit.clone()));
+                                page.error = None;
+                                cx.notify();
+                            }))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_family(theme.font_mono.clone())
+                                    .child(short_id(&sha)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.text_muted)
+                                    .child(format!("Governed {phase} checkpoint")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(if can_open {
+                                theme.accent
+                            } else {
+                                theme.text_muted
+                            })
+                            .child(if can_open {
+                                "Open commit in active workspace"
+                            } else {
+                                "Choose a workspace conversation to open"
+                            }),
+                    )
+            }))
+            .into_any_element()
+    }
+
     fn activate_citation(
         &mut self,
         citation: Citation,
@@ -1433,6 +1601,7 @@ impl TraceExplorerPage {
             })))
             .child(div().flex().flex_col().gap(px(8.0)).child(div().flex().items_center().justify_between().child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Runs")).child(div().text_size(px(11.0)).text_color(theme.text_muted).child(history_note))).child(div().flex().flex_col().border_1().border_color(theme.border).rounded(px(8.0)).overflow_hidden().child(table_header(&theme, &["Source", "Run", "Agent", "Status", "Duration"])).children(self.render_run_rows(&theme, cx))))
             .child(div().flex().flex_col().gap(px(8.0)).child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Span sequence")).child(self.render_spans(&theme)))
+            .child(div().flex().flex_col().gap(px(8.0)).child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Git evidence")).child(self.render_git_commits(&theme, cx)))
             .child(div().flex().flex_col().gap(px(8.0)).child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Ask the trace fleet")).child(self.render_chat(&theme, &resource_summary, cx)))
             .into_any_element()
     }
@@ -2175,6 +2344,47 @@ mod tests {
             &allowed,
         );
         assert_eq!(validated, allowed);
+    }
+
+    #[test]
+    fn trace_git_commit_evidence_uses_only_valid_git_rewind_points() {
+        let commits = trace_git_commits(&json!({
+            "evidence": {
+                "receipts": {
+                    "rewind_points": [
+                        {
+                            "backend": "git",
+                            "vcs_commit_id": "0123456789abcdef0123456789abcdef01234567",
+                            "phase_boundary": "execute"
+                        },
+                        {
+                            "backend": "git",
+                            "vcs_commit_id": "0123456789abcdef0123456789abcdef01234567",
+                            "phase_boundary": "gate"
+                        },
+                        {
+                            "backend": "jujutsu",
+                            "vcs_commit_id": "fedcba9876543210fedcba9876543210fedcba98",
+                            "phase_boundary": "execute"
+                        },
+                        {
+                            "backend": "git",
+                            "vcs_commit_id": "not-a-commit",
+                            "phase_boundary": "execute"
+                        }
+                    ]
+                }
+            }
+        }));
+
+        assert_eq!(
+            commits,
+            vec![TraceGitCommit {
+                sha: "0123456789abcdef0123456789abcdef01234567".into(),
+                phase_boundary: "execute".into(),
+            }],
+            "only the immutable Git commit backed by the selected run may navigate to Git History"
+        );
     }
 
     #[test]

@@ -46,6 +46,7 @@ use crate::settings::extensions::ExtensionsPage;
 use crate::settings::harnesses::HarnessesPage;
 use crate::settings::notifications::{NotificationsEvent, NotificationsPage};
 use crate::settings::shortcuts::{ShortcutsEvent, ShortcutsPage};
+use crate::settings::typography::TypographyPage;
 use crate::settings::{
     KeymapConfig, RIGHT_PANE_DEFAULT, RIGHT_PANE_MAX, RIGHT_PANE_MIN, SAVE_DEBOUNCE_MS,
     SIDEBAR_DEFAULT, SIDEBAR_MAX, SIDEBAR_MIN, TERMINAL_DEFAULT_HEIGHT, UiSettings, platform_combo,
@@ -190,18 +191,20 @@ pub enum SettingsSection {
     /// Per-provider CLI accounts (login, usage) — labeled "Accounts".
     Agents,
     Appearance,
+    Typography,
     Notifications,
     Shortcuts,
     Archived,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 8] = [
+    pub const ALL: [SettingsSection; 9] = [
         SettingsSection::Devices,
         SettingsSection::Harnesses,
         SettingsSection::Extensions,
         SettingsSection::Agents,
         SettingsSection::Appearance,
+        SettingsSection::Typography,
         SettingsSection::Notifications,
         SettingsSection::Shortcuts,
         SettingsSection::Archived,
@@ -218,6 +221,7 @@ impl SettingsSection {
             SettingsSection::Extensions => "Extensions",
             SettingsSection::Agents => "Accounts",
             SettingsSection::Appearance => "Appearance",
+            SettingsSection::Typography => "Code fonts",
             SettingsSection::Notifications => "Notifications",
             SettingsSection::Shortcuts => "Shortcuts",
             SettingsSection::Archived => "Archived sessions",
@@ -973,6 +977,7 @@ pub struct Shell {
     devices_page: Option<Entity<DevicesPage>>,
     archived_page: Option<Entity<ArchivedPage>>,
     appearance_page: Option<Entity<AppearancePage>>,
+    typography_page: Option<Entity<TypographyPage>>,
     notifications_page: Option<Entity<NotificationsPage>>,
     shortcuts_page: Option<Entity<ShortcutsPage>>,
     accounts_page: Option<Entity<AccountsPage>>,
@@ -1194,6 +1199,9 @@ impl Shell {
             Some("settings/harnesses") => Route::Settings(SettingsSection::Harnesses),
             Some("settings/extensions") => Route::Settings(SettingsSection::Extensions),
             Some("settings/appearance") => Route::Settings(SettingsSection::Appearance),
+            Some("settings/typography") | Some("settings/fonts") => {
+                Route::Settings(SettingsSection::Typography)
+            }
             Some("settings/notifications") => Route::Settings(SettingsSection::Notifications),
             Some("settings/shortcuts") => Route::Settings(SettingsSection::Shortcuts),
             Some("settings/archived") => Route::Settings(SettingsSection::Archived),
@@ -1265,6 +1273,7 @@ impl Shell {
             devices_page: None,
             archived_page: None,
             appearance_page: None,
+            typography_page: None,
             notifications_page: None,
             shortcuts_page: None,
             accounts_page: None,
@@ -2368,6 +2377,15 @@ impl Shell {
                     self.appearance_page = Some(cx.new(AppearancePage::new));
                 }
                 match &self.appearance_page {
+                    Some(page) => page.clone().into_any_element(),
+                    None => Empty.into_any_element(),
+                }
+            }
+            SettingsSection::Typography => {
+                if self.typography_page.is_none() {
+                    self.typography_page = Some(cx.new(TypographyPage::new));
+                }
+                match &self.typography_page {
                     Some(page) => page.clone().into_any_element(),
                     None => Empty.into_any_element(),
                 }
@@ -3518,6 +3536,7 @@ impl Shell {
             SettingsSection::Extensions => icons::GLOBAL,
             SettingsSection::Agents => icons::KEY_MINIMALISTIC,
             SettingsSection::Appearance => icons::TUNING,
+            SettingsSection::Typography => icons::TUNING,
             SettingsSection::Notifications => icons::BELL,
             SettingsSection::Shortcuts => icons::KEYBOARD,
             SettingsSection::Archived => icons::ARCHIVE_MINIMALISTIC,
@@ -5605,6 +5624,25 @@ impl Shell {
                             this.company_workflows = Some(cx.new(|cx| {
                                 WorkflowStoryPage::new_for_run(state, run_id.clone(), cx)
                             }));
+                        }
+                        CompanyHomeEvent::OpenGitCommit(commit) => {
+                            let has_workspace = this
+                                .state
+                                .read(cx)
+                                .selected_chat_row()
+                                .and_then(|chat| chat.cwd.as_ref())
+                                .is_some();
+                            if has_workspace {
+                                let key = this.panel_key(cx);
+                                this.panels.update(&key, |panel| panel.changes_open = true);
+                                this.add_commit_diff_surface(commit.clone(), cx);
+                            } else {
+                                this.sidebar_notice = Some(
+                                    "Choose a workspace conversation before opening this trace commit."
+                                        .into(),
+                                );
+                                cx.notify();
+                            }
                         }
                         CompanyHomeEvent::OpenConnectors => this.open_company_connectors(cx),
                         CompanyHomeEvent::OpenConversation(chat_id) => {

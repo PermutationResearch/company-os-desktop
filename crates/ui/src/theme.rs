@@ -415,8 +415,14 @@ pub struct Theme {
     /// UI font family (bundling of Geist lands with asset work; until then the
     /// text system falls back to the system sans when the family is missing).
     pub font_sans: SharedString,
-    /// Monospace family for code/terminal.
+    /// Default monospace family for legacy/plain monospace UI.
     pub font_mono: SharedString,
+    /// Monospace family used by source and Markdown code blocks.
+    pub font_source: SharedString,
+    /// Monospace family used by terminal grids.
+    pub font_terminal: SharedString,
+    /// Monospace family used by Git diffs and commit metadata.
+    pub font_diff: SharedString,
     /// Explicit system fallbacks, for callers that want to skip the lookup.
     pub font_sans_fallback: SharedString,
     pub font_mono_fallback: SharedString,
@@ -640,6 +646,9 @@ impl Theme {
             diff_hunk_bg: hsla(0.6, 0.35, 0.6, 0.05),
             font_sans: "Geist".into(),
             font_mono: "Geist Mono".into(),
+            font_source: "Geist Mono".into(),
+            font_terminal: "Geist Mono".into(),
+            font_diff: "Geist Mono".into(),
             font_sans_fallback: system_sans().into(),
             font_mono_fallback: system_mono().into(),
         }
@@ -716,6 +725,9 @@ impl Theme {
             diff_hunk_bg: hsla(0.6, 0.35, 0.35, 0.07),
             font_sans: "Geist".into(),
             font_mono: "Geist Mono".into(),
+            font_source: "Geist Mono".into(),
+            font_terminal: "Geist Mono".into(),
+            font_diff: "Geist Mono".into(),
             font_sans_fallback: system_sans().into(),
             font_mono_fallback: system_mono().into(),
         }
@@ -734,7 +746,14 @@ impl Theme {
     /// change — setting the global directly leaves [`current_appearance`] stale.
     pub fn install(appearance: Appearance, cx: &mut App) {
         set_current_appearance(appearance);
-        cx.set_global(Self::for_appearance(appearance));
+        let mut theme = Self::for_appearance(appearance);
+        if let Some(typography) = cx.try_global::<crate::typography::TypographyState>() {
+            let fonts = typography.fonts;
+            theme.font_source = fonts.source.family().into();
+            theme.font_terminal = fonts.terminal.family().into();
+            theme.font_diff = fonts.diff.family().into();
+        }
+        cx.set_global(theme);
     }
 
     /// Read the theme global.

@@ -20,6 +20,7 @@ pub mod extensions;
 pub mod harnesses;
 pub mod notifications;
 pub mod shortcuts;
+pub mod typography;
 pub mod widgets;
 
 /// Sidebar drag-resize bounds (px).
@@ -99,6 +100,10 @@ pub struct UiSettings {
     pub appearance: crate::appearance::AppearanceMode,
     /// Background shared by new and existing chats on this device.
     pub chat_background: crate::background::preferences::BackgroundSettings,
+    /// Independent font families for source, terminal, and diff surfaces.
+    /// These are device-local presentation preferences; they never travel with
+    /// a conversation or change the source bytes an agent sees.
+    pub code_fonts: crate::typography::CodeFontPreferences,
 }
 
 impl Default for UiSettings {
@@ -122,6 +127,7 @@ impl Default for UiSettings {
             keymap: KeymapConfig::default(),
             appearance: crate::appearance::AppearanceMode::default(),
             chat_background: crate::background::preferences::BackgroundSettings::default(),
+            code_fonts: crate::typography::CodeFontPreferences::default(),
         }
     }
 }
@@ -365,6 +371,7 @@ impl UiSettings {
             let mut snapshot = self.clone();
             snapshot.appearance = latest.appearance;
             snapshot.chat_background = latest.chat_background.clone();
+            snapshot.code_fonts = latest.code_fonts;
             *latest = snapshot;
         })
     }
@@ -406,6 +413,7 @@ mod tests {
         UiSettings::update(dir.path(), |settings| {
             settings.chat_background.selected = "late-session".into();
             settings.appearance = crate::appearance::AppearanceMode::Light;
+            settings.code_fonts.terminal = crate::typography::CodeFontFamily::FiraCode;
         })
         .unwrap();
         queued_layout.sidebar_width = 320.0;
@@ -419,6 +427,11 @@ mod tests {
         assert_eq!(
             restored.appearance,
             crate::appearance::AppearanceMode::Light
+        );
+        assert_eq!(
+            restored.code_fonts.terminal,
+            crate::typography::CodeFontFamily::FiraCode,
+            "a queued layout write must preserve a newly selected terminal font"
         );
         assert_eq!(
             restored.sidebar_width, 320.0,
@@ -458,6 +471,11 @@ mod tests {
             },
             appearance: crate::appearance::AppearanceMode::Light,
             chat_background: crate::background::preferences::BackgroundSettings::default(),
+            code_fonts: crate::typography::CodeFontPreferences {
+                source: crate::typography::CodeFontFamily::JetBrainsMono,
+                terminal: crate::typography::CodeFontFamily::FiraCode,
+                diff: crate::typography::CodeFontFamily::CascadiaMono,
+            },
         };
         settings.save(dir.path()).unwrap();
         assert_eq!(UiSettings::load(dir.path()), settings);

@@ -2098,7 +2098,7 @@ impl Changes {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .font_family(theme.font_mono.clone())
+                    .font_family(theme.font_diff.clone())
                     .text_size(px(12.0))
                     .text_color(theme.text_dim)
                     .child(SharedString::from(file.path.clone())),
@@ -2116,7 +2116,7 @@ impl Changes {
                 el.child(
                     div()
                         .flex_none()
-                        .font_family(theme.font_mono.clone())
+                        .font_family(theme.font_diff.clone())
                         .text_size(px(11.0))
                         .text_color(add_color(theme))
                         .child(SharedString::from(format!("+{adds}"))),
@@ -2126,7 +2126,7 @@ impl Changes {
                 el.child(
                     div()
                         .flex_none()
-                        .font_family(theme.font_mono.clone())
+                        .font_family(theme.font_diff.clone())
                         .text_size(px(11.0))
                         .text_color(del_color(theme))
                         .child(SharedString::from(format!("−{dels}"))),
@@ -2197,7 +2197,7 @@ impl Changes {
                         .flex()
                         .items_center()
                         .bg(crate::theme::ink(0.05))
-                        .font_family(theme.font_mono.clone())
+                        .font_family(theme.font_diff.clone())
                         .text_size(px(10.5))
                         .text_color(theme.text_muted)
                         .child(SharedString::from(short)),
@@ -2419,7 +2419,7 @@ impl Changes {
                 div()
                     .min_w_0()
                     .truncate()
-                    .font_family(theme.font_mono.clone())
+                    .font_family(theme.font_diff.clone())
                     .text_size(px(11.5))
                     .text_color(theme.text)
                     .child(SharedString::from(base)),
@@ -2457,7 +2457,7 @@ impl Changes {
                         .min_w_0()
                         .flex_shrink(branch_weight)
                         .truncate()
-                        .font_family(theme.font_mono.clone())
+                        .font_family(theme.font_diff.clone())
                         .text_size(px(11.5))
                         .text_color(theme.text_dim)
                         .child(SharedString::from(branch)),
@@ -2530,7 +2530,7 @@ impl Changes {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .font_family(theme.font_mono.clone())
+                            .font_family(theme.font_diff.clone())
                             .text_size(px(12.0))
                             .child(SharedString::from(label)),
                     )
@@ -2582,14 +2582,14 @@ impl Changes {
                 )
                 .child(
                     div()
-                        .font_family(theme.font_mono.clone())
+                        .font_family(theme.font_diff.clone())
                         .text_size(px(11.0))
                         .text_color(add_color(theme))
                         .child(SharedString::from(format!("+{}", parsed.additions))),
                 )
                 .child(
                     div()
-                        .font_family(theme.font_mono.clone())
+                        .font_family(theme.font_diff.clone())
                         .text_size(px(11.0))
                         .text_color(del_color(theme))
                         .child(SharedString::from(format!("−{}", parsed.deletions))),
@@ -2648,7 +2648,7 @@ fn hunk_header_row(header: &str, theme: &Theme) -> AnyElement {
         .items_center()
         .px(px(Theme::SPACE_LG))
         .bg(theme.diff_hunk_bg)
-        .font_family(theme.font_mono.clone())
+        .font_family(theme.font_diff.clone())
         .text_size(px(11.0))
         .text_color(theme.text_faint)
         .child(SharedString::from(header.to_string()))
@@ -2712,7 +2712,7 @@ fn diff_line_row(
         div()
             .w(px(gutter_px))
             .flex_none()
-            .font_family(theme.font_mono.clone())
+            .font_family(theme.font_diff.clone())
             .text_size(px(11.0))
             .text_color(color)
             .flex()
@@ -2722,7 +2722,7 @@ fn diff_line_row(
                 no.map(|n| n.to_string()).unwrap_or_default(),
             ))
     };
-    let mono = font(theme.font_mono.clone());
+    let mono = font(theme.font_diff.clone());
     let runs = render::runs_for_syntax_line_with_plain(
         &line.text,
         spans,
@@ -2771,7 +2771,7 @@ fn diff_line_row(
                 .justify_center()
                 .text_size(px(DIFF_TEXT_SIZE))
                 .text_color(marker_color)
-                .font_family(theme.font_mono.clone())
+                .font_family(theme.font_diff.clone())
                 .child(SharedString::from(marker)),
         )
         .child(
@@ -2780,7 +2780,7 @@ fn diff_line_row(
                 .min_w_0()
                 .overflow_hidden()
                 .pl(px(12.0))
-                .font_family(theme.font_mono.clone())
+                .font_family(theme.font_diff.clone())
                 .text_size(px(DIFF_TEXT_SIZE))
                 .whitespace_nowrap()
                 .child(gpui::StyledText::new(line.text.clone()).with_runs(runs)),

@@ -917,7 +917,7 @@ fn flatten_runs_weighted(runs: &[InlineRun], theme: &Theme, base_weight: FontWei
         let start = text.len();
         text.push_str(&run.text);
         let mut f = if run.style.code {
-            font(theme.font_mono.clone())
+            font(theme.font_source.clone())
         } else {
             font(theme.font_sans.clone())
         };
@@ -1430,7 +1430,7 @@ fn render_code_block(
     theme: &Theme,
     highlight: CodeHighlight,
 ) -> AnyElement {
-    let mono = font(theme.font_mono.clone());
+    let mono = font(theme.font_source.clone());
     // Per-line strings + runs through the cross-frame cache (validity: code
     // length + highlight slice identity — a fresh highlight Arc re-derives).
     let hl_key = highlight.map_or((0, 0), |h| (h.as_ptr() as usize, h.len()));
@@ -1544,7 +1544,7 @@ fn render_code_block(
                     .min_w_0()
                     .flex_1()
                     .truncate()
-                    .font_family(theme.font_mono.clone())
+                    .font_family(theme.font_source.clone())
                     .text_size(px(11.5))
                     .text_color(theme.text.opacity(0.86))
                     .child(SharedString::from(title.to_owned())),
@@ -1586,7 +1586,7 @@ fn render_code_block(
                 .overflow_x_scroll()
                 .px(px(CODE_PADDING_X))
                 .py(px(CODE_PADDING_Y))
-                .font_family(theme.font_mono.clone())
+                .font_family(theme.font_source.clone())
                 .text_size(px(CODE_TEXT_SIZE))
                 .line_height(px(CODE_LINE_HEIGHT))
                 .whitespace_nowrap()
@@ -1671,7 +1671,7 @@ mod tests {
     #[test]
     fn code_line_runs_cover_exactly() {
         let theme = Theme::dark();
-        let mono = font(theme.font_mono.clone());
+        let mono = font(theme.font_source.clone());
         let line = r#"let x = "hi"; // done"#;
         let document = zeron_syntax::highlight(zeron_syntax::HighlightRequest {
             source: line,
@@ -1693,7 +1693,7 @@ mod tests {
     #[test]
     fn tree_sitter_runs_are_rich_and_paint_only() {
         let theme = Theme::dark();
-        let mono = font(theme.font_mono.clone());
+        let mono = font(theme.font_source.clone());
         let line = "let widget = build!(42);";
         let document = zeron_syntax::highlight(zeron_syntax::HighlightRequest {
             source: line,
@@ -1713,7 +1713,7 @@ mod tests {
     #[test]
     fn code_line_runs_with_no_tokens_are_one_plain_run() {
         let theme = Theme::dark();
-        let mono = font(theme.font_mono.clone());
+        let mono = font(theme.font_source.clone());
         let runs = runs_for_syntax_line("plain text", &[], &mono, &theme);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].len, 10);
