@@ -188,9 +188,20 @@ fn main() -> anyhow::Result<()> {
             DaemonCommand::Status => daemon::status(),
         },
         None => {
-            let company_os_stack = CompanyOsStack::start().map(std::sync::Arc::new);
+            let company_os_stack = match CompanyOsStack::start() {
+                Ok(stack) => stack.map(std::sync::Arc::new),
+                Err(message) => {
+                    notify_user("Company OS could not start", &message);
+                    anyhow::bail!(message);
+                }
+            };
             if let Some(stack) = company_os_stack.as_ref() {
-                stack.wait_for_readiness()?;
+                if let Err(error) = stack.wait_for_readiness() {
+                    let message =
+                        format!("{error}\n\nLog: {}", company_os_stack_log_path().display());
+                    notify_user("Company OS did not become ready", &message);
+                    return Err(error.into());
+                }
             }
             let company_os_quit_hook = company_os_stack.as_ref().map(|stack| {
                 let stack = std::sync::Arc::clone(stack);
@@ -277,16 +288,48 @@ const COMPANY_OS_WAIT_SECS_ENV: &str = "HSM_AGENTCHAT_WAIT_SECS";
 const COMPANY_OS_RTK_MODE_ENV: &str = "HSM_RTK_MODE";
 const COMPANY_OS_RTK_BIN_ENV: &str = "HSM_RTK_BIN";
 const COMPANY_OS_RTK_RECALL_DB_ENV: &str = "HSM_RTK_RECALL_DB";
+/// Published one-command installer; the customer path runs exactly what the
+/// README's `curl … | bash` runs, with `--no-open` because this app is the window.
+const COMPANY_OS_INSTALLER_URL_ENV: &str = "COMPANY_OS_INSTALLER_URL";
+const COMPANY_OS_INSTALLER_URL: &str =
+    "https://raw.githubusercontent.com/HSM-II/company-os-install/main/install.sh";
+/// Where the installer keeps the Docker stack (its own `--dir` default).
+const COMPANY_OS_INSTALL_DIR_ENV: &str = "COMPANY_OS_INSTALL_DIR";
+/// Finder-launched apps inherit a minimal PATH; Docker lives in one of these.
+const DOCKER_SEARCH_DIRS: &[&str] = &[
+    "/usr/local/bin",
+    "/opt/homebrew/bin",
+    "/Applications/Docker.app/Contents/Resources/bin",
+    "/usr/bin",
+];
+
+/// How this desktop instance reached a Company OS API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompanyOsStackMode {
+    /// The API already answered healthy; nothing was spawned and quitting
+    /// the app leaves it alone.
+    Attached,
+    /// A source checkout's `scripts/company-os` launcher was spawned
+    /// (development). Quitting the app stops it.
+    SourceLauncher,
+    /// The published installer was spawned to pull, provision and start the
+    /// Docker stack (customer). The stack is a service and outlives the app;
+    /// only an installer still mid-run is stopped on quit.
+    Installer,
+}
 
 /// Owns the friendly Company OS launcher only when this desktop instance
 /// started it. A healthy stack makes the launcher exit without ownership, so
 /// opening the app never takes down a stack started elsewhere.
 struct CompanyOsStack {
     child: std::sync::Mutex<Option<std::process::Child>>,
+    mode: CompanyOsStackMode,
 }
 
 impl CompanyOsStack {
-    fn start() -> Option<Self> {
+    /// `Ok(None)` when autostart is disabled; `Err(message)` when the machine
+    /// cannot run Company OS at all (the message is shown to the person).
+    fn start() -> Result<Option<Self>, String> {
         // Readiness probes may target an already-running managed API even
         // when this desktop instance is configured not to own autostart.
         seed_company_os_runtime_target();
@@ -300,14 +343,24 @@ impl CompanyOsStack {
             })
         {
             tracing::info!("Company OS autostart disabled by {COMPANY_OS_AUTOSTART_ENV}");
-            return None;
+            return Ok(None);
+        }
+
+        if let Ok(health_addr) = company_os_health_addr() {
+            if probe_company_os_health(health_addr) {
+                tracing::info!(%health_addr, "Company OS API already healthy; attaching");
+                return Ok(Some(Self {
+                    child: std::sync::Mutex::new(None),
+                    mode: CompanyOsStackMode::Attached,
+                }));
+            }
         }
 
         let Some(root) = company_os_root() else {
-            tracing::warn!(
-                "Company OS autostart skipped: repository launcher not found; set HSMII_HOME"
+            tracing::info!(
+                "no Company OS source checkout (HSMII_HOME); using the published installer"
             );
-            return None;
+            return Self::start_installer().map(Some);
         };
         seed_company_os_home(&root);
 
@@ -327,9 +380,10 @@ impl CompanyOsStack {
                     log = %log_path.display(),
                     "Company OS launcher started"
                 );
-                Some(Self {
+                Ok(Some(Self {
                     child: std::sync::Mutex::new(Some(child)),
-                })
+                    mode: CompanyOsStackMode::SourceLauncher,
+                }))
             }
             Err(error) => {
                 tracing::warn!(
@@ -337,8 +391,57 @@ impl CompanyOsStack {
                     launcher = %launcher.display(),
                     "Company OS autostart failed"
                 );
-                None
+                Ok(None)
             }
+        }
+    }
+
+    /// Customer path: no source checkout, so bring the stack up the way the
+    /// README does — the published installer over Docker — and supervise it
+    /// until the API is healthy. Re-running the installer is its documented
+    /// update path, so this also upgrades an existing install.
+    fn start_installer() -> Result<Self, String> {
+        let Some(docker) = docker_binary(std::env::var_os("PATH").as_deref()) else {
+            return Err(
+                "Company OS runs its runtime in Docker, and Docker was not found on this Mac.\n\n\
+                 Install Docker Desktop from https://docs.docker.com/get-docker/, open it \
+                 once so it finishes its own setup, then open Company OS again."
+                    .to_owned(),
+            );
+        };
+        let install_dir = company_os_install_dir();
+        let data_dir = dirs_data_dir();
+        let installer = fetch_company_os_installer(&data_dir)?;
+        let telemetry = telemetry_choice(&data_dir);
+        let log_path = company_os_stack_log_path();
+        let (stdout, stderr) = launcher_stdio(&log_path);
+        let mut command = installer_command(&installer, &install_dir, telemetry);
+        command
+            .env(
+                "PATH",
+                docker_search_path(std::env::var_os("PATH").as_deref()),
+            )
+            .stdout(stdout)
+            .stderr(stderr);
+        match command.spawn() {
+            Ok(child) => {
+                tracing::info!(
+                    pid = child.id(),
+                    installer = %installer.display(),
+                    install_dir = %install_dir.display(),
+                    docker = %docker.display(),
+                    log = %log_path.display(),
+                    "Company OS installer started"
+                );
+                Ok(Self {
+                    child: std::sync::Mutex::new(Some(child)),
+                    mode: CompanyOsStackMode::Installer,
+                })
+            }
+            Err(error) => Err(format!(
+                "could not run the Company OS installer {}: {error}",
+                installer.display()
+            )),
         }
     }
 
@@ -384,25 +487,7 @@ impl CompanyOsStack {
     /// race port 3847 and render raw transport errors while the managed runtime
     /// is still starting. The launcher remains alive as the supervisor.
     fn wait_for_readiness(&self) -> std::io::Result<()> {
-        use std::net::ToSocketAddrs as _;
-
-        let api_base = std::env::var("HSM_COMPANY_API_BASE")
-            .or_else(|_| std::env::var("HSM_CONSOLE_URL"))
-            .unwrap_or_else(|_| "http://127.0.0.1:3847".to_owned());
-        let authority = api_base
-            .strip_prefix("http://")
-            .and_then(|value| value.split('/').next())
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("unsupported local Company OS API URL: {api_base}"),
-                )
-            })?;
-        let health_addr = authority
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| std::io::Error::other("Company OS API address did not resolve"))?;
+        let health_addr = company_os_health_addr()?;
         let wait_secs = company_os_wait_secs_value(std::env::var_os(COMPANY_OS_WAIT_SECS_ENV))
             .to_string_lossy()
             .parse::<u64>()
@@ -415,8 +500,6 @@ impl CompanyOsStack {
         health_addr: std::net::SocketAddr,
         timeout: std::time::Duration,
     ) -> std::io::Result<()> {
-        use std::io::{Read as _, Write as _};
-
         let deadline = std::time::Instant::now() + timeout;
         loop {
             {
@@ -424,39 +507,26 @@ impl CompanyOsStack {
                     .child
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let Some(child) = slot.as_mut() else {
-                    return Err(std::io::Error::other(
-                        "Company OS launcher readiness was already consumed",
-                    ));
-                };
-                if let Some(status) = child.try_wait()?.filter(|status| !status.success()) {
-                    return Err(std::io::Error::other(format!(
-                        "Company OS launcher exited before readiness with {status}"
-                    )));
+                match slot.as_mut() {
+                    Some(child) => {
+                        if let Some(status) = child.try_wait()?.filter(|status| !status.success()) {
+                            return Err(std::io::Error::other(format!(
+                                "{} exited before readiness with {status}",
+                                self.mode.supervised_process()
+                            )));
+                        }
+                    }
+                    None if self.mode == CompanyOsStackMode::Attached => {}
+                    None => {
+                        return Err(std::io::Error::other(
+                            "Company OS launcher readiness was already consumed",
+                        ));
+                    }
                 }
             }
 
-            if let Ok(mut stream) = std::net::TcpStream::connect_timeout(
-                &health_addr,
-                std::time::Duration::from_millis(500),
-            ) {
-                let io_timeout = Some(std::time::Duration::from_secs(1));
-                let _ = stream.set_read_timeout(io_timeout);
-                let _ = stream.set_write_timeout(io_timeout);
-                let request = format!(
-                    "GET /api/company/health HTTP/1.1\r\nHost: {health_addr}\r\nConnection: close\r\n\r\n"
-                );
-                if stream.write_all(request.as_bytes()).is_ok() {
-                    let mut response = [0_u8; 64];
-                    if let Ok(read) = stream.read(&mut response) {
-                        let status = &response[..read];
-                        if status.starts_with(b"HTTP/1.1 200")
-                            || status.starts_with(b"HTTP/1.0 200")
-                        {
-                            return Ok(());
-                        }
-                    }
-                }
+            if probe_company_os_health(health_addr) {
+                return Ok(());
             }
 
             if std::time::Instant::now() >= deadline {
@@ -473,7 +543,293 @@ impl CompanyOsStack {
     fn from_child_for_test(child: std::process::Child) -> Self {
         Self {
             child: std::sync::Mutex::new(Some(child)),
+            mode: CompanyOsStackMode::SourceLauncher,
         }
+    }
+}
+
+impl CompanyOsStackMode {
+    fn supervised_process(self) -> &'static str {
+        match self {
+            Self::Attached => "Company OS API",
+            Self::SourceLauncher => "Company OS launcher",
+            Self::Installer => "Company OS installer",
+        }
+    }
+}
+
+/// The local API authority the desktop gates on: `HSM_COMPANY_API_BASE`,
+/// then `HSM_CONSOLE_URL`, then the installer's default port.
+fn company_os_health_addr() -> std::io::Result<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs as _;
+
+    let api_base = std::env::var("HSM_COMPANY_API_BASE")
+        .or_else(|_| std::env::var("HSM_CONSOLE_URL"))
+        .unwrap_or_else(|_| "http://127.0.0.1:3847".to_owned());
+    let authority = api_base
+        .strip_prefix("http://")
+        .and_then(|value| value.split('/').next())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unsupported local Company OS API URL: {api_base}"),
+            )
+        })?;
+    authority
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| std::io::Error::other("Company OS API address did not resolve"))
+}
+
+/// One `GET /api/company/health`; true only on a 200. Bounded to ~1.5 s so
+/// the launcher never hangs on a half-open port.
+fn probe_company_os_health(health_addr: std::net::SocketAddr) -> bool {
+    use std::io::{Read as _, Write as _};
+
+    let Ok(mut stream) =
+        std::net::TcpStream::connect_timeout(&health_addr, std::time::Duration::from_millis(500))
+    else {
+        return false;
+    };
+    let io_timeout = Some(std::time::Duration::from_secs(1));
+    let _ = stream.set_read_timeout(io_timeout);
+    let _ = stream.set_write_timeout(io_timeout);
+    let request = format!(
+        "GET /api/company/health HTTP/1.1\r\nHost: {health_addr}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut response = [0_u8; 64];
+    let Ok(read) = stream.read(&mut response) else {
+        return false;
+    };
+    let status = &response[..read];
+    status.starts_with(b"HTTP/1.1 200") || status.starts_with(b"HTTP/1.0 200")
+}
+
+fn company_os_install_dir() -> std::path::PathBuf {
+    std::env::var_os(COMPANY_OS_INSTALL_DIR_ENV)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME not set"))
+                .join(".hsm-ii")
+        })
+}
+
+/// PATH for anything that must find Docker: the known install locations
+/// first, then whatever the app inherited.
+fn docker_search_path(inherited: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+    let mut entries: Vec<std::path::PathBuf> = DOCKER_SEARCH_DIRS
+        .iter()
+        .map(std::path::PathBuf::from)
+        .collect();
+    if let Some(inherited) = inherited {
+        for entry in std::env::split_paths(inherited) {
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+    }
+    std::env::join_paths(entries).unwrap_or_default()
+}
+
+fn docker_binary(inherited: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    std::env::split_paths(&docker_search_path(inherited))
+        .map(|dir| dir.join("docker"))
+        .find(|candidate| candidate.is_file())
+}
+
+/// `bash install.sh --no-open --dir <install_dir> --telemetry on|off`: the
+/// README's command with the browser step removed, because this app is the
+/// window, and the consent answer this app already collected.
+fn installer_command(
+    installer: &std::path::Path,
+    install_dir: &std::path::Path,
+    telemetry: TelemetryChoice,
+) -> std::process::Command {
+    let mut command = std::process::Command::new("/bin/bash");
+    command
+        .arg(installer)
+        .arg("--no-open")
+        .arg("--dir")
+        .arg(install_dir)
+        .arg("--telemetry")
+        .arg(telemetry.as_flag());
+    command
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TelemetryChoice {
+    Share,
+    Keep,
+}
+
+impl TelemetryChoice {
+    fn as_flag(self) -> &'static str {
+        match self {
+            Self::Share => "on",
+            Self::Keep => "off",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "on" => Some(Self::Share),
+            "off" => Some(Self::Keep),
+            _ => None,
+        }
+    }
+}
+
+const TELEMETRY_CHOICE_FILE: &str = "telemetry-choice";
+
+/// Ask once, remember the answer in the data directory. Any failure to ask
+/// (no dialog tool, headless session) means "off": consent is never inferred.
+fn telemetry_choice(data_dir: &std::path::Path) -> TelemetryChoice {
+    let path = data_dir.join(TELEMETRY_CHOICE_FILE);
+    if let Some(choice) = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|value| TelemetryChoice::parse(&value))
+    {
+        return choice;
+    }
+    let choice = ask_telemetry_consent().unwrap_or(TelemetryChoice::Keep);
+    if let Err(error) =
+        std::fs::create_dir_all(data_dir).and_then(|()| std::fs::write(&path, choice.as_flag()))
+    {
+        tracing::warn!(error = %error, path = %path.display(), "could not record the telemetry choice");
+    }
+    choice
+}
+
+const TELEMETRY_CONSENT_TEXT: &str = "Share anonymous health telemetry with HSM-II?\n\n\
+It sends the Company OS version, OS and architecture, a health heartbeat (Postgres up, \
+worker status, run counts by status) and error counts. It never sends prompts, memory, \
+tasks, or company data.\n\nYou can change this later with: bash install.sh --telemetry on|off";
+
+/// `Some(choice)` only when a person answered; `None` when no dialog could be shown.
+fn ask_telemetry_consent() -> Option<TelemetryChoice> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "button returned of (display dialog \"{}\" with title \"Company OS\" \
+             buttons {{\"Don't share\", \"Share\"}} default button \"Don't share\" with icon note)",
+            TELEMETRY_CONSENT_TEXT.replace('"', "\\\"")
+        );
+        let output = std::process::Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg(script)
+            .output()
+            .ok()?;
+        return match String::from_utf8_lossy(&output.stdout).trim() {
+            "Share" => Some(TelemetryChoice::Share),
+            "Don't share" => Some(TelemetryChoice::Keep),
+            _ => None,
+        };
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::process::Command::new("zenity")
+            .args([
+                "--question",
+                "--title",
+                "Company OS",
+                "--ok-label",
+                "Share",
+                "--cancel-label",
+                "Don't share",
+                "--text",
+                TELEMETRY_CONSENT_TEXT,
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()?;
+        return Some(if status.success() {
+            TelemetryChoice::Share
+        } else {
+            TelemetryChoice::Keep
+        });
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// Download the published installer into the data directory (atomic rename),
+/// falling back to the previously downloaded copy when offline.
+fn fetch_company_os_installer(data_dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let url = std::env::var(COMPANY_OS_INSTALLER_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| COMPANY_OS_INSTALLER_URL.to_owned());
+    let dir = data_dir.join("installer");
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
+    let target = dir.join("install.sh");
+    let staging = dir.join("install.sh.download");
+    let downloaded = std::process::Command::new("/usr/bin/curl")
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+        ])
+        .arg(&url)
+        .arg("--output")
+        .arg(&staging)
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if downloaded {
+        std::fs::rename(&staging, &target)
+            .map_err(|error| format!("could not place {}: {error}", target.display()))?;
+        tracing::info!(%url, installer = %target.display(), "Company OS installer downloaded");
+    } else {
+        let _ = std::fs::remove_file(&staging);
+        if target.is_file() {
+            tracing::warn!(%url, "installer download failed; using the previous copy");
+        } else {
+            return Err(format!(
+                "could not download the Company OS installer from {url} and no previous copy \
+                 exists in {}. Check the network connection and try again.",
+                dir.display()
+            ));
+        }
+    }
+    Ok(target)
+}
+
+/// Put a failure in front of the person. A Finder-launched app has no
+/// terminal, so a log line alone reads as "the app did nothing".
+fn notify_user(title: &str, message: &str) {
+    tracing::error!(title, message, "Company OS desktop failure");
+    #[cfg(target_os = "macos")]
+    {
+        let escape = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "display dialog \"{}\" with title \"{}\" buttons {{\"OK\"}} default button 1 with icon stop",
+            escape(message),
+            escape(title)
+        );
+        let _ = std::process::Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg(script)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("zenity")
+            .args(["--error", "--title", title, "--text", message])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
 }
 
@@ -912,11 +1268,13 @@ mod log_file_tests {
 #[cfg(test)]
 mod company_os_launcher_tests {
     use super::{
-        CompanyOsStack, apply_company_os_launcher_environment, company_os_allow_degraded_value,
-        company_os_auto_migrate_value, company_os_rtk_binary_value, company_os_rtk_mode_value,
-        company_os_rtk_recall_db_value, company_os_runtime_target_value,
+        COMPANY_OS_INSTALL_DIR_ENV, CompanyOsStack, CompanyOsStackMode, TELEMETRY_CHOICE_FILE,
+        TelemetryChoice, apply_company_os_launcher_environment, company_os_allow_degraded_value,
+        company_os_auto_migrate_value, company_os_install_dir, company_os_rtk_binary_value,
+        company_os_rtk_mode_value, company_os_rtk_recall_db_value, company_os_runtime_target_value,
         company_os_skip_build_value, company_os_wait_secs_value, compiled_company_os_root,
-        harness_from_selection, root_has_launcher,
+        docker_search_path, harness_from_selection, installer_command, probe_company_os_health,
+        root_has_launcher, telemetry_choice,
     };
 
     #[test]
@@ -1093,6 +1451,112 @@ mod company_os_launcher_tests {
 
         let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
         assert!(!alive, "managed launcher survived explicit app quit");
+    }
+
+    #[test]
+    fn attached_mode_readiness_needs_no_child() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("health listener");
+        let health_addr = listener.local_addr().expect("health address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("health probe");
+            let mut request = [0_u8; 512];
+            let _ = stream.read(&mut request).expect("health request");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .expect("health response");
+        });
+        let stack = CompanyOsStack {
+            child: std::sync::Mutex::new(None),
+            mode: CompanyOsStackMode::Attached,
+        };
+
+        stack
+            .wait_for_readiness_at(health_addr, std::time::Duration::from_secs(2))
+            .expect("attached readiness");
+        stack.shutdown();
+        server.join().expect("health server");
+    }
+
+    #[test]
+    fn health_probe_rejects_a_closed_port_and_a_non_200() {
+        use std::io::{Read as _, Write as _};
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let closed_addr = closed.local_addr().expect("address");
+        drop(closed);
+        assert!(!probe_company_os_health(closed_addr));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("health listener");
+        let health_addr = listener.local_addr().expect("health address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("health probe");
+            let mut request = [0_u8; 512];
+            let _ = stream.read(&mut request).expect("health request");
+            stream
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .expect("health response");
+        });
+        assert!(!probe_company_os_health(health_addr));
+        server.join().expect("health server");
+    }
+
+    #[test]
+    fn installer_command_runs_the_published_installer_without_a_browser() {
+        let command = installer_command(
+            std::path::Path::new("/tmp/data/installer/install.sh"),
+            std::path::Path::new("/home/someone/.hsm-ii"),
+            TelemetryChoice::Keep,
+        );
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(command.get_program(), "/bin/bash");
+        assert_eq!(
+            args,
+            [
+                "/tmp/data/installer/install.sh",
+                "--no-open",
+                "--dir",
+                "/home/someone/.hsm-ii",
+                "--telemetry",
+                "off"
+            ]
+        );
+    }
+
+    #[test]
+    fn recorded_telemetry_choice_is_reused_without_asking() {
+        let dir = tempfile::tempdir().expect("data dir");
+        std::fs::write(dir.path().join(TELEMETRY_CHOICE_FILE), "on\n").expect("choice file");
+        assert_eq!(telemetry_choice(dir.path()), TelemetryChoice::Share);
+        assert_eq!(TelemetryChoice::parse("garbage"), None);
+        assert_eq!(TelemetryChoice::Keep.as_flag(), "off");
+    }
+
+    #[test]
+    fn docker_search_path_prepends_known_locations_once() {
+        let inherited = std::ffi::OsString::from("/usr/bin:/custom/bin");
+        let joined = docker_search_path(Some(&inherited));
+        let entries: Vec<std::path::PathBuf> = std::env::split_paths(&joined).collect();
+        assert_eq!(entries[0], std::path::Path::new("/usr/local/bin"));
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.as_path() == std::path::Path::new("/usr/bin"))
+                .count(),
+            1,
+            "inherited entries already in the known list must not repeat"
+        );
+        assert!(entries.contains(&std::path::PathBuf::from("/custom/bin")));
+    }
+
+    #[test]
+    fn install_dir_defaults_to_the_installer_default() {
+        let dir = company_os_install_dir();
+        assert!(dir.ends_with(".hsm-ii") || std::env::var_os(COMPANY_OS_INSTALL_DIR_ENV).is_some());
     }
 
     #[test]
