@@ -83,9 +83,12 @@ EOF
 sign_b64 "$OUT/manifest.json" > "$OUT/manifest.json.sig"
 echo >> "$OUT/manifest.json.sig"
 
-# Release log: canonical form for signing = object without `sig`, sorted keys,
-# no whitespace (crates/update/src/release_log.rs::canonical_line). `prev` is
-# the sha256 of the previous line exactly as written.
+# Release log: the producer's fixed member order {seq, version, channel,
+# manifest_sha256, prev, published_at}, no whitespace; `sig` signs exactly those
+# body bytes and is spliced in as the last member (the same construction as
+# scripts/sign-release.sh; crates/update/src/release_log.rs::signed_bytes
+# verifies the line without re-serialising it). `prev` is the sha256 of the
+# previous line exactly as written.
 manifest_sha="$("$OPENSSL" dgst -sha256 -r "$OUT/manifest.json" | cut -d' ' -f1)"
 : > "$OUT/release-log.jsonl"
 prev=""
@@ -94,21 +97,16 @@ for entry in "0.2.4|$(printf 'fixture manifest 0.2.4' | "$OPENSSL" dgst -sha256 
              "0.2.5|$(printf 'fixture manifest 0.2.5' | "$OPENSSL" dgst -sha256 -r | cut -d' ' -f1)|2026-08-20T12:00:00Z" \
              "0.3.0|$manifest_sha|$now"; do
   IFS='|' read -r version sha published <<< "$entry"
-  python3 - "$seq" "$version" "$sha" "$prev" "$published" > "$work/canonical.json" <<'EOF'
+  python3 - "$seq" "$version" "$sha" "$prev" "$published" > "$work/body.json" <<'EOF'
 import json, sys
 seq, version, sha, prev, published = sys.argv[1:6]
 obj = {"seq": int(seq), "version": version, "channel": "stable",
        "manifest_sha256": sha, "prev": prev, "published_at": published}
-sys.stdout.write(json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+sys.stdout.write(json.dumps(obj, separators=(",", ":"), ensure_ascii=False))
 EOF
-  sig="$(sign_b64 "$work/canonical.json")"
-  line="$(python3 - "$work/canonical.json" "$sig" <<'EOF'
-import json, sys
-obj = json.load(open(sys.argv[1]))
-obj["sig"] = sys.argv[2]
-sys.stdout.write(json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
-EOF
-)"
+  sig="$(sign_b64 "$work/body.json")"
+  body="$(cat "$work/body.json")"
+  line="${body%\}},\"sig\":\"${sig}\"}"
   printf '%s\n' "$line" >> "$OUT/release-log.jsonl"
   prev="$(printf '%s' "$line" | "$OPENSSL" dgst -sha256 -r | cut -d' ' -f1)"
   seq=$((seq + 1))

@@ -1038,6 +1038,22 @@ fn append_update_log(data_dir: &Path, verified: &VerifiedManifest) -> anyhow::Re
     writeln!(file, "{line}").context("appending update-log.jsonl")
 }
 
+/// Open options for a device-local secret or rollback-protection marker.
+///
+/// The caller still selects read/write/create/truncate semantics. On Unix the
+/// create mode is deliberately owner-only; the process umask may make it more
+/// restrictive, never less. This is shared instead of duplicated so every
+/// sensitive update marker has the same creation contract.
+pub(crate) fn private_file_options() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options
+}
+
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

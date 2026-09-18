@@ -789,18 +789,22 @@ async fn updater_persists_seen_head_and_refuses_older_log() {
     let now = chrono::Utc::now();
     let body = manifest_json("0.3.0", "stable", "789aeac8", now);
     let sig = sign_b64(&key, &body);
+    let manifest_sha256 = hex::encode(Sha256::digest(&body));
     let log_line = |seq: u64, version: &str, prev: &str| {
-        let mut obj = serde_json::json!({
-            "seq": seq, "version": version, "channel": "stable",
-            "manifest_sha256": hex::encode(Sha256::digest(&body)),
-            "prev": prev, "published_at": "2026-09-17T00:00:00Z",
-        });
-        let sig = sign_b64(&key, &release_log::canonical_line(&obj).unwrap());
-        obj["sig"] = serde_json::Value::String(sig);
-        obj.to_string()
+        release_log::test_support::line(
+            &key,
+            seq,
+            &release_log::test_support::Entry {
+                version,
+                channel: "stable",
+                manifest_sha256: &manifest_sha256,
+                published_at: "2026-09-17T00:00:00Z",
+            },
+            prev,
+        )
     };
     let l1 = log_line(1, "0.2.4", "");
-    let l2 = log_line(2, "0.3.0", &hex::encode(Sha256::digest(l1.as_bytes())));
+    let l2 = log_line(2, "0.3.0", &release_log::test_support::line_sha256(&l1));
     let full_log = format!("{l1}\n{l2}\n");
     let older_log = format!("{l1}\n");
 

@@ -2,15 +2,19 @@
 //! one signed line per published release, hash-chained through `prev`, so a
 //! client can tell "the edge is serving an older log" from "nothing new".
 //!
-//! Each line is signed over its canonical form (the object without `sig`,
-//! keys sorted, no whitespace — `canonical_line`); `prev` names the sha256 of
-//! the previous line exactly as it appears in the file. Lines carry no
-//! `key_id`, so every pinned release key is tried. After a log verifies the
-//! client persists the head hash to `updates/seen-log-head`; a later log that
-//! does not contain that head, or a release that sits before it, is refused
-//! as a rollback.
+//! Wire rule (shared verbatim with `scripts/sign-release.sh`,
+//! `scripts/make-release-fixtures.sh` and `install/install.sh`): a line is
+//! compact JSON with the members `seq, version, channel, manifest_sha256,
+//! prev, published_at, sig` in that order and `sig` last. The signed bytes are
+//! the line's own bytes with the trailing `,"sig":"…"` member cut off and the
+//! object re-closed with `}` ([`signed_bytes`]) — never a re-serialisation, so
+//! producer and verifier can disagree about nothing. `prev` is the sha256 of
+//! the previous line exactly as served (no newline); `seq` counts from 1. Lines
+//! carry no `key_id`, so every pinned release key is tried. After a log
+//! verifies the client persists the head hash (sha256 of the last line) to
+//! `updates/seen-log-head`; a later log that does not contain that head, or a
+//! release that sits before it, is refused as a rollback.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::Context as _;
@@ -26,17 +30,24 @@ pub const SEEN_HEAD_FILE: &str = "updates/seen-log-head";
 pub const ROLLBACK_REFUSED: &str =
     "release older than the last verified release; refusing rollback";
 
+/// The member that must close every line: `,"sig":"<b64>"}`.
+const SIG_MEMBER_PREFIX: &[u8] = b",\"sig\":\"";
+
 /// One verified line of the release log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseLogLine {
     pub seq: u64,
     pub version: String,
     pub channel: String,
+    /// The manifest hash at publish time. Informational: the weekly
+    /// `refresh-manifests` job re-signs manifest bytes (new `expires_at`)
+    /// without appending a line, so verifiers match a manifest to the log by
+    /// `(version, channel)`, never by this hash.
     pub manifest_sha256: String,
     /// sha256 of the previous line's bytes; empty on the first line.
     pub prev: String,
     pub published_at: String,
-    /// base64 raw Ed25519 over [`canonical_line`] of this object.
+    /// base64 raw Ed25519 over [`signed_bytes`] of this line.
     pub sig: String,
     /// sha256 of this line's bytes — what the next line's `prev` and the
     /// stored head refer to. Derived on parse, never part of the wire form.
@@ -60,6 +71,16 @@ impl ReleaseLog {
             .find(|line| line.version == version)
     }
 
+    /// The newest entry for `version` on `channel` — the lookup the contract
+    /// uses to tie a served manifest to the log (`manifest_sha256` is only
+    /// informational, see [`ReleaseLogLine::manifest_sha256`]).
+    pub fn find_release(&self, version: &str, channel: &str) -> Option<&ReleaseLogLine> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|line| line.version == version && line.channel == channel)
+    }
+
     fn index_of_hash(&self, hash: &str) -> Option<usize> {
         self.entries
             .iter()
@@ -68,8 +89,8 @@ impl ReleaseLog {
 }
 
 /// Parse and verify every line (signature under a pinned key, `prev` chain,
-/// consecutive `seq`). An empty log is malformed: a release channel that has
-/// shipped a signed manifest has at least one line.
+/// `seq` consecutive from 1). An empty log is malformed: a release channel
+/// that has shipped a signed manifest has at least one line.
 pub fn parse_and_verify(bytes: &[u8]) -> Result<ReleaseLog, SigningError> {
     parse_and_verify_with_keys(bytes, PINNED_RELEASE_KEYS)
 }
@@ -88,15 +109,22 @@ pub fn parse_and_verify_with_keys(
             continue;
         }
         let number = index + 1;
-        let value: serde_json::Value = serde_json::from_str(raw).map_err(|err| {
-            SigningError::Malformed(format!("release log line {number} is not JSON: {err}"))
+        let mut line: ReleaseLogLine = serde_json::from_str(raw).map_err(|err| {
+            SigningError::Malformed(format!("release log line {number} is not valid: {err}"))
         })?;
-        let mut line: ReleaseLogLine = serde_json::from_value(value.clone())
+        let (message, sig) = split_signed(raw.as_bytes())
             .map_err(|err| SigningError::Malformed(format!("release log line {number}: {err}")))?;
-        let canonical = canonical_line(&value)?;
+        // The sliced signature and the parsed one describe the same member;
+        // base64 needs no JSON escaping, so anything else is a malformed line
+        // rather than a signature to try.
+        if sig != line.sig.as_bytes() {
+            return Err(SigningError::Malformed(format!(
+                "release log line {number}: sig member is not plain base64"
+            )));
+        }
         if !keys
             .iter()
-            .any(|key| verify_raw(&key.public_key, &canonical, &line.sig).is_ok())
+            .any(|key| verify_raw(&key.public_key, &message, &line.sig).is_ok())
         {
             return Err(SigningError::BadSignature);
         }
@@ -110,12 +138,11 @@ pub fn parse_and_verify_with_keys(
                 line.seq
             )));
         }
-        if let Some(prev) = entries.last()
-            && line.seq != prev.seq + 1
-        {
+        let expected_seq = entries.last().map(|prev| prev.seq + 1).unwrap_or(1);
+        if line.seq != expected_seq {
             return Err(SigningError::Malformed(format!(
-                "release log line {number}: seq {} does not follow {}",
-                line.seq, prev.seq
+                "release log line {number}: seq {} is not {expected_seq}",
+                line.seq
             )));
         }
         line.line_sha256 = hex::encode(Sha256::digest(raw.as_bytes()));
@@ -128,63 +155,34 @@ pub fn parse_and_verify_with_keys(
     Ok(ReleaseLog { head, entries })
 }
 
-/// The bytes a line's signature covers: the JSON object minus `sig`, keys
-/// sorted at every level, no whitespace. Mirrors
-/// `python3 -c 'json.dumps(obj, sort_keys=True, separators=(",", ":"))'`
-/// in `scripts/make-release-fixtures.sh` and the CI signer.
-pub fn canonical_line(value: &serde_json::Value) -> Result<Vec<u8>, SigningError> {
-    let serde_json::Value::Object(map) = value else {
+/// The bytes a line's signature covers: the line up to (not including) the
+/// last `,"sig":"` plus a closing `}`. The line is never re-serialised; the
+/// only requirement is that `sig` is the final member.
+pub fn signed_bytes(line: &[u8]) -> Result<Vec<u8>, SigningError> {
+    split_signed(line).map(|(message, _)| message)
+}
+
+/// `(signed bytes, base64 signature)` of one line, or why the line's last
+/// member is not `"sig"`.
+fn split_signed(line: &[u8]) -> Result<(Vec<u8>, &[u8]), SigningError> {
+    let start = line
+        .windows(SIG_MEMBER_PREFIX.len())
+        .rposition(|window| window == SIG_MEMBER_PREFIX)
+        .ok_or_else(|| SigningError::Malformed("no \",\\\"sig\\\":\\\"\" member".into()))?;
+    let after = &line[start + SIG_MEMBER_PREFIX.len()..];
+    let Some(sig) = after.strip_suffix(b"\"}") else {
         return Err(SigningError::Malformed(
-            "release log line is not an object".into(),
+            "the sig member must close the line".into(),
         ));
     };
-    let sorted: BTreeMap<&String, &serde_json::Value> = map
-        .iter()
-        .filter(|(key, _)| key.as_str() != "sig")
-        .collect();
-    let mut out = Vec::new();
-    write_canonical_map(&sorted, &mut out)?;
-    Ok(out)
-}
-
-fn write_canonical(value: &serde_json::Value, out: &mut Vec<u8>) -> Result<(), SigningError> {
-    match value {
-        serde_json::Value::Object(map) => {
-            let sorted: BTreeMap<&String, &serde_json::Value> = map.iter().collect();
-            write_canonical_map(&sorted, out)
-        }
-        serde_json::Value::Array(items) => {
-            out.push(b'[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(b',');
-                }
-                write_canonical(item, out)?;
-            }
-            out.push(b']');
-            Ok(())
-        }
-        scalar => serde_json::to_writer(&mut *out, scalar)
-            .map_err(|err| SigningError::Malformed(format!("canonicalising line: {err}"))),
+    if sig.contains(&b'"') {
+        return Err(SigningError::Malformed(
+            "the sig member must be the last member".into(),
+        ));
     }
-}
-
-fn write_canonical_map(
-    map: &BTreeMap<&String, &serde_json::Value>,
-    out: &mut Vec<u8>,
-) -> Result<(), SigningError> {
-    out.push(b'{');
-    for (i, (key, value)) in map.iter().enumerate() {
-        if i > 0 {
-            out.push(b',');
-        }
-        serde_json::to_writer(&mut *out, key)
-            .map_err(|err| SigningError::Malformed(format!("canonicalising line: {err}")))?;
-        out.push(b':');
-        write_canonical(value, out)?;
-    }
-    out.push(b'}');
-    Ok(())
+    let mut message = line[..start].to_vec();
+    message.push(b'}');
+    Ok((message, sig))
 }
 
 /// The head hash persisted by the last successful check, if any.
@@ -194,15 +192,40 @@ pub fn load_seen_head(data_dir: &Path) -> Option<String> {
     (!head.is_empty()).then(|| head.to_string())
 }
 
-/// Persist `head` (temp + rename, like every other device_root writer).
+/// Persist `head` as `<hex>\n` (temp + rename, 0600, like every other
+/// device_root writer).
 pub fn store_seen_head(data_dir: &Path, head: &str) -> anyhow::Result<()> {
     let path = data_dir.join(SEEN_HEAD_FILE);
     let dir = path.parent().context("seen-log-head has no parent")?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let tmp = dir.join(format!(".seen-log-head.tmp-{}", std::process::id()));
-    std::fs::write(&tmp, format!("{head}\n"))
-        .with_context(|| format!("writing {}", tmp.display()))?;
+    {
+        use std::io::Write as _;
+        let mut file = crate::private_file_options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        file.write_all(format!("{head}\n").as_bytes())
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        file.sync_all().ok();
+    }
     std::fs::rename(&tmp, &path).with_context(|| format!("moving {} into place", path.display()))
+}
+
+/// Refuse a log that does not contain the stored head: it is older than what
+/// this device already verified, or a fork of it.
+pub fn check_log_contains_seen_head(
+    log: &ReleaseLog,
+    seen_head: Option<&str>,
+) -> Result<usize, SigningError> {
+    match seen_head {
+        Some(head) => log
+            .index_of_hash(head)
+            .ok_or_else(|| SigningError::Malformed(ROLLBACK_REFUSED.into())),
+        None => Ok(0),
+    }
 }
 
 /// Refuse a log that does not contain the stored head (an older or forked
@@ -213,13 +236,9 @@ pub fn check_not_rollback(
     seen_head: Option<&str>,
     version: &str,
 ) -> Result<(), SigningError> {
-    let seen_index = match seen_head {
-        Some(head) => Some(
-            log.index_of_hash(head)
-                .ok_or_else(|| SigningError::Malformed(ROLLBACK_REFUSED.into()))?,
-        ),
-        None => None,
-    };
+    let seen_index = seen_head
+        .map(|_| check_log_contains_seen_head(log, seen_head))
+        .transpose()?;
     let version_index = log
         .entries
         .iter()
@@ -234,7 +253,73 @@ pub fn check_not_rollback(
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    //! Producer-side helpers for tests: build lines exactly as
+    //! `scripts/sign-release.sh` does (fixed key order, compact, `sig` last).
+
+    use ed25519_dalek::SigningKey;
+    use sha2::{Digest as _, Sha256};
+
+    use crate::signing::test_support::sign_b64;
+
+    /// One release described by a log line.
+    pub struct Entry<'a> {
+        pub version: &'a str,
+        pub channel: &'a str,
+        pub manifest_sha256: &'a str,
+        pub published_at: &'a str,
+    }
+
+    /// The unsigned body in the producer's fixed order — the exact bytes the
+    /// signature covers.
+    pub fn body(seq: u64, entry: &Entry<'_>, prev: &str) -> String {
+        format!(
+            r#"{{"seq":{seq},"version":"{}","channel":"{}","manifest_sha256":"{}","prev":"{prev}","published_at":"{}"}}"#,
+            entry.version, entry.channel, entry.manifest_sha256, entry.published_at
+        )
+    }
+
+    /// A finished line: the body with `,"sig":"<b64>"` spliced in before the
+    /// closing brace.
+    pub fn line(key: &SigningKey, seq: u64, entry: &Entry<'_>, prev: &str) -> String {
+        let body = body(seq, entry, prev);
+        let sig = sign_b64(key, body.as_bytes());
+        format!("{},\"sig\":\"{sig}\"}}", &body[..body.len() - 1])
+    }
+
+    pub fn line_sha256(line: &str) -> String {
+        hex::encode(Sha256::digest(line.as_bytes()))
+    }
+
+    /// A chained log for `versions` on `stable`, one line each, trailing
+    /// newline. Returns the text and each line separately.
+    pub fn build_log(key: &SigningKey, versions: &[&str]) -> (String, Vec<String>) {
+        build_log_on(key, "stable", versions)
+    }
+
+    pub fn build_log_on(
+        key: &SigningKey,
+        channel: &str,
+        versions: &[&str],
+    ) -> (String, Vec<String>) {
+        let mut lines: Vec<String> = Vec::new();
+        for (i, version) in versions.iter().enumerate() {
+            let prev = lines.last().map(|l| line_sha256(l)).unwrap_or_default();
+            let entry = Entry {
+                version,
+                channel,
+                manifest_sha256: &hex::encode(Sha256::digest(version.as_bytes())),
+                published_at: "2026-09-17T00:00:00Z",
+            };
+            lines.push(line(key, i as u64 + 1, &entry, &prev));
+        }
+        (lines.join("\n") + "\n", lines)
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_support::{Entry, build_log, line, line_sha256};
     use super::*;
     use crate::signing::test_support::{fresh_key, pin, sign_b64};
 
@@ -245,30 +330,6 @@ mod tests {
 
     fn fixture() -> Vec<u8> {
         std::fs::read(FIXTURE).expect("release-log fixture")
-    }
-
-    /// Build a signed, chained log in-test so the chain rules are exercised
-    /// without the fixture key.
-    fn build_log(key: &ed25519_dalek::SigningKey, versions: &[&str]) -> String {
-        let mut lines: Vec<String> = Vec::new();
-        for (i, version) in versions.iter().enumerate() {
-            let prev = lines
-                .last()
-                .map(|line| hex::encode(Sha256::digest(line.as_bytes())))
-                .unwrap_or_default();
-            let mut obj = serde_json::json!({
-                "seq": i as u64 + 1,
-                "version": version,
-                "channel": "stable",
-                "manifest_sha256": hex::encode(Sha256::digest(version.as_bytes())),
-                "prev": prev,
-                "published_at": "2026-09-17T00:00:00Z",
-            });
-            let sig = sign_b64(key, &canonical_line(&obj).unwrap());
-            obj["sig"] = serde_json::Value::String(sig);
-            lines.push(obj.to_string());
-        }
-        lines.join("\n") + "\n"
     }
 
     #[test]
@@ -284,6 +345,8 @@ mod tests {
             hex::encode(Sha256::digest(lines.last().unwrap().as_bytes())),
             "head is the sha256 of the last line as served"
         );
+        assert_eq!(log.entries[0].seq, 1, "seq counts from 1");
+        assert_eq!(log.entries[0].prev, "", "the first line has no prev");
         for pair in log.entries.windows(2) {
             assert_eq!(
                 pair[1].prev, pair[0].line_sha256,
@@ -305,6 +368,122 @@ mod tests {
             parse_and_verify(tampered.as_bytes()),
             Err(SigningError::BadSignature)
         );
+    }
+
+    #[test]
+    fn signed_bytes_are_the_line_minus_the_trailing_sig_member() {
+        let raw = br#"{"seq":1,"version":"0.3.0","channel":"stable","manifest_sha256":"ab","prev":"","published_at":"2026-09-16T20:00:00Z","sig":"AAAA"}"#;
+        assert_eq!(
+            signed_bytes(raw).unwrap(),
+            br#"{"seq":1,"version":"0.3.0","channel":"stable","manifest_sha256":"ab","prev":"","published_at":"2026-09-16T20:00:00Z"}"#
+        );
+        // Whitespace and key order are signed as-is: no canonicalisation.
+        let spaced = br#"{ "version":"0.3.0", "seq":1 ,"sig":"AAAA"}"#;
+        assert_eq!(
+            signed_bytes(spaced).unwrap(),
+            br#"{ "version":"0.3.0", "seq":1 }"#
+        );
+        // `sig` must be the last member.
+        for (bad, why) in [
+            (&br#"{"sig":"AAAA","seq":1}"#[..], "sig first"),
+            (
+                &br#"{"seq":1,"sig":"AAAA","version":"x"}"#[..],
+                "sig in the middle",
+            ),
+            (&br#"{"seq":1}"#[..], "no sig"),
+            (
+                &br#"{"seq":1,"sig":"AAAA"} "#[..],
+                "trailing space after the brace",
+            ),
+        ] {
+            assert!(
+                matches!(signed_bytes(bad), Err(SigningError::Malformed(_))),
+                "{why} must be malformed"
+            );
+        }
+        // A value that merely contains the marker does not fool the slice: the
+        // LAST occurrence is the member.
+        let decoy = br#"{"version":",\"sig\":\"","sig":"BBBB"}"#;
+        assert_eq!(
+            signed_bytes(decoy).unwrap(),
+            br#"{"version":",\"sig\":\""}"#
+        );
+    }
+
+    #[test]
+    fn producer_shaped_lines_verify_and_reserialised_ones_do_not() {
+        let key = fresh_key();
+        let keys = [pin(&key)];
+        let (text, lines) = build_log(&key, &["0.1.0", "0.2.0"]);
+        let log = parse_and_verify_with_keys(text.as_bytes(), &keys).expect("chain verifies");
+        assert_eq!(log.head, line_sha256(&lines[1]));
+        assert_eq!(log.entries[1].prev, line_sha256(&lines[0]));
+        // The same object with one byte of whitespace added inside the body
+        // is still valid JSON with `sig` last, but it is not the bytes the
+        // producer signed: the rule is bytes, not a canonical form.
+        let spaced = lines[0].replacen("\"seq\":", "\"seq\": ", 1);
+        assert_ne!(spaced, lines[0]);
+        let spaced_log = format!("{spaced}\n");
+        assert_eq!(
+            parse_and_verify_with_keys(spaced_log.as_bytes(), &keys),
+            Err(SigningError::BadSignature),
+            "re-serialised bytes must not verify"
+        );
+        // serde_json sorts keys, which moves `version` after `sig`; that shape
+        // is rejected as malformed before any crypto runs.
+        let value: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        let sorted = serde_json::to_string(&value).unwrap();
+        assert_ne!(
+            sorted, lines[0],
+            "serde_json sorts keys; the producer does not"
+        );
+        let sorted_log = format!("{sorted}\n");
+        assert!(
+            matches!(parse_and_verify_with_keys(sorted_log.as_bytes(), &keys), Err(SigningError::Malformed(msg)) if msg.contains("sig")),
+            "sorted keys put sig before version, which is malformed"
+        );
+        // A line whose sig is not the last member is malformed before any
+        // crypto runs, even with a genuine signature.
+        let body_no_brace = &lines[0][..lines[0].len() - 1];
+        let sig_start = body_no_brace.rfind(",\"sig\":\"").unwrap();
+        let sig = &body_no_brace[sig_start + 8..body_no_brace.len() - 1];
+        let moved = format!("{{\"sig\":\"{sig}\",{}}}\n", &lines[0][1..sig_start]);
+        assert!(
+            matches!(parse_and_verify_with_keys(moved.as_bytes(), &keys), Err(SigningError::Malformed(msg)) if msg.contains("sig")),
+            "sig not last is malformed"
+        );
+        // seq must start at 1 and stay consecutive.
+        let entry = Entry {
+            version: "0.1.0",
+            channel: "stable",
+            manifest_sha256: "00",
+            published_at: "2026-09-17T00:00:00Z",
+        };
+        let from_two = format!("{}\n", line(&key, 2, &entry, ""));
+        assert!(
+            matches!(parse_and_verify_with_keys(from_two.as_bytes(), &keys), Err(SigningError::Malformed(msg)) if msg.contains("seq 2 is not 1")),
+            "a log must start at seq 1"
+        );
+        let skipped = format!(
+            "{}\n{}\n",
+            lines[0],
+            line(&key, 3, &entry, &line_sha256(&lines[0]))
+        );
+        assert!(
+            matches!(parse_and_verify_with_keys(skipped.as_bytes(), &keys), Err(SigningError::Malformed(msg)) if msg.contains("seq 3 is not 2")),
+            "seq must be consecutive"
+        );
+        // A first line with a non-empty prev is a chain break.
+        let dangling = format!("{}\n", line(&key, 1, &entry, "abc"));
+        assert!(matches!(
+            parse_and_verify_with_keys(dangling.as_bytes(), &keys),
+            Err(SigningError::Malformed(msg)) if msg.contains("prev")
+        ));
+        // CRLF line endings are tolerated; the hash covers the line without
+        // the CR.
+        let crlf = lines.join("\r\n") + "\r\n";
+        let log = parse_and_verify_with_keys(crlf.as_bytes(), &keys).unwrap();
+        assert_eq!(log.head, line_sha256(&lines[1]));
     }
 
     #[test]
@@ -331,11 +510,21 @@ mod tests {
             Err(SigningError::Malformed(ROLLBACK_REFUSED.into())),
             "a release behind the seen head is a rollback"
         );
+        let unknown_head = "0".repeat(64);
         assert_eq!(
-            check_not_rollback(&log, Some("0".repeat(64).as_str()), newest),
+            check_not_rollback(&log, Some(&unknown_head), newest),
             Err(SigningError::Malformed(ROLLBACK_REFUSED.into())),
             "a log that does not contain the seen head is older or forked"
         );
+        assert_eq!(
+            check_log_contains_seen_head(&log, Some(&unknown_head)),
+            Err(SigningError::Malformed(ROLLBACK_REFUSED.into()))
+        );
+        assert_eq!(
+            check_log_contains_seen_head(&log, Some(&middle_head)),
+            Ok(log.entries.len() - 2)
+        );
+        assert_eq!(check_log_contains_seen_head(&log, None), Ok(0));
         assert!(
             matches!(check_not_rollback(&log, None, "42.0.0"), Err(SigningError::Malformed(msg)) if msg.contains("not in the release log"))
         );
@@ -349,8 +538,8 @@ mod tests {
     #[test]
     fn in_test_key_chain_and_rotation() {
         let (a, b) = (fresh_key(), fresh_key());
-        let log_a = build_log(&a, &["0.1.0", "0.2.0"]);
-        let log_b = build_log(&b, &["0.1.0"]);
+        let (log_a, _) = build_log(&a, &["0.1.0", "0.2.0"]);
+        let (log_b, _) = build_log(&b, &["0.1.0"]);
         assert!(parse_and_verify_with_keys(log_a.as_bytes(), &[pin(&a), pin(&b)]).is_ok());
         assert!(
             parse_and_verify_with_keys(log_b.as_bytes(), &[pin(&a), pin(&b)]).is_ok(),
@@ -365,12 +554,47 @@ mod tests {
             parse_and_verify_with_keys(b"", &[pin(&a)]),
             Err(SigningError::Malformed(msg)) if msg.contains("empty")
         ));
-        // Canonical form ignores key order and whitespace, but not values.
-        let a1 = serde_json::json!({"seq": 1, "version": "x", "sig": "zz"});
-        let a2: serde_json::Value =
-            serde_json::from_str(r#"{ "sig":"other", "version" : "x", "seq":1 }"#).unwrap();
-        assert_eq!(canonical_line(&a1).unwrap(), canonical_line(&a2).unwrap());
-        assert_eq!(canonical_line(&a1).unwrap(), br#"{"seq":1,"version":"x"}"#);
+        // A signature over anything but the sliced bytes is refused.
+        let body = super::test_support::body(
+            1,
+            &Entry {
+                version: "0.1.0",
+                channel: "stable",
+                manifest_sha256: "00",
+                published_at: "2026-09-17T00:00:00Z",
+            },
+            "",
+        );
+        let over_newline = sign_b64(&a, format!("{body}\n").as_bytes());
+        let wrong = format!("{},\"sig\":\"{over_newline}\"}}\n", &body[..body.len() - 1]);
+        assert_eq!(
+            parse_and_verify_with_keys(wrong.as_bytes(), &[pin(&a)]),
+            Err(SigningError::BadSignature),
+            "the newline is not signed"
+        );
+    }
+
+    #[test]
+    fn find_release_matches_version_and_channel() {
+        let key = fresh_key();
+        let (stable, _) = super::test_support::build_log_on(&key, "stable", &["0.1.0"]);
+        let (beta, _) = super::test_support::build_log_on(&key, "beta", &["0.2.0"]);
+        // Splice: seq 2 on beta chained after seq 1 on stable.
+        let first = stable.trim_end().to_string();
+        let entry = Entry {
+            version: "0.2.0",
+            channel: "beta",
+            manifest_sha256: "00",
+            published_at: "2026-09-17T00:00:00Z",
+        };
+        let second = line(&key, 2, &entry, &line_sha256(&first));
+        let _ = beta;
+        let log =
+            parse_and_verify_with_keys(format!("{first}\n{second}\n").as_bytes(), &[pin(&key)])
+                .unwrap();
+        assert!(log.find_release("0.2.0", "beta").is_some());
+        assert!(log.find_release("0.2.0", "stable").is_none());
+        assert!(log.find_version("0.2.0").is_some());
     }
 
     #[test]
@@ -379,6 +603,11 @@ mod tests {
         assert_eq!(load_seen_head(tmp.path()), None, "absent file is None");
         store_seen_head(tmp.path(), "abc123").unwrap();
         assert_eq!(load_seen_head(tmp.path()).as_deref(), Some("abc123"));
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join(SEEN_HEAD_FILE)).unwrap(),
+            "abc123\n",
+            "the file stores the hex plus one newline"
+        );
         store_seen_head(tmp.path(), "def456").unwrap();
         assert_eq!(
             load_seen_head(tmp.path()).as_deref(),
@@ -391,6 +620,16 @@ mod tests {
             .filter(|name| name.starts_with('.'))
             .collect();
         assert!(leftovers.is_empty(), "no temp files survive: {leftovers:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(tmp.path().join(SEEN_HEAD_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "seen-log-head is 0600 (§2)");
+        }
         std::fs::write(tmp.path().join(SEEN_HEAD_FILE), "  \n").unwrap();
         assert_eq!(load_seen_head(tmp.path()), None, "blank file is None");
     }

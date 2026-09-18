@@ -1,6 +1,6 @@
 {
   "channel": "stable",
-  "expires_at": "2026-10-17T04:24:46Z",
+  "expires_at": "2026-10-18T21:51:14Z",
   "files": {
     "company-os-desktop-0.3.0-linux-x86_64.tar.gz": {
       "sha256": "3c69e79148a5746d5d5cec3483d4ab4dbcc268d0ccf0c1d7025e2c83b1dc01f8",
@@ -12,7 +12,7 @@
     }
   },
   "key_id": "789aeac8",
-  "published_at": "2026-09-17T04:24:46Z",
+  "published_at": "2026-09-18T21:51:14Z",
   "required_version_min": "0.2.4",
   "schema": "company-os-desktop.release-manifest.v2",
   "version": "0.3.0"
