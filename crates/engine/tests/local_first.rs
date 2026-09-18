@@ -12,7 +12,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{
     Request as WsRequest, Response as WsResponse,
 };
 use zeron_engine::{AuthState, Engine, EngineConfig, EngineInfo, HarnessId, WorkspaceScope};
-use zeron_rpc::{connect_ws, memory_client, methods};
+use zeron_rpc::{auth, memory_client, methods};
 
 fn config(
     data_dir: &std::path::Path,
@@ -469,7 +469,12 @@ async fn headless_stop_rpc_drains_the_daemon_and_releases_ipc() {
 
     let client = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            if let Ok(client) = connect_ws(&format!("ws://127.0.0.1:{port}")).await {
+            // `serve_ipc` writes rpc-token into the engine's data dir right
+            // after the bind; until then the read fails and we keep polling.
+            if let Ok(token) = auth::read_token(dir.path())
+                && let Ok(client) =
+                    auth::connect_ws_with_token(&format!("ws://127.0.0.1:{port}"), &token).await
+            {
                 break client;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -515,7 +520,12 @@ async fn headless_sign_out_closes_joined_edge_rooms_and_stops_daemon() {
 
     let client = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            if let Ok(client) = connect_ws(&format!("ws://127.0.0.1:{port}")).await {
+            // `serve_ipc` writes rpc-token into the engine's data dir right
+            // after the bind; until then the read fails and we keep polling.
+            if let Ok(token) = auth::read_token(dir.path())
+                && let Ok(client) =
+                    auth::connect_ws_with_token(&format!("ws://127.0.0.1:{port}"), &token).await
+            {
                 break client;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;

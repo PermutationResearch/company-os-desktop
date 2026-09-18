@@ -33,16 +33,20 @@ pub use agent_adaptation::{
     ProposeCompanyAgentChangeParams,
 };
 pub use agent_builder::*;
-pub use client::{RpcClient, connect_ws};
+pub use client::{RpcClient, connect_ws, connect_ws_with_token};
 pub use desktop_control::*;
+// Both modules are still skeletons (wave 1); the globs are kept so the
+// device/telemetry units land their types without touching this file again.
+#[allow(unused_imports)]
 pub use device::*;
+#[allow(unused_imports)]
 pub use telemetry::*;
 pub use device_room::{
     DeviceFrameHeader, DeviceLink, HostRelay, HostRelayConfig, LinkCache, LinkCacheConfig,
     NudgeHandler, StaticToken, TokenSource, decode_device_frame, device_room_ws_url,
     encode_device_frame,
 };
-pub use server::{serve_connection, serve_ws_listener};
+pub use server::{serve_connection, serve_ws_listener, serve_ws_listener_with_token};
 
 /// RPC method names — single source of truth for both ends.
 /// Full surface: docs/research/feature-inventory.md §2.
@@ -721,9 +725,20 @@ mod tests {
     async fn websocket_round_trip() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(serve_ws_listener(listener, Arc::new(TestService)));
+        // The loopback listener fails closed (§9.1): serve with a token the
+        // way `serve_ipc` does and dial with the file's value.
+        let dir = tempfile::tempdir().unwrap();
+        let token = auth::write_token(dir.path()).unwrap();
+        let value = token.as_str().to_string();
+        tokio::spawn(serve_ws_listener_with_token(
+            listener,
+            Arc::new(TestService),
+            token.into_shared(),
+        ));
 
-        let client = connect_ws(&format!("ws://127.0.0.1:{port}")).await.unwrap();
+        let client = connect_ws_with_token(&format!("ws://127.0.0.1:{port}"), &value)
+            .await
+            .unwrap();
         let echoed = client
             .call("Echo", serde_json::json!("hello"))
             .await
@@ -745,7 +760,14 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(serve_ws_listener(listener, Arc::new(TestService)));
+        let dir = tempfile::tempdir().unwrap();
+        let token = auth::write_token(dir.path()).unwrap();
+        let value = token.as_str().to_string();
+        tokio::spawn(serve_ws_listener_with_token(
+            listener,
+            Arc::new(TestService),
+            token.into_shared(),
+        ));
 
         // A browser page opening ws://127.0.0.1:{port} always sends Origin;
         // the server must refuse the handshake before serving any RPC.
@@ -760,9 +782,11 @@ mod tests {
             "handshake carrying an Origin header must be rejected"
         );
 
-        // A native viewport (no Origin) still connects and can call RPC — the
-        // reject must not be a blanket denial.
-        let client = connect_ws(&format!("ws://127.0.0.1:{port}")).await.unwrap();
+        // A native viewport (no Origin, right token) still connects and can
+        // call RPC — the reject must not be a blanket denial.
+        let client = connect_ws_with_token(&format!("ws://127.0.0.1:{port}"), &value)
+            .await
+            .unwrap();
         let echoed = client.call("Echo", serde_json::json!("ok")).await.unwrap();
         assert_eq!(echoed, serde_json::json!("ok"));
     }

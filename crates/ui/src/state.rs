@@ -32,7 +32,7 @@ use zeron_engine::{Engine, EngineConfig, EngineRuntime, InstanceLock, rpc::AuthR
 use zeron_proto::{
     AuthState, Chat, ChatIndicator, Device, EngineInfo, HarnessId, Session, Space, WorkspaceScope,
 };
-use zeron_rpc::{RpcClient, RpcError, RpcReply, RpcService, connect_ws, memory_client, methods};
+use zeron_rpc::{RpcClient, RpcError, RpcReply, RpcService, memory_client, methods};
 
 // ---------------------------------------------------------------------------
 // Engine handle
@@ -226,7 +226,7 @@ impl EngineHandle {
         static BOOTSTRAP_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let _gate = BOOTSTRAP_GATE.lock().await;
 
-        if let Some(handle) = Self::attach_to_daemon(config.ipc_port).await {
+        if let Some(handle) = Self::attach_to_daemon(config.ipc_port, &config.data_dir).await {
             return Ok(handle);
         }
 
@@ -256,7 +256,10 @@ impl EngineHandle {
                         return Err(err.into());
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                    if let Some(handle) = Self::attach_to_daemon(engine_config.ipc_port).await {
+                    if let Some(handle) =
+                        Self::attach_to_daemon(engine_config.ipc_port, &engine_config.data_dir)
+                            .await
+                    {
                         return Ok(handle);
                     }
                 }
@@ -287,17 +290,20 @@ impl EngineHandle {
         //
         // Best-effort — losing the bind race with another engine costs other
         // viewports, not this one.
-        let ipc_task = match zeron_engine::serve_ipc(engine_config.ipc_port, service).await {
-            Ok(task) => Some(task),
-            Err(err) => {
-                tracing::warn!(
-                    port = engine_config.ipc_port,
-                    error = %err,
-                    "IPC port unavailable; other viewports cannot attach to this window"
-                );
-                None
-            }
-        };
+        let ipc_task =
+            match zeron_engine::serve_ipc(engine_config.ipc_port, &engine_config.data_dir, service)
+                .await
+            {
+                Ok(task) => Some(task),
+                Err(err) => {
+                    tracing::warn!(
+                        port = engine_config.ipc_port,
+                        error = %err,
+                        "IPC port unavailable; other viewports cannot attach to this window"
+                    );
+                    None
+                }
+            };
         let runtime = Arc::new(tokio::sync::Mutex::new(None));
         let runtime_for_boot = runtime.clone();
         let service_for_boot = assembled_service.clone();
@@ -375,8 +381,10 @@ impl EngineHandle {
 
     /// Probe the IPC port and, if a live engine answers, attach as a remote
     /// viewport. `None` means embed: nothing listening, a non-engine listener,
-    /// or a listener without an identity.
-    async fn attach_to_daemon(ipc_port: u16) -> Option<EngineHandle> {
+    /// a listener without an identity, or no `rpc-token` in `data_dir` to
+    /// dial with (the engine that owns the dir writes it at bind, contract
+    /// §9.1; the token is uid-bound authority, nothing more).
+    async fn attach_to_daemon(ipc_port: u16, data_dir: &std::path::Path) -> Option<EngineHandle> {
         let url = format!("ws://127.0.0.1:{ipc_port}");
         let probe = tokio::time::timeout(
             std::time::Duration::from_millis(750),
@@ -386,8 +394,20 @@ impl EngineHandle {
         if !matches!(probe, Ok(Ok(_))) {
             return None;
         }
+        let token = match zeron_rpc::auth::read_token(data_dir) {
+            Ok(token) => token,
+            Err(err) => {
+                tracing::info!(
+                    %url,
+                    data_dir = %data_dir.display(),
+                    error = %err,
+                    "no rpc-token in the data dir; embedding instead of attaching"
+                );
+                return None;
+            }
+        };
         tracing::info!(%url, "engine daemon detected; connecting");
-        match connect_ws(&url).await {
+        match zeron_rpc::auth::connect_ws_with_token(&url, &token).await {
             Ok(client) => match query_engine_info(&client).await {
                 Ok(engine_info) => {
                     let client = Arc::new(client);
@@ -1580,11 +1600,16 @@ mod tests {
     async fn remote_viewport_treats_legacy_daemon_as_ready() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(zeron_rpc::serve_ws_listener(
+        // The daemon shares the data dir with the window, so the token it
+        // writes is the one `attach_to_daemon` reads.
+        let dir = tempfile::tempdir().unwrap();
+        let server = tokio::spawn(zeron_rpc::auth::serve_ws_listener_with_token(
             listener,
             Arc::new(LegacyIdentityRpc),
+            zeron_rpc::auth::write_token(dir.path())
+                .unwrap()
+                .into_shared(),
         ));
-        let dir = tempfile::tempdir().unwrap();
         let handle = EngineHandle::bootstrap(EngineBootConfig {
             data_dir: dir.path().to_path_buf(),
             ipc_port: port,
@@ -1696,7 +1721,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (state_tx, state_rx) = tokio::sync::watch::channel(DeferredEngineState::Waiting);
-        let server = tokio::spawn(zeron_rpc::serve_ws_listener(
+        let dir = tempfile::tempdir().unwrap();
+        let server = tokio::spawn(zeron_rpc::auth::serve_ws_listener_with_token(
             listener,
             Arc::new(DeferredIdentityRpc {
                 engine_info: EngineInfo {
@@ -1705,9 +1731,11 @@ mod tests {
                 },
                 state: state_rx,
             }),
+            zeron_rpc::auth::write_token(dir.path())
+                .unwrap()
+                .into_shared(),
         ));
 
-        let dir = tempfile::tempdir().unwrap();
         let handle = EngineHandle::bootstrap(EngineBootConfig {
             data_dir: dir.path().to_path_buf(),
             ipc_port: port,
@@ -1759,10 +1787,14 @@ mod tests {
         .unwrap();
         assert_eq!(handle.mode(), EngineMode::InProcess);
 
-        // Attach the way an external viewport would, and speak the same protocol.
-        let attached = connect_ws(&format!("ws://127.0.0.1:{port}"))
-            .await
-            .expect("a second viewport must be able to attach");
+        // Attach the way an external viewport would, and speak the same
+        // protocol: `serve_ipc` wrote rpc-token into the window's data dir.
+        let token = zeron_rpc::auth::read_token(dir.path())
+            .expect("the embedded engine writes rpc-token at bind");
+        let attached =
+            zeron_rpc::auth::connect_ws_with_token(&format!("ws://127.0.0.1:{port}"), &token)
+                .await
+                .expect("a second viewport must be able to attach");
         let harnesses = attached
             .call(methods::LIST_HARNESSES, serde_json::json!({}))
             .await
@@ -1981,9 +2013,17 @@ mod tests {
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(zeron_rpc::serve_ws_listener(listener, core.rpc_service()));
-
+        // The window reads the token from *its* data dir, which in production
+        // is the daemon's too; write it where bootstrap will look.
         let ui_dir = tempfile::tempdir().unwrap();
+        tokio::spawn(zeron_rpc::auth::serve_ws_listener_with_token(
+            listener,
+            core.rpc_service(),
+            zeron_rpc::auth::write_token(ui_dir.path())
+                .unwrap()
+                .into_shared(),
+        ));
+
         let handle = EngineHandle::bootstrap(EngineBootConfig {
             data_dir: ui_dir.path().to_path_buf(),
             ipc_port: port,

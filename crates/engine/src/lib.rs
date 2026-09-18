@@ -791,7 +791,7 @@ impl Engine {
             inner: runtime.core().rpc_service(),
             stop_tx,
         });
-        let server = serve_ipc(config.ipc_port, service).await?;
+        let server = serve_ipc(config.ipc_port, &config.data_dir, service).await?;
 
         tokio::select! {
             result = shutdown_signal() => result?,
@@ -855,15 +855,21 @@ async fn shutdown_signal() -> std::io::Result<()> {
 /// Serving here means any viewport can just attach.
 ///
 /// Localhost only, exactly as before: this widens *which process* can serve the
-/// port, not who can reach it.
+/// port, not who can reach it. Who may *speak* is the `rpc-token` written into
+/// `data_dir` (contract §9.1): every dial must present it in the handshake.
+/// The token is written only after a successful bind, so a process that loses
+/// the bind race never clobbers the live engine's token file and cuts off its
+/// viewports.
 pub async fn serve_ipc(
     port: u16,
+    data_dir: &std::path::Path,
     service: std::sync::Arc<dyn zeron_rpc::RpcService>,
 ) -> std::io::Result<tokio::task::JoinHandle<()>> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let token = zeron_rpc::auth::write_token(data_dir)?.into_shared();
     tracing::info!(port, "IPC server listening");
-    Ok(tokio::spawn(zeron_rpc::serve_ws_listener(
-        listener, service,
+    Ok(tokio::spawn(zeron_rpc::auth::serve_ws_listener_with_token(
+        listener, service, token,
     )))
 }
 
