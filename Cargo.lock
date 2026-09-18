@@ -1217,6 +1217,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tree-sitter",
+ "tree-sitter-bash",
  "uuid",
 ]
 
