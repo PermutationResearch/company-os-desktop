@@ -33,7 +33,7 @@ impl TypographyPage {
                     CodeFontFamily::ALL.into_iter().map(|family| {
                         let is_selected = family == selected;
                         div()
-                            .id(("code-font", surface.label(), family.label()))
+                            .id(format!("code-font-{}-{}", surface.label(), family.label()))
                             .px(px(10.0))
                             .py(px(6.0))
                             .rounded(px(7.0))
