@@ -33,6 +33,15 @@ fn panel() -> gpui::Div {
     div().flex().flex_col().gap(px(12.0))
 }
 
+fn relaunch_installed_desktop(cx: &mut Context<CompanyHomePage>) -> bool {
+    let zeron_update::InstallKind::MacApp { bundle } = zeron_update::detect_install() else {
+        return false;
+    };
+    zeron_update::relaunch_app_after_exit(&bundle);
+    cx.quit();
+    true
+}
+
 impl CompanyHomePage {
     fn render_workspace_explorer(
         &mut self,
@@ -754,11 +763,199 @@ impl CompanyHomePage {
             .into_any_element()
     }
 
+    fn render_first_run(
+        &mut self,
+        evidence: first_run::FirstRunEvidence,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use recovery::RecoveryAction;
+
+        const WORKSPACE_START: &str = "http://127.0.0.1:3050/workspace/start";
+        const DOCKER_DESKTOP: &str = "https://www.docker.com/products/docker-desktop/";
+        let theme = Theme::of(cx).clone();
+        let stage = evidence.stage();
+        let recovery = evidence
+            .issue_code
+            .as_deref()
+            .map(recovery::failure_from_issue_code)
+            .map(recovery::FirstRunFailure::card);
+        let startup_repair = matches!(
+            evidence.issue_code.as_deref(),
+            Some(
+                "docker_missing" | "installer_failed" | "api_unavailable" | "database_unavailable"
+            )
+        );
+        let step_rows = ["Company", "Identity", "Model", "Proof task", "Receipt"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, label)| {
+                let complete = index < stage.rank();
+                let current = index == stage.rank();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .py(px(8.0))
+                    .child(
+                        div()
+                            .size(px(22.0))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(if complete {
+                                theme.success
+                            } else {
+                                theme.surface_card
+                            })
+                            .text_color(if complete {
+                                theme.on_solid
+                            } else {
+                                theme.text_muted
+                            })
+                            .text_size(px(11.0))
+                            .child(if complete {
+                                "✓".to_owned()
+                            } else {
+                                (index + 1).to_string()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(if current {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if current || complete {
+                                theme.text
+                            } else {
+                                theme.text_muted
+                            })
+                            .child(label),
+                    )
+            });
+        let recovery_actions = recovery
+            .as_ref()
+            .map(|card| card.actions)
+            .unwrap_or(&[RecoveryAction::Retry]);
+        let action_buttons = recovery_actions
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, action)| {
+                div()
+                    .id(("first-run-recovery-action", index))
+                    .role(gpui::Role::Button)
+                    .aria_label(action.label())
+                    .tab_index(0)
+                    .px(px(13.0))
+                    .py(px(9.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.element_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| match action {
+                        RecoveryAction::Retry if startup_repair => {
+                            if !relaunch_installed_desktop(cx) {
+                                this.load(cx);
+                            }
+                        }
+                        RecoveryAction::RestartRuntime => {
+                            if !relaunch_installed_desktop(cx) {
+                                this.load(cx);
+                            }
+                        }
+                        RecoveryAction::Retry
+                        | RecoveryAction::RetryModelTest
+                        | RecoveryAction::RetryProof
+                        | RecoveryAction::RefreshReceipt
+                        | RecoveryAction::ContinueWaiting => this.load(cx),
+                        RecoveryAction::OpenDocker => cx.open_url(DOCKER_DESKTOP),
+                        _ => cx.open_url(WORKSPACE_START),
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                            cx.stop_propagation();
+                            match action {
+                                RecoveryAction::Retry if startup_repair => {
+                                    if !relaunch_installed_desktop(cx) {
+                                        this.load(cx);
+                                    }
+                                }
+                                RecoveryAction::RestartRuntime => {
+                                    if !relaunch_installed_desktop(cx) {
+                                        this.load(cx);
+                                    }
+                                }
+                                RecoveryAction::Retry
+                                | RecoveryAction::RetryModelTest
+                                | RecoveryAction::RetryProof
+                                | RecoveryAction::RefreshReceipt
+                                | RecoveryAction::ContinueWaiting => this.load(cx),
+                                RecoveryAction::OpenDocker => cx.open_url(DOCKER_DESKTOP),
+                                _ => cx.open_url(WORKSPACE_START),
+                            }
+                        }
+                    }))
+                    .child(action.label())
+            });
+
+        div()
+            .id("company-os-first-run")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(theme.bg)
+            .text_color(theme.text)
+            .pt(px(Theme::TITLEBAR_HEIGHT + 36.0))
+            .px(px(32.0))
+            .pb(px(40.0))
+            .child(
+                div()
+                    .max_w(px(760.0))
+                    .mx_auto()
+                    .flex()
+                    .flex_col()
+                    .gap(px(24.0))
+                    .child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.accent).child("GUIDED FIRST RUN"))
+                    .child(div().text_size(px(30.0)).line_height(px(38.0)).font_weight(gpui::FontWeight::MEDIUM).child("Create real company work, then verify its receipt."))
+                    .child(div().text_size(px(14.0)).line_height(px(21.0)).text_color(theme.text_muted).child("The guided setup opens in your browser while this desktop watches protected Company OS records. Return here at any time; progress refreshes automatically."))
+                    .when_some(evidence.company_name, |element, company_name| element.child(div().text_size(px(13.0)).text_color(theme.text_muted).child(SharedString::from(format!("Active company: {company_name}")))))
+                    .child(div().rounded(px(12.0)).border_1().border_color(theme.border).p(px(18.0)).flex().flex_col().children(step_rows))
+                    .when_some(recovery, |element, card| element.child(
+                        div().rounded(px(12.0)).bg(theme.surface_card).p(px(18.0)).flex().flex_col().gap(px(7.0))
+                            .child(div().text_size(px(15.0)).font_weight(gpui::FontWeight::SEMIBOLD).child(card.title))
+                            .child(div().text_size(px(13.0)).line_height(px(20.0)).text_color(theme.text_muted).child(card.message))
+                    ))
+                    .child(div().flex().flex_wrap().gap(px(10.0)).children(action_buttons))
+                    .child(
+                        div().id("first-run-open-guided-setup").role(gpui::Role::Button).aria_label("Open guided setup").tab_index(0)
+                            .px(px(16.0)).py(px(11.0)).rounded(px(8.0)).bg(theme.solid).text_color(theme.on_solid).cursor_pointer()
+                            .on_click(cx.listener(|_, _, _, cx| cx.open_url(WORKSPACE_START)))
+                            .on_key_down(cx.listener(|_, event: &gpui::KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                                    cx.stop_propagation();
+                                    cx.open_url(WORKSPACE_START);
+                                }
+                            }))
+                            .child("Open guided setup")
+                    ),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn render_friendly(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(first_run) = self.first_run.clone()
+            && first_run.stage() != first_run::FirstRunStage::Complete
+        {
+            return self.render_first_run(first_run, cx);
+        }
         if let Some(detail) = &self.task_detail {
             return detail.clone().into_any_element();
         }

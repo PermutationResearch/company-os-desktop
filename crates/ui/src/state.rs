@@ -394,20 +394,8 @@ impl EngineHandle {
         if !matches!(probe, Ok(Ok(_))) {
             return None;
         }
-        let token = match zeron_rpc::auth::read_token(data_dir) {
-            Ok(token) => token,
-            Err(err) => {
-                tracing::info!(
-                    %url,
-                    data_dir = %data_dir.display(),
-                    error = %err,
-                    "no rpc-token in the data dir; embedding instead of attaching"
-                );
-                return None;
-            }
-        };
         tracing::info!(%url, "engine daemon detected; connecting");
-        match zeron_rpc::auth::connect_ws_with_token(&url, &token).await {
+        match zeron_rpc::auth::connect_engine_ws(&url, data_dir).await {
             Ok(client) => match query_engine_info(&client).await {
                 Ok(engine_info) => {
                     let client = Arc::new(client);

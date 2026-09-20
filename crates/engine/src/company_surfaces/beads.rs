@@ -216,6 +216,7 @@ mod tests {
         use zeron_rpc::{RpcError, RpcService, methods};
         let rpc = super::super::CompanySurfacesRpc {
             client: Err("No company connected".into()),
+            reload_binding: false,
             connector_sign_in: Default::default(),
             agent_builder: Default::default(),
         };

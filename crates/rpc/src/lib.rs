@@ -39,14 +39,14 @@ pub use desktop_control::*;
 // device/telemetry units land their types without touching this file again.
 #[allow(unused_imports)]
 pub use device::*;
-#[allow(unused_imports)]
-pub use telemetry::*;
 pub use device_room::{
     DeviceFrameHeader, DeviceLink, HostRelay, HostRelayConfig, LinkCache, LinkCacheConfig,
     NudgeHandler, StaticToken, TokenSource, decode_device_frame, device_room_ws_url,
     encode_device_frame,
 };
 pub use server::{serve_connection, serve_ws_listener, serve_ws_listener_with_token};
+#[allow(unused_imports)]
+pub use telemetry::*;
 
 /// RPC method names — single source of truth for both ends.
 /// Full surface: docs/research/feature-inventory.md §2.
@@ -84,6 +84,10 @@ pub mod methods {
     pub const REPORT_COMPANY_EXTENSION_CRASH: &str = "ReportCompanyExtensionCrash";
     /// Read the Company OS ledger projection used by the native home.
     pub const READ_COMPANY_HOME: &str = "ReadCompanyHome";
+    /// Read the secret-free, server-evidenced guided first-run projection.
+    /// The engine resolves the protected active-company binding on every call
+    /// so browser onboarding completed after app launch is visible immediately.
+    pub const READ_COMPANY_FIRST_RUN: &str = "ReadCompanyFirstRun";
     /// Read current priorities from the host-configured repository's Beads ledger.
     pub const READ_REPOSITORY_BEADS: &str = "ReadRepositoryBeads";
     /// Read only the configured company's verified identity. Company settings,
@@ -369,6 +373,24 @@ pub mod methods {
 pub struct CompanyIdentity {
     pub company_id: String,
     pub display_name: String,
+}
+
+pub const COMPANY_FIRST_RUN_SCHEMA: &str = "company-os.desktop-first-run.v1";
+
+/// Sanitized first-run evidence. Progress is derived from Company OS records,
+/// never renderer-local checkboxes, and no credential crosses this boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyFirstRunProjection {
+    pub schema: String,
+    pub company_id: Option<String>,
+    pub company_name: Option<String>,
+    pub principal_active: bool,
+    pub model_ready: bool,
+    pub proof_run_id: Option<String>,
+    pub receipt_id: Option<String>,
+    /// Stable recovery category; raw HTTP bodies and secrets are excluded.
+    pub issue_code: Option<String>,
 }
 
 /// Bounded read-only repository work, independent of Company OS task imports.

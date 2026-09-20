@@ -411,13 +411,17 @@ mod tests {
     }
 
     #[test]
-    fn curl_installer_always_starts_the_local_capable_service() {
+    fn curl_installer_delegates_service_install_to_the_verified_binary() {
         let installer = include_str!("../../../edge/src/install.sh");
         assert!(!installer.contains("session.json"));
-        assert!(installer.contains("StartLimitIntervalSec=60\n"));
-        assert!(installer.contains("StartLimitBurst=5\n"));
-        assert!(installer.contains("systemctl --user enable zeron"));
-        assert!(installer.contains("systemctl --user restart zeron"));
+        assert!(installer.contains("daemon install --if-changed"));
+        assert!(installer.contains("daemon install"));
+        assert!(
+            !installer.contains("[Unit]")
+                && !installer.contains("ExecStart=")
+                && !installer.contains("systemctl --user enable"),
+            "the installer must not duplicate unsigned service-manager policy"
+        );
     }
 
     #[test]

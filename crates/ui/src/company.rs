@@ -356,6 +356,7 @@ pub struct CompanyHomePage {
     home: Option<CompanyHomeProjection>,
     roster: Option<CompanyAgentsProjection>,
     company_name: Option<SharedString>,
+    first_run: Option<first_run::FirstRunEvidence>,
     loading: bool,
     work_goal: Option<String>,
     work_attention_only: bool,
@@ -514,6 +515,7 @@ impl CompanyHomePage {
             home: None,
             roster: None,
             company_name: None,
+            first_run: None,
             loading: false,
             work_goal: None,
             work_attention_only: false,
@@ -580,7 +582,8 @@ impl CompanyHomePage {
         self.loading = true;
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let client = engine.client();
-            let (home, memory, pulse, roster, identity) = futures::join!(
+            let (first_run, home, memory, pulse, roster, identity) = futures::join!(
+                client.call(methods::READ_COMPANY_FIRST_RUN, serde_json::json!({})),
                 client.call(methods::READ_COMPANY_HOME, serde_json::json!({})),
                 client.call(methods::READ_MEMORY_HEALTH, serde_json::json!({})),
                 client.call(methods::READ_COMPANY_PULSE, serde_json::json!({})),
@@ -590,6 +593,11 @@ impl CompanyHomePage {
             this.update(cx, |page, cx| {
                 page.loading = false;
                 let mut unavailable = Vec::new();
+                match first_run.and_then(|value| serde_json::from_value::<first_run::FirstRunEvidence>(value)
+                    .map_err(|error| zeron_rpc::RpcError::Failed(error.to_string()))) {
+                    Ok(first_run) => page.first_run = Some(first_run),
+                    Err(_) => unavailable.push("guided setup"),
+                }
                 match home.and_then(|v| serde_json::from_value::<CompanyHomeProjection>(v)
                     .map_err(|e| zeron_rpc::RpcError::Failed(e.to_string()))) {
                     Ok(home) => page.home = Some(home),
@@ -1394,12 +1402,14 @@ mod agent_capabilities;
 mod agent_settings;
 mod agent_work;
 mod beads;
+mod first_run;
 mod lessons;
 mod overview;
 #[cfg(test)]
 mod presentation_tests;
 mod profile;
 mod queue;
+mod recovery;
 mod reporting;
 mod traces;
 pub(crate) use agent_work::AgentWorkEvent;

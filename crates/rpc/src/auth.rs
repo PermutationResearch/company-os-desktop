@@ -91,6 +91,23 @@ pub fn read_token(data_dir: &Path) -> io::Result<String> {
     Ok(token.to_string())
 }
 
+/// Dial the engine that owns `data_dir` with its current per-start token.
+///
+/// This is the production client seam for local engine IPC. Keeping the file
+/// read and authenticated handshake together prevents a new CLI or viewport
+/// from accidentally falling back to the token-less generic WebSocket dialer.
+pub async fn connect_engine_ws(
+    url: &str,
+    data_dir: &Path,
+) -> Result<crate::RpcClient, crate::RpcError> {
+    let token = read_token(data_dir).map_err(|error| {
+        crate::RpcError::Transport(format!(
+            "rpc-token unavailable in the engine data directory: {error}"
+        ))
+    })?;
+    connect_ws_with_token(url, &token).await
+}
+
 /// A token that exists only in this process, for a listener nobody was handed
 /// a file for: every dial is refused, which is the fail-closed shape of the
 /// token-less [`crate::serve_ws_listener`].
@@ -198,7 +215,10 @@ mod tests {
         let url = format!("ws://127.0.0.1:{port}");
 
         // The public dialer surfaces the exact contract string.
-        let err = connect_ws(&url).await.err().expect("token-less dial must fail");
+        let err = connect_ws(&url)
+            .await
+            .err()
+            .expect("token-less dial must fail");
         assert_eq!(
             err.to_string(),
             "transport: rpc: unauthenticated local client",
@@ -225,7 +245,10 @@ mod tests {
             .await
             .err()
             .expect("wrong token must fail");
-        assert_eq!(err.to_string(), "transport: rpc: unauthenticated local client");
+        assert_eq!(
+            err.to_string(),
+            "transport: rpc: unauthenticated local client"
+        );
     }
 
     #[tokio::test]
@@ -237,13 +260,48 @@ mod tests {
 
         // A CLI verb reads the file the engine wrote, never the in-memory value.
         let token = read_token(dir.path()).unwrap();
-        assert_eq!(token, expected, "read_token must return what write_token wrote");
+        assert_eq!(
+            token, expected,
+            "read_token must return what write_token wrote"
+        );
 
         let client = connect_ws_with_token(&format!("ws://127.0.0.1:{port}"), &token)
             .await
             .expect("dial with the file's token must succeed");
-        let echoed = client.call("Echo", serde_json::json!("hello")).await.unwrap();
+        let echoed = client
+            .call("Echo", serde_json::json!("hello"))
+            .await
+            .unwrap();
         assert_eq!(echoed, serde_json::json!("hello"));
+    }
+
+    #[tokio::test]
+    async fn engine_client_reads_current_data_dir_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let written = write_token(dir.path()).unwrap();
+        let port = serve(written.into_shared()).await;
+        let url = format!("ws://127.0.0.1:{port}");
+
+        let client = connect_engine_ws(&url, dir.path())
+            .await
+            .expect("the engine client must authenticate from the data-dir token");
+        let echoed = client
+            .call("Echo", serde_json::json!("current"))
+            .await
+            .unwrap();
+        assert_eq!(echoed, serde_json::json!("current"));
+
+        let missing = tempfile::tempdir().unwrap();
+        let error = connect_engine_ws(&url, missing.path())
+            .await
+            .err()
+            .expect("a client without the engine data-dir token must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("rpc-token unavailable in the engine data directory"),
+            "missing token error must identify the recoverable local cause: {error}"
+        );
     }
 
     #[tokio::test]
@@ -292,7 +350,11 @@ mod tests {
 
         // A second engine start rewrites the file with a different value…
         let second = write_token(dir.path()).unwrap();
-        assert_ne!(first.as_str(), second.as_str(), "each engine start must rotate");
+        assert_ne!(
+            first.as_str(),
+            second.as_str(),
+            "each engine start must rotate"
+        );
         assert_eq!(read_token(dir.path()).unwrap(), second.as_str());
         #[cfg(unix)]
         {
@@ -309,7 +371,10 @@ mod tests {
             .await
             .err()
             .expect("a token from the previous engine start must be refused");
-        assert_eq!(err.to_string(), "transport: rpc: unauthenticated local client");
+        assert_eq!(
+            err.to_string(),
+            "transport: rpc: unauthenticated local client"
+        );
         connect_ws_with_token(&url, &read_token(dir.path()).unwrap())
             .await
             .expect("the current file's token must be accepted");
@@ -324,12 +389,18 @@ mod tests {
         tokio::spawn(serve_ws_listener(listener, Arc::new(Echo)));
         let url = format!("ws://127.0.0.1:{port}");
         let err = connect_ws(&url).await.err().expect("must be refused");
-        assert_eq!(err.to_string(), "transport: rpc: unauthenticated local client");
+        assert_eq!(
+            err.to_string(),
+            "transport: rpc: unauthenticated local client"
+        );
         let err = connect_ws_with_token(&url, &"a".repeat(64))
             .await
             .err()
             .expect("must be refused");
-        assert_eq!(err.to_string(), "transport: rpc: unauthenticated local client");
+        assert_eq!(
+            err.to_string(),
+            "transport: rpc: unauthenticated local client"
+        );
     }
 
     #[tokio::test]

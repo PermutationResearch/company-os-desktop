@@ -17,22 +17,33 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+HSMII_ROOT="${HSMII_ROOT:-$ROOT/../..}"
 command -v cargo >/dev/null 2>&1 || PATH="$HOME/.cargo/bin:$PATH"
 VERSION="$(grep -m1 '^version' "$ROOT/Cargo.toml" | sed 's/.*"\(.*\)".*/\1/')"
-ARCH="$(uname -m)" # arm64 on Apple silicon runners
-TARGET_DIR="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+ARCH="arm64"
+RUST_TARGET="aarch64-apple-darwin"
+SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$HSMII_ROOT" show -s --format=%ct HEAD)}"
+[[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]] || { echo "package-macos: SOURCE_DATE_EPOCH must be an integer" >&2; exit 2; }
+export SOURCE_DATE_EPOCH ZERO_AR_DATE=1 COPYFILE_DISABLE=1 LC_ALL=C TZ=UTC
+TARGET_DIR="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 OUT_DIR="$TARGET_DIR/package"
 APP="$OUT_DIR/Company OS.app"
 DMG="$OUT_DIR/company-os-desktop-$VERSION-macos-$ARCH.dmg"
 APP_TARBALL="$OUT_DIR/company-os-desktop-$VERSION-macos-$ARCH-app.tar.gz"
 
 cd "$ROOT"
-cargo build --release -p company-os-desktop
+cargo build --locked --release --target "$RUST_TARGET" -p company-os-desktop
 
 rm -rf "$APP" "$DMG" "$APP_TARBALL"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-install -m 755 "$TARGET_DIR/release/company-os-desktop" "$APP/Contents/MacOS/company-os-desktop"
-printf '%s\n' "$ROOT/../.." >"$APP/Contents/Resources/hsmii-home"
+install -m 755 "$TARGET_DIR/$RUST_TARGET/release/company-os-desktop" "$APP/Contents/MacOS/company-os-desktop"
+STACK_RESOURCES="$APP/Contents/Resources/company-os-stack"
+mkdir -p "$STACK_RESOURCES"
+install -m 755 "$HSMII_ROOT/install.sh" "$STACK_RESOURCES/install.sh"
+install -m 644 "$HSMII_ROOT/docker-compose.company-os.yml" \
+  "$STACK_RESOURCES/docker-compose.company-os.yml"
+install -m 644 "$HSMII_ROOT/docker-compose.credential-gateway.yml" \
+  "$STACK_RESOURCES/docker-compose.credential-gateway.yml"
 "$ROOT/scripts/fetch-rtk.sh" \
   "$APP/Contents/Resources/bin/rtk" \
   "$APP/Contents/Resources/licenses/rtk/LICENSE"
@@ -49,18 +60,12 @@ plutil -lint "$APP/Contents/Info.plist" >/dev/null
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")" == "com.hsmii.companyos.desktop" ]] \
   || { echo "package-macos: CFBundleIdentifier is not com.hsmii.companyos.desktop after the merge" >&2; exit 1; }
 
-# Icon: iconset from the pre-masked macOS icon (squircle + margins + shadow
-# baked into dist/macos/icon-1024.png — sips can't alpha-mask, so the mask is
-# applied ahead of time; dist/zeron.png stays the full-bleed shared artwork).
-ICONSET="$OUT_DIR/company-os.iconset"
-rm -rf "$ICONSET" && mkdir -p "$ICONSET"
-for size in 16 32 128 256 512; do
-  sips -z "$size" "$size" "$ROOT/dist/macos/icon-1024.png" --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
-  retina=$((size * 2))
-  sips -z "$retina" "$retina" "$ROOT/dist/macos/icon-1024.png" --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
-done
-iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/company-os.icns"
-rm -rf "$ICONSET"
+# Build the icon from the pre-masked macOS artwork. macOS 26's iconutil encoder
+# rejects even iconsets decoded from Apple's own ICNS files, so the deterministic
+# builder writes the standard PNG-backed ICNS chunks directly.
+node "$ROOT/scripts/build-icns.mjs" \
+  "$ROOT/dist/macos/icon-1024.png" \
+  "$APP/Contents/Resources/company-os.icns"
 
 if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
   # Hardened runtime + secure timestamp are both notarization requirements.
@@ -100,8 +105,12 @@ if $NOTARIZE; then
   xcrun stapler staple "$APP"
 fi
 
-# The auto-updater artifact.
-tar -czf "$APP_TARBALL" -C "$OUT_DIR" "Company OS.app"
+# The auto-updater artifact. Archive metadata and gzip headers are normalized;
+# the signed/stapled app bytes remain untouched.
+python3 "$ROOT/scripts/build-reproducible-app-tar.py" \
+  --source "$APP" \
+  --output "$APP_TARBALL" \
+  --epoch "$SOURCE_DATE_EPOCH"
 echo "packaged: $APP_TARBALL"
 
 # The dmg presents the classic drag-into-Applications layout over the

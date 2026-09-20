@@ -26,7 +26,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use zeron_harness::company_auth::CompanyOsBinding;
-use zeron_rpc::{RpcError, RpcReply, RpcService, methods};
+use zeron_rpc::{
+    COMPANY_FIRST_RUN_SCHEMA, CompanyFirstRunProjection, RpcError, RpcReply, RpcService, methods,
+};
 
 mod agent_adaptation;
 mod agent_builder;
@@ -42,6 +44,7 @@ mod connector_sign_in_tests;
 mod executor_connect_tests;
 
 const PRINCIPAL_TOKEN_HEADER: &str = "x-hsm-principal-token";
+const COMPANY_OS_STARTUP_ISSUE_ENV: &str = "COMPANY_OS_DESKTOP_STARTUP_ISSUE_CODE";
 
 #[derive(Clone)]
 pub struct CompanySurfacesConfig {
@@ -87,6 +90,61 @@ fn env_value(name: &str) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+fn first_run_issue_code(error: &str) -> &'static str {
+    let error = error.to_ascii_lowercase();
+    if error.contains("http 401") || error.contains("http 403") || error.contains("access") {
+        "access_refused"
+    } else if error.contains("http 503") || error.contains("database") {
+        "database_unavailable"
+    } else if error.contains("invalid") || error.contains("different company") {
+        "response_invalid"
+    } else {
+        "api_unavailable"
+    }
+}
+
+fn startup_issue_code() -> Option<String> {
+    let code = env_value(COMPANY_OS_STARTUP_ISSUE_ENV)?;
+    matches!(
+        code.as_str(),
+        "docker_missing" | "installer_failed" | "api_unavailable" | "database_unavailable"
+    )
+    .then_some(code)
+}
+
+fn apply_setup_readiness(projection: &mut CompanyFirstRunProjection, readiness: &Value) {
+    let Some(checks) = readiness.get("checks").and_then(Value::as_array) else {
+        projection.issue_code = Some("response_invalid".into());
+        return;
+    };
+    let check = |id: &str| {
+        checks
+            .iter()
+            .find(|value| value.get("id").and_then(Value::as_str) == Some(id))
+    };
+    projection.model_ready = check("model")
+        .and_then(|value| value.get("status"))
+        .and_then(Value::as_str)
+        == Some("ready");
+    if let Some(worker) = check("worker")
+        && worker.get("status").and_then(Value::as_str) == Some("ready")
+        && let Some(run_id) = worker
+            .get("evidence")
+            .and_then(|value| value.get("run_id"))
+            .and_then(Value::as_str)
+            .map(sanitize_public_text)
+            .filter(|value| !value.is_empty())
+    {
+        projection.proof_run_id = Some(run_id.clone());
+        projection.receipt_id = Some(format!("run:{run_id}"));
+    }
+    if !projection.model_ready {
+        projection.issue_code = Some("model_not_ready".into());
+    } else if projection.proof_run_id.is_none() {
+        projection.issue_code = Some("proof_not_ready".into());
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -528,6 +586,40 @@ impl CompanySurfacesClient {
         } else {
             request
         }
+    }
+
+    async fn first_run_projection(&self) -> CompanyFirstRunProjection {
+        let mut projection = CompanyFirstRunProjection {
+            schema: COMPANY_FIRST_RUN_SCHEMA.to_owned(),
+            company_id: Some(self.config.company_id.clone()),
+            company_name: None,
+            principal_active: self.config.principal_token.is_some(),
+            model_ready: false,
+            proof_run_id: None,
+            receipt_id: None,
+            issue_code: None,
+        };
+        if let Some(issue_code) = startup_issue_code() {
+            projection.issue_code = Some(issue_code);
+            return projection;
+        }
+        if !projection.principal_active {
+            projection.issue_code = Some("principal_required".into());
+            return projection;
+        }
+
+        match self.read_company_identity().await {
+            Ok(identity) => projection.company_name = Some(identity.display_name),
+            Err(error) => {
+                projection.issue_code = Some(first_run_issue_code(&error).into());
+                return projection;
+            }
+        }
+        match self.get("setup-readiness").await {
+            Ok(readiness) => apply_setup_readiness(&mut projection, &readiness),
+            Err(error) => projection.issue_code = Some(first_run_issue_code(&error).into()),
+        }
+        projection
     }
 
     async fn get(&self, suffix: &str) -> Result<Value, String> {
@@ -3276,6 +3368,7 @@ fn workflow_watch_stream(
 
 pub struct CompanySurfacesRpc {
     client: Result<CompanySurfacesClient, String>,
+    reload_binding: bool,
     connector_sign_in: connector_sign_in::ConnectorSignIn,
     agent_builder: agent_builder::AgentBuilder,
 }
@@ -3284,6 +3377,7 @@ impl CompanySurfacesRpc {
     pub fn from_env() -> Self {
         Self {
             client: CompanySurfacesConfig::from_env().map(CompanySurfacesClient::new),
+            reload_binding: true,
             connector_sign_in: Default::default(),
             agent_builder: Default::default(),
         }
@@ -3292,8 +3386,17 @@ impl CompanySurfacesRpc {
     pub fn new(config: CompanySurfacesConfig) -> Self {
         Self {
             client: Ok(CompanySurfacesClient::new(config)),
+            reload_binding: false,
             connector_sign_in: Default::default(),
             agent_builder: Default::default(),
+        }
+    }
+
+    fn resolved_client(&self) -> Result<CompanySurfacesClient, String> {
+        if self.reload_binding {
+            CompanySurfacesConfig::from_env().map(CompanySurfacesClient::new)
+        } else {
+            self.client.clone()
         }
     }
 
@@ -3301,6 +3404,7 @@ impl CompanySurfacesRpc {
         matches!(
             method,
             methods::READ_COMPANY_HOME
+                | methods::READ_COMPANY_FIRST_RUN
                 | methods::READ_REPOSITORY_BEADS
                 | methods::READ_COMPANY_IDENTITY
                 | methods::READ_COMPANY_TASK_DETAIL
@@ -3375,10 +3479,28 @@ impl RpcService for CompanySurfacesRpc {
                     .map_err(RpcError::Failed)?,
             );
         }
-        let client = self
-            .client
-            .as_ref()
-            .map_err(|error| RpcError::Failed(error.clone()))?;
+        if method == methods::READ_COMPANY_FIRST_RUN {
+            if !params.as_object().is_some_and(|object| object.is_empty()) {
+                return Err(RpcError::BadParams(
+                    "Guided first run does not accept a company override".into(),
+                ));
+            }
+            let projection = match self.resolved_client() {
+                Ok(client) => client.first_run_projection().await,
+                Err(_) => CompanyFirstRunProjection {
+                    schema: COMPANY_FIRST_RUN_SCHEMA.to_owned(),
+                    company_id: None,
+                    company_name: None,
+                    principal_active: false,
+                    model_ready: false,
+                    proof_run_id: None,
+                    receipt_id: None,
+                    issue_code: startup_issue_code().or_else(|| Some("company_required".into())),
+                },
+            };
+            return RpcReply::value(&projection);
+        }
+        let client = self.resolved_client().map_err(RpcError::Failed)?;
         match method {
             methods::READ_COMPANY_IDENTITY => {
                 if !params.as_object().is_some_and(|object| object.is_empty()) {
@@ -3586,7 +3708,7 @@ impl RpcService for CompanySurfacesRpc {
             | methods::APPLY_COMPANY_AGENT_BUILDER => RpcReply::value(
                 &self
                     .agent_builder
-                    .handle(client, method, params)
+                    .handle(&client, method, params)
                     .await
                     .map_err(|message| RpcError::Failed(format!("Agent builder: {message}")))?,
             ),
@@ -3600,7 +3722,7 @@ impl RpcService for CompanySurfacesRpc {
                     ));
                 }
                 RpcReply::value(
-                    &desktop_control::read(client)
+                    &desktop_control::read(&client)
                         .await
                         .map_err(RpcError::Failed)?,
                 )
@@ -3624,7 +3746,7 @@ impl RpcService for CompanySurfacesRpc {
                 RpcReply::value(
                     &self
                         .connector_sign_in
-                        .setup(client, params)
+                        .setup(&client, params)
                         .await
                         .map_err(RpcError::Failed)?,
                 )
@@ -3635,7 +3757,7 @@ impl RpcService for CompanySurfacesRpc {
                 RpcReply::value(
                     &self
                         .connector_sign_in
-                        .start(client, params)
+                        .start(&client, params)
                         .await
                         .map_err(RpcError::Failed)?,
                 )
@@ -3646,7 +3768,7 @@ impl RpcService for CompanySurfacesRpc {
                 RpcReply::value(
                     &self
                         .connector_sign_in
-                        .read(client, params)
+                        .read(&client, params)
                         .await
                         .map_err(RpcError::Failed)?,
                 )
@@ -3657,7 +3779,7 @@ impl RpcService for CompanySurfacesRpc {
                 RpcReply::value(
                     &self
                         .connector_sign_in
-                        .cancel(client, params)
+                        .cancel(&client, params)
                         .await
                         .map_err(RpcError::Failed)?,
                 )
@@ -3864,6 +3986,68 @@ mod tests {
             api_bearer_token: None,
             principal_token: None,
         })
+    }
+
+    #[test]
+    fn first_run_projection_requires_fresh_model_and_worker_evidence() {
+        let mut projection = CompanyFirstRunProjection {
+            schema: COMPANY_FIRST_RUN_SCHEMA.into(),
+            company_id: Some("00000000-0000-0000-0000-000000000001".into()),
+            company_name: Some("Acme".into()),
+            principal_active: true,
+            model_ready: false,
+            proof_run_id: None,
+            receipt_id: None,
+            issue_code: None,
+        };
+        apply_setup_readiness(
+            &mut projection,
+            &serde_json::json!({
+                "checks": [
+                    {"id":"model","status":"ready","evidence":{"provider":"openrouter"}},
+                    {"id":"worker","status":"ready","evidence":{"run_id":"51d2e9a5-6f5c-4ddc-8c67-8f0be3454431"}}
+                ]
+            }),
+        );
+
+        assert!(projection.model_ready);
+        assert_eq!(
+            projection.proof_run_id.as_deref(),
+            Some("51d2e9a5-6f5c-4ddc-8c67-8f0be3454431")
+        );
+        assert_eq!(
+            projection.receipt_id.as_deref(),
+            Some("run:51d2e9a5-6f5c-4ddc-8c67-8f0be3454431")
+        );
+        assert_eq!(projection.issue_code, None);
+    }
+
+    #[test]
+    fn first_run_projection_never_treats_failed_worker_as_receipt() {
+        let mut projection = CompanyFirstRunProjection {
+            schema: COMPANY_FIRST_RUN_SCHEMA.into(),
+            company_id: Some("00000000-0000-0000-0000-000000000001".into()),
+            company_name: Some("Acme".into()),
+            principal_active: true,
+            model_ready: false,
+            proof_run_id: None,
+            receipt_id: None,
+            issue_code: None,
+        };
+        apply_setup_readiness(
+            &mut projection,
+            &serde_json::json!({
+                "checks": [
+                    {"id":"model","status":"ready","evidence":{}},
+                    {"id":"worker","status":"failed","evidence":{"run_id":"51d2e9a5-6f5c-4ddc-8c67-8f0be3454431"}}
+                ]
+            }),
+        );
+
+        assert!(projection.model_ready);
+        assert_eq!(projection.proof_run_id, None);
+        assert_eq!(projection.receipt_id, None);
+        assert_eq!(projection.issue_code.as_deref(), Some("proof_not_ready"));
     }
 
     #[test]

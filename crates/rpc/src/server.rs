@@ -142,9 +142,7 @@ pub(crate) const FIRST_FRAME_DEADLINE: Duration = Duration::from_secs(5);
 /// clients calls [`serve_ws_listener_with_token`] with the token it wrote
 /// through [`auth::write_token`].
 pub async fn serve_ws_listener(listener: TcpListener, service: Arc<dyn RpcService>) {
-    tracing::warn!(
-        "rpc: serving the IPC port without a token file; every dial will be refused"
-    );
+    tracing::warn!("rpc: serving the IPC port without a token file; every dial will be refused");
     serve_ws_listener_with_token(listener, service, auth::unshared()).await
 }
 
@@ -218,7 +216,9 @@ async fn serve_ws_socket(
         }
         let presented = req.headers().get(auth::HEADER).map(|v| v.as_bytes());
         let authenticated = {
-            let current = token.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let current = token
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             presented.is_some_and(|value| auth::token_matches(value, current.as_bytes()))
         };
         if !authenticated {

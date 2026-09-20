@@ -3,6 +3,7 @@
 //! authority; no customer launch mode enables direct provider execution.
 
 mod auth_cli;
+mod company_os_supervisor;
 mod computer_control_cli;
 mod daemon;
 mod update_cli;
@@ -173,7 +174,8 @@ fn main() -> anyhow::Result<()> {
         }
         Some(Command::Sync) => {
             let runtime = tokio::runtime::Runtime::new()?;
-            runtime.block_on(sync_cli(engine_config_from_env().ipc_port))
+            let config = engine_config_from_env();
+            runtime.block_on(sync_cli(config.ipc_port, &config.data_dir))
         }
         Some(Command::Update { check }) => {
             let runtime = tokio::runtime::Runtime::new()?;
@@ -188,19 +190,34 @@ fn main() -> anyhow::Result<()> {
             DaemonCommand::Status => daemon::status(),
         },
         None => {
+            let mut startup_issue = None;
             let company_os_stack = match CompanyOsStack::start() {
                 Ok(stack) => stack.map(std::sync::Arc::new),
-                Err(message) => {
-                    notify_user("Company OS could not start", &message);
-                    anyhow::bail!(message);
+                Err(failure) => {
+                    tracing::error!(message = %failure.message, "Company OS could not start; opening recovery UI");
+                    startup_issue = failure.snapshot.issue_code;
+                    None
                 }
             };
             if let Some(stack) = company_os_stack.as_ref() {
                 if let Err(error) = stack.wait_for_readiness() {
-                    let message =
-                        format!("{error}\n\nLog: {}", company_os_stack_log_path().display());
-                    notify_user("Company OS did not become ready", &message);
-                    return Err(error.into());
+                    tracing::error!(%error, log = %company_os_stack_log_path().display(), "Company OS did not become ready; opening recovery UI");
+                    let snapshot = if error.kind() == std::io::ErrorKind::TimedOut {
+                        company_os_supervisor::SupervisorSnapshot::health_timeout(
+                            stack.mode.ownership(),
+                        )
+                    } else if stack.mode == CompanyOsStackMode::SourceLauncher {
+                        company_os_supervisor::SupervisorSnapshot::launcher_exited()
+                    } else {
+                        company_os_supervisor::SupervisorSnapshot::installer_failed()
+                    };
+                    startup_issue = snapshot.issue_code;
+                }
+            }
+            if let Some(issue_code) = startup_issue {
+                // SAFETY: this is still single-threaded, before GPUI/tokio is started.
+                unsafe {
+                    std::env::set_var(COMPANY_OS_STARTUP_ISSUE_ENV, issue_code);
                 }
             }
             let company_os_quit_hook = company_os_stack.as_ref().map(|stack| {
@@ -280,6 +297,7 @@ fn harness_from_selection(selected: Option<&str>) -> zeron_engine::HarnessId {
 }
 
 const COMPANY_OS_AUTOSTART_ENV: &str = "COMPANY_OS_DESKTOP_AUTOSTART";
+const COMPANY_OS_STARTUP_ISSUE_ENV: &str = "COMPANY_OS_DESKTOP_STARTUP_ISSUE_CODE";
 const COMPANY_OS_LAUNCHER: &str = "scripts/company-os";
 const COMPANY_OS_ALLOW_DEGRADED_ENV: &str = "HSM_COMPANY_OS_ALLOW_DEGRADED";
 const COMPANY_OS_AUTO_MIGRATE_ENV: &str = "HSM_COMPANY_OS_AUTO_MIGRATE";
@@ -293,6 +311,7 @@ const COMPANY_OS_RTK_RECALL_DB_ENV: &str = "HSM_RTK_RECALL_DB";
 const COMPANY_OS_INSTALLER_URL_ENV: &str = "COMPANY_OS_INSTALLER_URL";
 const COMPANY_OS_INSTALLER_URL: &str =
     "https://raw.githubusercontent.com/HSM-II/company-os-install/main/install.sh";
+const COMPANY_OS_BUNDLED_STACK_DIR: &str = "company-os-stack";
 /// Where the installer keeps the Docker stack (its own `--dir` default).
 const COMPANY_OS_INSTALL_DIR_ENV: &str = "COMPANY_OS_INSTALL_DIR";
 /// Finder-launched apps inherit a minimal PATH; Docker lives in one of these.
@@ -329,7 +348,7 @@ struct CompanyOsStack {
 impl CompanyOsStack {
     /// `Ok(None)` when autostart is disabled; `Err(message)` when the machine
     /// cannot run Company OS at all (the message is shown to the person).
-    fn start() -> Result<Option<Self>, String> {
+    fn start() -> Result<Option<Self>, company_os_supervisor::SupervisorFailure> {
         // Readiness probes may target an already-running managed API even
         // when this desktop instance is configured not to own autostart.
         seed_company_os_runtime_target();
@@ -400,18 +419,19 @@ impl CompanyOsStack {
     /// README does — the published installer over Docker — and supervise it
     /// until the API is healthy. Re-running the installer is its documented
     /// update path, so this also upgrades an existing install.
-    fn start_installer() -> Result<Self, String> {
+    fn start_installer() -> Result<Self, company_os_supervisor::SupervisorFailure> {
         let Some(docker) = docker_binary(std::env::var_os("PATH").as_deref()) else {
-            return Err(
+            return Err(company_os_supervisor::SupervisorFailure::docker_missing(
                 "Company OS runs its runtime in Docker, and Docker was not found on this Mac.\n\n\
                  Install Docker Desktop from https://docs.docker.com/get-docker/, open it \
                  once so it finishes its own setup, then open Company OS again."
                     .to_owned(),
-            );
+            ));
         };
         let install_dir = company_os_install_dir();
         let data_dir = dirs_data_dir();
-        let installer = fetch_company_os_installer(&data_dir)?;
+        let installer = resolve_company_os_installer(&data_dir)
+            .map_err(company_os_supervisor::SupervisorFailure::installer)?;
         let telemetry = telemetry_choice(&data_dir);
         let log_path = company_os_stack_log_path();
         let (stdout, stderr) = launcher_stdio(&log_path);
@@ -438,9 +458,11 @@ impl CompanyOsStack {
                     mode: CompanyOsStackMode::Installer,
                 })
             }
-            Err(error) => Err(format!(
-                "could not run the Company OS installer {}: {error}",
-                installer.display()
+            Err(error) => Err(company_os_supervisor::SupervisorFailure::installer(
+                format!(
+                    "could not run the Company OS installer {}: {error}",
+                    installer.display()
+                ),
             )),
         }
     }
@@ -554,6 +576,14 @@ impl CompanyOsStackMode {
             Self::Attached => "Company OS API",
             Self::SourceLauncher => "Company OS launcher",
             Self::Installer => "Company OS installer",
+        }
+    }
+
+    fn ownership(self) -> company_os_supervisor::RuntimeOwnership {
+        match self {
+            Self::Attached => company_os_supervisor::RuntimeOwnership::Attached,
+            Self::SourceLauncher => company_os_supervisor::RuntimeOwnership::SourceLauncher,
+            Self::Installer => company_os_supervisor::RuntimeOwnership::PackagedService,
         }
     }
 }
@@ -757,8 +787,55 @@ fn ask_telemetry_consent() -> Option<TelemetryChoice> {
     None
 }
 
+/// Prefer the stack installer inside the signed application bundle. An
+/// explicit URL remains a development/managed override; a source build with
+/// no bundle falls back to the published installer.
+fn resolve_company_os_installer(data_dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    if std::env::var(COMPANY_OS_INSTALLER_URL_ENV)
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return fetch_company_os_installer(data_dir);
+    }
+    if let Ok(executable) = std::env::current_exe() {
+        let resources = executable
+            .parent()
+            .and_then(std::path::Path::parent)
+            .map(|contents| {
+                contents
+                    .join("Resources")
+                    .join(COMPANY_OS_BUNDLED_STACK_DIR)
+            });
+        if let Some(resources) = resources {
+            if let Some(installer) = bundled_company_os_installer_for(&executable) {
+                tracing::info!(installer = %installer.display(), "using the signed bundled Company OS installer");
+                return Ok(installer);
+            }
+            if resources.exists() {
+                return Err(format!(
+                    "the signed Company OS bundle is incomplete: {} is missing install.sh or docker-compose.company-os.yml. Reinstall Company OS from the verified disk image.",
+                    resources.display()
+                ));
+            }
+        }
+    }
+    fetch_company_os_installer(data_dir)
+}
+
+fn bundled_company_os_installer_for(executable: &std::path::Path) -> Option<std::path::PathBuf> {
+    let resources = executable
+        .parent()?
+        .parent()?
+        .join("Resources")
+        .join(COMPANY_OS_BUNDLED_STACK_DIR);
+    let installer = resources.join("install.sh");
+    let compose = resources.join("docker-compose.company-os.yml");
+    (installer.is_file() && compose.is_file()).then_some(installer)
+}
+
 /// Download the published installer into the data directory (atomic rename),
-/// falling back to the previously downloaded copy when offline.
+/// falling back to the previously downloaded copy when offline. This path is
+/// for source builds or an explicit managed override, not packaged releases.
 fn fetch_company_os_installer(data_dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
     let url = std::env::var(COMPANY_OS_INSTALLER_URL_ENV)
         .ok()
@@ -802,35 +879,6 @@ fn fetch_company_os_installer(data_dir: &std::path::Path) -> Result<std::path::P
         }
     }
     Ok(target)
-}
-
-/// Put a failure in front of the person. A Finder-launched app has no
-/// terminal, so a log line alone reads as "the app did nothing".
-fn notify_user(title: &str, message: &str) {
-    tracing::error!(title, message, "Company OS desktop failure");
-    #[cfg(target_os = "macos")]
-    {
-        let escape = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "display dialog \"{}\" with title \"{}\" buttons {{\"OK\"}} default button 1 with icon stop",
-            escape(message),
-            escape(title)
-        );
-        let _ = std::process::Command::new("/usr/bin/osascript")
-            .arg("-e")
-            .arg(script)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = std::process::Command::new("zenity")
-            .args(["--error", "--title", title, "--text", message])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
 }
 
 fn company_os_allow_degraded_value(existing: Option<std::ffi::OsString>) -> std::ffi::OsString {
@@ -1082,14 +1130,17 @@ fn dirs_data_dir() -> std::path::PathBuf {
 /// `zeron sync`: dial the running engine's IPC and print per-room sync state.
 /// The introspection surface every 2026-08 incident was missing — "is this
 /// device's workspace room actually receiving?" as a one-liner.
-async fn sync_cli(ipc_port: u16) -> anyhow::Result<()> {
-    let client = zeron_rpc::connect_ws(&format!("ws://127.0.0.1:{ipc_port}"))
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no engine listening on 127.0.0.1:{ipc_port} ({e}) — is Company OS Desktop running?"
-            )
-        })?;
+async fn sync_cli(ipc_port: u16, data_dir: &std::path::Path) -> anyhow::Result<()> {
+    let client = zeron_rpc::auth::connect_engine_ws(
+        &format!("ws://127.0.0.1:{ipc_port}"),
+        data_dir,
+    )
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "no engine listening on 127.0.0.1:{ipc_port} ({e}) — is Company OS Desktop running?"
+        )
+    })?;
     let status = client
         .call(zeron_rpc::methods::SYNC_STATUS, serde_json::json!({}))
         .await
@@ -1269,12 +1320,12 @@ mod log_file_tests {
 mod company_os_launcher_tests {
     use super::{
         COMPANY_OS_INSTALL_DIR_ENV, CompanyOsStack, CompanyOsStackMode, TELEMETRY_CHOICE_FILE,
-        TelemetryChoice, apply_company_os_launcher_environment, company_os_allow_degraded_value,
-        company_os_auto_migrate_value, company_os_install_dir, company_os_rtk_binary_value,
-        company_os_rtk_mode_value, company_os_rtk_recall_db_value, company_os_runtime_target_value,
-        company_os_skip_build_value, company_os_wait_secs_value, compiled_company_os_root,
-        docker_search_path, harness_from_selection, installer_command, probe_company_os_health,
-        root_has_launcher, telemetry_choice,
+        TelemetryChoice, apply_company_os_launcher_environment, bundled_company_os_installer_for,
+        company_os_allow_degraded_value, company_os_auto_migrate_value, company_os_install_dir,
+        company_os_rtk_binary_value, company_os_rtk_mode_value, company_os_rtk_recall_db_value,
+        company_os_runtime_target_value, company_os_skip_build_value, company_os_wait_secs_value,
+        compiled_company_os_root, docker_search_path, harness_from_selection, installer_command,
+        probe_company_os_health, root_has_launcher, telemetry_choice,
     };
 
     #[test]
@@ -1524,6 +1575,36 @@ mod company_os_launcher_tests {
                 "--telemetry",
                 "off"
             ]
+        );
+    }
+
+    #[test]
+    fn packaged_app_prefers_the_signed_bundled_stack_installer() {
+        let bundle = tempfile::tempdir().expect("app bundle fixture");
+        let executable = bundle.path().join("Contents/MacOS/company-os-desktop");
+        let stack = bundle.path().join("Contents/Resources/company-os-stack");
+        std::fs::create_dir_all(executable.parent().expect("executable parent"))
+            .expect("macos directory");
+        std::fs::create_dir_all(&stack).expect("stack resources");
+        std::fs::write(stack.join("install.sh"), b"#!/bin/bash\n").expect("installer");
+        std::fs::write(
+            stack.join("docker-compose.company-os.yml"),
+            b"services: {}\n",
+        )
+        .expect("compose file");
+
+        assert_eq!(
+            bundled_company_os_installer_for(&executable),
+            Some(stack.join("install.sh")),
+            "the packaged customer path must execute the installer covered by the app signature"
+        );
+
+        std::fs::remove_file(stack.join("docker-compose.company-os.yml"))
+            .expect("remove required resource");
+        assert_eq!(
+            bundled_company_os_installer_for(&executable),
+            None,
+            "a partial bundle must fail closed instead of executing an installer without its stack definition"
         );
     }
 
