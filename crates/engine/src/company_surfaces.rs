@@ -326,10 +326,34 @@ struct EnqueueCompanyChatParams {
 #[serde(rename_all = "camelCase")]
 struct ObtainCompanyChatParams {
     thread_id: String,
+    #[serde(default)]
+    skill_selection_mode: AgentChatSkillSelectionMode,
 }
 
 fn default_chat_input_kind() -> String {
     "user".to_owned()
+}
+
+/// Per-turn Company Skill behavior. This only controls advisory selection and
+/// one-turn guidance projection in Company OS AgentChat; it never changes the
+/// desktop's selected harness, provider, permissions, or approval authority.
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AgentChatSkillSelectionMode {
+    Off,
+    #[default]
+    Recommend,
+    AutoLoad,
+}
+
+impl AgentChatSkillSelectionMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Recommend => "recommend",
+            Self::AutoLoad => "auto_load",
+        }
+    }
 }
 
 #[derive(Debug, serde::Deserialize, Default)]
@@ -926,6 +950,7 @@ impl CompanySurfacesClient {
             .post_agent_chat(serde_json::json!({
                 "operation": "obtain",
                 "thread_id": thread_id.to_string(),
+                "skillSelectionMode": params.skill_selection_mode.as_str(),
             }))
             .await
             .map_err(|error| format!("Company OS AgentChat obtain failed: {error}"))?;
@@ -942,7 +967,55 @@ impl CompanySurfacesClient {
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
             "reply": sanitize_public_text(reply),
+            "skillSelection": Self::project_agent_chat_skill_selection(value.get("skill_selection")),
         }))
+    }
+
+    /// Keep the native projection compact and explainable. In particular, never
+    /// project a selected skill body: auto-load happens only in the server-owned
+    /// AgentChat prompt after Company OS rechecks the signed, trusted artifact.
+    fn project_agent_chat_skill_selection(value: Option<&Value>) -> Value {
+        let Some(selection) = value.and_then(Value::as_object) else {
+            return Value::Null;
+        };
+        let mode = selection.get("mode").and_then(Value::as_str);
+        let status = selection.get("status").and_then(Value::as_str);
+        if !matches!(mode, Some("off" | "recommend" | "auto_load"))
+            || !matches!(
+                status,
+                Some("off" | "recommended" | "loaded" | "abstained" | "selection_failed")
+            )
+        {
+            return Value::Null;
+        }
+        let decision = selection.get("decision").and_then(Value::as_object);
+        let selected_skill = decision
+            .and_then(|decision| decision.get("selectedSkills"))
+            .and_then(Value::as_array)
+            .and_then(|skills| skills.first())
+            .and_then(Value::as_object)
+            .and_then(|skill| {
+                let id = skill.get("id")?.as_str()?;
+                let slug = skill.get("slug")?.as_str()?;
+                let name = skill.get("name")?.as_str()?;
+                let version = skill.get("version")?.as_str()?;
+                Some(serde_json::json!({
+                    "id": sanitize_public_text(id),
+                    "slug": sanitize_public_text(slug),
+                    "name": sanitize_public_text(name),
+                    "version": sanitize_public_text(version),
+                }))
+            });
+        serde_json::json!({
+            "mode": mode,
+            "status": status,
+            "advisoryOnly": true,
+            "abstained": decision
+                .and_then(|decision| decision.get("abstained"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            "selectedSkill": selected_skill,
+        })
     }
 
     async fn post_agent_chat(&self, payload: Value) -> Result<Value, String> {
@@ -3986,6 +4059,58 @@ mod tests {
             api_bearer_token: None,
             principal_token: None,
         })
+    }
+
+    #[test]
+    fn agent_chat_skill_selection_defaults_to_recommend() {
+        let params: ObtainCompanyChatParams = serde_json::from_value(serde_json::json!({
+            "threadId": "00000000-0000-4000-8000-000000000001"
+        }))
+        .expect("the existing obtain payload remains valid");
+
+        assert_eq!(
+            params.skill_selection_mode.as_str(),
+            "recommend",
+            "desktop AgentChat should make trusted guidance advisory by default"
+        );
+    }
+
+    #[test]
+    fn agent_chat_skill_selection_projection_is_summary_only() {
+        let projected =
+            CompanySurfacesClient::project_agent_chat_skill_selection(Some(&serde_json::json!({
+                "mode": "auto_load",
+                "status": "loaded",
+                "decision": {
+                    "abstained": false,
+                    "selectedSkills": [{
+                        "id": "skill-incident-triage",
+                        "slug": "incident-triage",
+                        "name": "Incident triage",
+                        "version": "1.2.0",
+                        "content": "never expose this playbook body",
+                        "contentHash": "sha256:must-not-cross"
+                    }]
+                }
+            })));
+
+        assert_eq!(projected["mode"], "auto_load");
+        assert_eq!(projected["status"], "loaded");
+        assert_eq!(projected["selectedSkill"]["name"], "Incident triage");
+        assert!(projected["selectedSkill"].get("content").is_none());
+        assert!(projected["selectedSkill"].get("contentHash").is_none());
+        assert!(!projected.to_string().contains("must-not-cross"));
+    }
+
+    #[test]
+    fn agent_chat_skill_selection_projection_rejects_unknown_shapes() {
+        let projected =
+            CompanySurfacesClient::project_agent_chat_skill_selection(Some(&serde_json::json!({
+                "mode": "surprise",
+                "status": "loaded"
+            })));
+
+        assert!(projected.is_null());
     }
 
     #[test]

@@ -502,6 +502,55 @@ struct Investigation {
     citations: Vec<Citation>,
 }
 
+/// Native controls for the governed AgentChat selector. The desktop transmits
+/// this one turn preference to the authenticated Company OS broker; it does
+/// not alter its local harness, provider, tools, or approval power.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkillSelectionMode {
+    Off,
+    Recommend,
+    AutoLoad,
+}
+
+impl SkillSelectionMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Recommend => "recommend",
+            Self::AutoLoad => "auto_load",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SkillSelectionNotice {
+    mode: SkillSelectionMode,
+    status: String,
+    selected_name: Option<String>,
+}
+
+fn parse_skill_selection_notice(value: &Value) -> Option<SkillSelectionNotice> {
+    let selection = value.get("skillSelection")?.as_object()?;
+    let mode = match selection.get("mode")?.as_str()? {
+        "off" => SkillSelectionMode::Off,
+        "recommend" => SkillSelectionMode::Recommend,
+        "auto_load" => SkillSelectionMode::AutoLoad,
+        _ => return None,
+    };
+    let status = selection.get("status")?.as_str()?.to_owned();
+    let selected_name = selection
+        .get("selectedSkill")
+        .and_then(Value::as_object)
+        .and_then(|skill| skill.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some(SkillSelectionNotice {
+        mode,
+        status,
+        selected_name,
+    })
+}
+
 /// An immutable Git commit already bound to a Company OS run by the governed
 /// VCS rewind ledger. The desktop never infers this from a current checkout.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -579,6 +628,9 @@ pub struct TraceExplorerPage {
     stream_state: StreamState,
     error: Option<SharedString>,
     asking: bool,
+    skill_selection_mode: SkillSelectionMode,
+    skill_selection: Option<SkillSelectionNotice>,
+    show_skill_selection_modes: bool,
     messages: Vec<Investigation>,
     durable: DurableDebuggerState,
     durable_path: Option<PathBuf>,
@@ -622,6 +674,9 @@ impl TraceExplorerPage {
             stream_state: StreamState::Connecting,
             error: None,
             asking: false,
+            skill_selection_mode: SkillSelectionMode::Recommend,
+            skill_selection: None,
+            show_skill_selection_modes: false,
             messages: Vec::new(),
             durable,
             durable_path,
@@ -867,6 +922,16 @@ impl TraceExplorerPage {
         self.queue_question(question, cx);
     }
 
+    fn set_skill_selection_mode(&mut self, mode: SkillSelectionMode, cx: &mut Context<Self>) {
+        if self.asking {
+            return;
+        }
+        self.skill_selection_mode = mode;
+        self.skill_selection = None;
+        self.show_skill_selection_modes = false;
+        cx.notify();
+    }
+
     fn retry_pending(&mut self, cx: &mut Context<Self>) {
         if self.asking {
             return;
@@ -922,6 +987,7 @@ impl TraceExplorerPage {
         });
         let selected_trace_id = self.selected_trace_id.clone();
         let selected_run_id = self.selected_run_id.clone();
+        let skill_selection_mode = self.skill_selection_mode;
         let durable_path = self.durable_path.clone();
         self.ask_task = Some(cx.spawn(async move |this, cx| {
             let result = run_investigation(
@@ -929,6 +995,7 @@ impl TraceExplorerPage {
                 &question,
                 selected_trace_id,
                 selected_run_id,
+                skill_selection_mode,
                 pending,
                 durable_path.as_deref(),
             )
@@ -940,6 +1007,7 @@ impl TraceExplorerPage {
                     Ok(outcome) => {
                         page.durable.thread_id = Some(outcome.thread_id.clone());
                         page.durable.pending = None;
+                        page.skill_selection = outcome.skill_selection;
                         if let Some(message) = last {
                             message.answer = Some(outcome.answer);
                             message.trace_id = outcome.trace_id;
@@ -1309,6 +1377,40 @@ impl TraceExplorerPage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let has_saved_delivery = self.durable.pending.is_some() && !self.asking;
+        let effective_skill_selection_mode = self
+            .skill_selection
+            .as_ref()
+            .map(|selection| selection.mode)
+            .unwrap_or(self.skill_selection_mode);
+        let routing_label = match self.skill_selection.as_ref() {
+            Some(SkillSelectionNotice {
+                status,
+                selected_name: Some(name),
+                ..
+            }) if status == "loaded" => format!("Using: {name} · trusted guidance for this turn"),
+            Some(SkillSelectionNotice {
+                status,
+                selected_name: Some(name),
+                ..
+            }) if status == "recommended" => format!("Suggested: {name} · trusted playbook"),
+            Some(SkillSelectionNotice { status, .. }) if status == "selection_failed" => {
+                "Playbook suggestion unavailable · normal chat continues".to_owned()
+            }
+            Some(SkillSelectionNotice { status, .. }) if status == "abstained" => {
+                "No playbook used".to_owned()
+            }
+            Some(SkillSelectionNotice { status, .. }) if status == "off" => {
+                "Playbook routing off".to_owned()
+            }
+            _ if effective_skill_selection_mode == SkillSelectionMode::Off => {
+                "Playbook routing off".to_owned()
+            }
+            _ => "Trusted playbook suggestions on".to_owned(),
+        };
+        let selection_is_loaded = self
+            .skill_selection
+            .as_ref()
+            .is_some_and(|selection| selection.status == "loaded");
         let messages = self
             .messages
             .iter()
@@ -1489,6 +1591,112 @@ impl TraceExplorerPage {
             })
             .child(
                 div()
+                    .id("trace-skill-selection")
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .pb(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .text_size(px(10.0))
+                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(
+                                if selection_is_loaded {
+                                    theme.success
+                                } else {
+                                    theme.solid
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_color(theme.text_muted)
+                                    .child(routing_label),
+                            )
+                            .child(
+                                div()
+                                    .id("trace-skill-selection-change")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Change Company Skill routing")
+                                    .tab_index(if self.asking { -1 } else { 0 })
+                                    .text_color(theme.accent)
+                                    .when(!self.asking, |element| {
+                                        element.cursor_pointer().on_click(cx.listener(
+                                            |page, _, _, cx| {
+                                                page.show_skill_selection_modes =
+                                                    !page.show_skill_selection_modes;
+                                                cx.notify();
+                                            },
+                                        ))
+                                    })
+                                    .child("Change"),
+                            ),
+                    )
+                    .when(self.show_skill_selection_modes, |element| {
+                        element
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.text_faint)
+                                    .child("Guidance only — does not grant tools or approvals."),
+                            )
+                            .child(
+                                div().flex().gap(px(6.0)).children(
+                                    [
+                                        (SkillSelectionMode::Off, "Off"),
+                                        (SkillSelectionMode::Recommend, "Suggest"),
+                                        (SkillSelectionMode::AutoLoad, "Use when confident"),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(
+                                        |(index, (mode, label))| {
+                                            let selected = self.skill_selection_mode == mode;
+                                            div()
+                                                .id(("trace-skill-selection-mode", index))
+                                                .role(gpui::Role::Button)
+                                                .aria_label(label)
+                                                .tab_index(if self.asking { -1 } else { 0 })
+                                                .px(px(7.0))
+                                                .py(px(4.0))
+                                                .rounded(px(5.0))
+                                                .border_1()
+                                                .border_color(if selected {
+                                                    theme.solid
+                                                } else {
+                                                    theme.border
+                                                })
+                                                .bg(if selected {
+                                                    theme.element_active
+                                                } else {
+                                                    theme.bg
+                                                })
+                                                .text_size(px(10.0))
+                                                .text_color(if selected {
+                                                    theme.text
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .when(!self.asking, |element| {
+                                                    element.cursor_pointer().on_click(cx.listener(
+                                                        move |page, _, _, cx| {
+                                                            page.set_skill_selection_mode(mode, cx);
+                                                        },
+                                                    ))
+                                                })
+                                                .child(label)
+                                        },
+                                    ),
+                                ),
+                            )
+                    }),
+            )
+            .child(
+                div()
                     .border_1()
                     .border_color(theme.border)
                     .rounded(px(8.0))
@@ -1613,6 +1821,7 @@ struct InvestigationOutcome {
     trace_id: Option<String>,
     run_id: Option<String>,
     citations: Vec<Citation>,
+    skill_selection: Option<SkillSelectionNotice>,
 }
 
 async fn run_investigation(
@@ -1620,6 +1829,7 @@ async fn run_investigation(
     question: &str,
     selected_trace_id: Option<String>,
     selected_run_id: Option<String>,
+    skill_selection_mode: SkillSelectionMode,
     mut pending: PendingDelivery,
     durable_path: Option<&Path>,
 ) -> Result<InvestigationOutcome, String> {
@@ -1629,6 +1839,7 @@ async fn run_investigation(
             content,
             selected_trace_id,
             selected_run_id,
+            skill_selection_mode,
             pending,
             durable_path,
         )
@@ -1721,7 +1932,16 @@ async fn run_investigation(
     );
     pending.content = Some(content.clone());
     persist_delivery_progress(durable_path, &pending, None)?;
-    deliver_prepared_investigation(client, content, trace_id, run_id, pending, durable_path).await
+    deliver_prepared_investigation(
+        client,
+        content,
+        trace_id,
+        run_id,
+        skill_selection_mode,
+        pending,
+        durable_path,
+    )
+    .await
 }
 
 async fn deliver_prepared_investigation(
@@ -1729,6 +1949,7 @@ async fn deliver_prepared_investigation(
     content: String,
     trace_id: Option<String>,
     run_id: Option<String>,
+    skill_selection_mode: SkillSelectionMode,
     mut pending: PendingDelivery,
     durable_path: Option<&Path>,
 ) -> Result<InvestigationOutcome, String> {
@@ -1754,7 +1975,10 @@ async fn deliver_prepared_investigation(
     let obtained = client
         .call(
             methods::OBTAIN_COMPANY_CHAT,
-            json!({ "threadId": thread_id }),
+            json!({
+                "threadId": thread_id,
+                "skillSelectionMode": skill_selection_mode.as_str(),
+            }),
         )
         .await
         .map_err(|error| error.to_string())?;
@@ -1770,6 +1994,7 @@ async fn deliver_prepared_investigation(
         trace_id,
         run_id,
         citations,
+        skill_selection: parse_skill_selection_notice(&obtained),
     })
 }
 
@@ -2197,6 +2422,36 @@ impl Render for TraceExplorerPage {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn company_skill_selection_parses_only_the_safe_broker_summary() {
+        let selection = parse_skill_selection_notice(&json!({
+            "skillSelection": {
+                "mode": "auto_load",
+                "status": "loaded",
+                "advisoryOnly": true,
+                "selectedSkill": {
+                    "name": "Incident triage",
+                    "content": "must-not-cross"
+                }
+            }
+        }))
+        .expect("safe broker selection parses");
+
+        assert_eq!(selection.mode, SkillSelectionMode::AutoLoad);
+        assert_eq!(selection.status, "loaded");
+        assert_eq!(selection.selected_name.as_deref(), Some("Incident triage"));
+    }
+
+    #[test]
+    fn company_skill_selection_rejects_unknown_modes() {
+        assert!(
+            parse_skill_selection_notice(&json!({
+                "skillSelection": {"mode": "always", "status": "loaded"}
+            }))
+            .is_none()
+        );
+    }
 
     #[test]
     fn questions_compile_to_tenant_safe_single_source_queries() {
