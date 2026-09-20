@@ -384,8 +384,10 @@ pub struct CompanyHomePage {
     overview_open: bool,
     beads_open: bool,
     traces_open: bool,
+    agent_chat_open: bool,
     beads_panel: Option<Entity<beads::BeadsPanel>>,
     traces_panel: Option<Entity<traces::TraceExplorerPage>>,
+    agent_chat_panel: Option<Entity<agent_chat::CompanyAgentChatPage>>,
     trace_events: Option<Subscription>,
     _input_events: Vec<Subscription>,
 }
@@ -440,6 +442,7 @@ impl CompanyHomePage {
         self.overview_open = id == "home-overview-tab";
         self.beads_open = id == "home-beads-tab";
         self.traces_open = id == "home-traces-tab";
+        self.agent_chat_open = id == "home-agent-chat-tab";
         if self.beads_open {
             if let Some(panel) = &self.beads_panel {
                 panel.update(cx, |panel, cx| panel.refresh(cx));
@@ -464,6 +467,11 @@ impl CompanyHomePage {
                 ));
                 self.traces_panel = Some(panel);
             }
+        }
+        if self.agent_chat_open && self.agent_chat_panel.is_none() {
+            let state = self.state.clone();
+            self.agent_chat_panel =
+                Some(cx.new(|cx| agent_chat::CompanyAgentChatPage::new(state, cx)));
         }
         cx.notify();
     }
@@ -543,8 +551,10 @@ impl CompanyHomePage {
             overview_open: false,
             beads_open: false,
             traces_open: false,
+            agent_chat_open: false,
             beads_panel: None,
             traces_panel: None,
+            agent_chat_panel: None,
             trace_events: None,
             _input_events: input_events,
         };
@@ -1399,6 +1409,7 @@ impl CompanyHomePage {
 mod agent_adapt;
 mod agent_builder;
 mod agent_capabilities;
+mod agent_chat;
 mod agent_settings;
 mod agent_work;
 mod beads;
