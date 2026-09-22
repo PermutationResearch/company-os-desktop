@@ -35,9 +35,10 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, BorderStyle, ClipboardItem, Context, Entity, Image, ImageFormat, ListAlignment,
-    ListOffset, ListScrollEvent, ListState, ObjectFit, SharedString, StyledImage as _, StyledText,
-    Subscription, Task, TextRun, Window, canvas, div, img, list, prelude::*, px, quad,
+    AnyElement, BorderStyle, ClipboardItem, Context, Entity, Image, ImageFormat, KeyDownEvent,
+    ListAlignment, ListOffset, ListScrollEvent, ListState, ObjectFit, Role, SharedString,
+    StyledImage as _, StyledText, Subscription, Task, TextRun, Window, canvas, div, img, list,
+    prelude::*, px, quad,
 };
 
 use zeron_doc::{MessagePart, MessageRole, MessageStatus, SessionMessageEntry};
@@ -2854,6 +2855,9 @@ impl Transcript {
             self.live_parsers.clear();
             self.tree_cache.clear();
             self.veils.clear();
+            // Disclosure is a local review choice, not chat state. Never carry
+            // an expanded command into a newly selected conversation.
+            self.tool_details.clear();
             self.render_cache.borrow_mut().clear();
             self.highlights.entries.clear();
             self.list.reset(0);
@@ -3976,6 +3980,26 @@ impl Transcript {
         Some(Arc::new(crate::changes::DiffHighlights { old, new }))
     }
 
+    fn toggle_tool_detail(
+        &mut self,
+        row_id: SharedString,
+        closed_height: f32,
+        open_height: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = self.tool_details.entry(row_id).or_default();
+        let currently_open = entry.open.unwrap_or(false);
+        entry.from = if currently_open {
+            open_height
+        } else {
+            closed_height
+        };
+        entry.open = Some(!currently_open);
+        entry.epoch += 1;
+        entry.toggled_at = Some(Instant::now());
+        cx.notify();
+    }
+
     fn render_tool_activity(
         &mut self,
         row_id: &SharedString,
@@ -4046,22 +4070,36 @@ impl Transcript {
 
         let header = if expandable {
             let toggle_key = row_id.clone();
+            let key_toggle_key = row_id.clone();
+            let (activity_label, _) = tool_activity_content(tool);
             activity_header(tool, open, expandable, theme)
                 .id(SharedString::from(format!("{row_id}-activity")))
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!(
+                    "Review {activity_label} details"
+                )))
+                .aria_description(if open {
+                    "Expanded. Press Enter or Space to collapse."
+                } else {
+                    "Collapsed. Press Enter or Space to review the command and result."
+                })
+                .tab_index(0)
                 .cursor_pointer()
                 .hover(|style| style.bg(crate::theme::ink(0.035)))
+                .focus_visible(|style| style.bg(crate::theme::ink(0.06)).text_color(theme.text))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let entry = this.tool_details.entry(toggle_key.clone()).or_default();
-                    let currently_open = entry.open.unwrap_or(false);
-                    entry.from = if currently_open {
-                        open_height
-                    } else {
-                        closed_height
-                    };
-                    entry.open = Some(!currently_open);
-                    entry.epoch += 1;
-                    entry.toggled_at = Some(Instant::now());
-                    cx.notify();
+                    this.toggle_tool_detail(toggle_key.clone(), closed_height, open_height, cx);
+                }))
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                        cx.stop_propagation();
+                        this.toggle_tool_detail(
+                            key_toggle_key.clone(),
+                            closed_height,
+                            open_height,
+                            cx,
+                        );
+                    }
                 }))
                 .into_any_element()
         } else {
