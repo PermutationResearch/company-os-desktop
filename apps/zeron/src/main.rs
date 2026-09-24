@@ -51,7 +51,11 @@ enum Command {
 #[derive(Subcommand)]
 enum DaemonCommand {
     /// Install, enable, and start the service (captures ZERON_* env).
-    Install,
+    Install {
+        /// Leave an already running service alone when its definition is unchanged.
+        #[arg(long)]
+        if_changed: bool,
+    },
     /// Stop and remove the service.
     Uninstall,
     /// Start the installed service.
@@ -182,7 +186,9 @@ fn main() -> anyhow::Result<()> {
             runtime.block_on(update_cli::update(&edge_url_from_env(), check))
         }
         Some(Command::Daemon { command }) => match command {
-            DaemonCommand::Install => daemon::install(&engine_config_from_env().data_dir),
+            DaemonCommand::Install { if_changed } => {
+                daemon::install(&engine_config_from_env().data_dir, if_changed)
+            }
             DaemonCommand::Uninstall => daemon::uninstall(),
             DaemonCommand::Start => daemon::start(),
             DaemonCommand::Stop => daemon::stop(),
@@ -1327,6 +1333,19 @@ mod company_os_launcher_tests {
         compiled_company_os_root, docker_search_path, harness_from_selection, installer_command,
         probe_company_os_health, root_has_launcher, telemetry_choice,
     };
+    use clap::Parser as _;
+
+    #[test]
+    fn repeat_install_flag_is_accepted_by_the_cli() {
+        assert!(matches!(
+            super::Cli::try_parse_from(["company-os-desktop", "daemon", "install", "--if-changed"]),
+            Ok(super::Cli {
+                command: Some(super::Command::Daemon {
+                    command: super::DaemonCommand::Install { if_changed: true }
+                })
+            })
+        ));
+    }
 
     #[test]
     fn customer_harness_selection_accepts_only_company_os_broker_adapters() {

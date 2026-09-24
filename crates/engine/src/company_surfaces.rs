@@ -114,6 +114,37 @@ fn startup_issue_code() -> Option<String> {
     .then_some(code)
 }
 
+fn startup_api_base() -> String {
+    env_value("HSM_COMPANY_API_BASE")
+        .or_else(|| env_value("HSM_CONSOLE_URL"))
+        .or_else(|| {
+            CompanyOsBinding::from_environment()
+                .ok()
+                .map(|binding| binding.api_base)
+        })
+        .unwrap_or_else(|| "http://127.0.0.1:3847".to_owned())
+}
+
+/// A launch-time failure is only a recovery hint while the API is still down.
+/// The installer may finish after the desktop's bounded readiness wait.
+async fn active_startup_issue(issue_code: Option<String>, api_base: &str) -> Option<String> {
+    let issue_code = issue_code?;
+    let url = format!("{}/api/company/health", api_base.trim_end_matches('/'));
+    let healthy = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(1))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(client) => client
+            .get(url)
+            .send()
+            .await
+            .is_ok_and(|response| response.status() == reqwest::StatusCode::OK),
+        Err(_) => false,
+    };
+    (!healthy).then_some(issue_code)
+}
+
 fn apply_setup_readiness(projection: &mut CompanyFirstRunProjection, readiness: &Value) {
     let Some(checks) = readiness.get("checks").and_then(Value::as_array) else {
         projection.issue_code = Some("response_invalid".into());
@@ -623,7 +654,9 @@ impl CompanySurfacesClient {
             receipt_id: None,
             issue_code: None,
         };
-        if let Some(issue_code) = startup_issue_code() {
+        if let Some(issue_code) =
+            active_startup_issue(startup_issue_code(), &self.config.api_base).await
+        {
             projection.issue_code = Some(issue_code);
             return projection;
         }
@@ -3568,7 +3601,9 @@ impl RpcService for CompanySurfacesRpc {
                     model_ready: false,
                     proof_run_id: None,
                     receipt_id: None,
-                    issue_code: startup_issue_code().or_else(|| Some("company_required".into())),
+                    issue_code: active_startup_issue(startup_issue_code(), &startup_api_base())
+                        .await
+                        .or_else(|| Some("company_required".into())),
                 },
             };
             return RpcReply::value(&projection);
@@ -4051,6 +4086,27 @@ impl RpcService for CompanySurfacesRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn startup_issue_clears_when_the_api_recovers() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 512];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            active_startup_issue(Some("api_unavailable".into()), &api_base).await,
+            None
+        );
+        server.await.unwrap();
+    }
 
     fn client() -> CompanySurfacesClient {
         CompanySurfacesClient::new(CompanySurfacesConfig {

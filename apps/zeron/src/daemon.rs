@@ -44,19 +44,22 @@ const CAPTURED_ENV: &[&str] = &[
     "RUST_LOG",
 ];
 
-pub fn install(data_dir: &Path) -> anyhow::Result<()> {
+pub fn install(data_dir: &Path, if_changed: bool) -> anyhow::Result<()> {
     let exe = std::env::current_exe().context("resolving the Company OS executable path")?;
     let env = captured_env();
     if cfg!(target_os = "macos") {
         let plist = launchd_plist_path()?;
         std::fs::create_dir_all(plist.parent().expect("LaunchAgents parent"))?;
         std::fs::create_dir_all(data_dir)?;
+        let definition = render_launchd_plist(&exe, &env, &data_dir.join("daemon.log"));
+        let unchanged = std::fs::read_to_string(&plist).is_ok_and(|old| old == definition);
+        if if_changed && unchanged && secure_existing_service_file(&plist)? && service_running() {
+            println!("{LAUNCHD_LABEL} is already running with the current definition.");
+            return Ok(());
+        }
         // Reinstall-friendly: unload any previous incarnation before rewriting.
         let _ = run_quiet("launchctl", &["bootout", &launchd_service_target()?]);
-        std::fs::write(
-            &plist,
-            render_launchd_plist(&exe, &env, &data_dir.join("daemon.log")),
-        )?;
+        write_private_service_file(&plist, &definition)?;
         run(
             "launchctl",
             &["bootstrap", &launchd_domain()?, &plist.to_string_lossy()],
@@ -68,7 +71,13 @@ pub fn install(data_dir: &Path) -> anyhow::Result<()> {
     } else if cfg!(target_os = "linux") {
         let unit = systemd_unit_path()?;
         std::fs::create_dir_all(unit.parent().expect("systemd user dir"))?;
-        std::fs::write(&unit, render_systemd_unit(&exe, &env))?;
+        let definition = render_systemd_unit(&exe, &env);
+        let unchanged = std::fs::read_to_string(&unit).is_ok_and(|old| old == definition);
+        if if_changed && unchanged && secure_existing_service_file(&unit)? && service_running() {
+            println!("{SYSTEMD_UNIT} is already running with the current definition.");
+            return Ok(());
+        }
+        write_private_service_file(&unit, &definition)?;
         run("systemctl", &["--user", "daemon-reload"])?;
         run("systemctl", &["--user", "enable", "--now", SYSTEMD_UNIT])?;
         println!("Installed and started {SYSTEMD_UNIT} ({}).", unit.display());
@@ -194,7 +203,7 @@ pub fn status() -> anyhow::Result<()> {
                     " (not installed — `company-os-desktop daemon install`)"
                 }
             );
-            return Ok(());
+            bail!("{LAUNCHD_LABEL} is not running");
         }
         // `launchctl print` is pages long; surface just the liveness lines.
         let text = String::from_utf8_lossy(&output.stdout);
@@ -208,15 +217,22 @@ pub fn status() -> anyhow::Result<()> {
                 println!("  {trimmed}");
             }
         }
-        Ok(())
+        if text.lines().any(|line| line.trim() == "state = running") {
+            Ok(())
+        } else {
+            bail!("{LAUNCHD_LABEL} is loaded but not running")
+        }
     } else if cfg!(target_os = "linux") {
-        // Passthrough; `status` exits nonzero for inactive units, which is not an
-        // error for us to report — the output already says it.
-        let _ = Command::new("systemctl")
+        // Preserve systemctl's inactive verdict for callers such as the installer.
+        let status = Command::new("systemctl")
             .args(["--user", "--no-pager", "status", SYSTEMD_UNIT])
             .status()
             .context("running systemctl")?;
-        Ok(())
+        if status.success() {
+            Ok(())
+        } else {
+            bail!("{SYSTEMD_UNIT} is not running ({status})")
+        }
     } else {
         bail!("Company OS daemon is only supported on macOS (launchd) and Linux (systemd)");
     }
@@ -231,6 +247,79 @@ fn captured_env() -> Vec<(String, String)> {
         .iter()
         .filter_map(|key| std::env::var(key).ok().map(|v| (key.to_string(), v)))
         .collect()
+}
+
+fn service_running() -> bool {
+    if cfg!(target_os = "macos") {
+        let Ok(target) = launchd_service_target() else {
+            return false;
+        };
+        Command::new("launchctl")
+            .args(["print", &target])
+            .output()
+            .is_ok_and(|output| {
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .any(|line| line.trim() == "state = running")
+            })
+    } else if cfg!(target_os = "linux") {
+        Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", SYSTEMD_UNIT])
+            .status()
+            .is_ok_and(|status| status.success())
+    } else {
+        false
+    }
+}
+
+fn secure_existing_service_file(path: &Path) -> anyhow::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if !metadata.file_type().is_file() {
+            bail!(
+                "refusing to replace non-file service definition {}",
+                path.display()
+            );
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        bail!("service definitions require Unix file permissions")
+    }
+}
+
+fn write_private_service_file(path: &Path, contents: &str) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        secure_existing_service_file(path)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, contents);
+        bail!("service definitions require Unix file permissions")
+    }
 }
 
 fn render_systemd_unit(exe: &Path, env: &[(String, String)]) -> String {
