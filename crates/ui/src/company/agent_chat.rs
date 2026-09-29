@@ -33,7 +33,7 @@ impl SkillMode {
         match self {
             Self::Off => "Off",
             Self::Recommend => "Suggest",
-            Self::AutoLoad => "Use when confident",
+            Self::AutoLoad => "Auto-load on clear fit",
         }
     }
 }
@@ -183,11 +183,26 @@ impl CompanyAgentChatPage {
                         });
                     }
                     Err(error) => {
+                        let guidance = if error.contains("No Company model is adopted")
+                            || error.contains("host_model_authority_missing")
+                        {
+                            "Connect a provider, complete the Company model parity check, and adopt an eligible Company model in guided setup before using AgentChat."
+                        } else if error.contains("delegation required for company_os:tools") {
+                            "A Company owner/admin must grant this verified membership an expiring company_os:tools delegation before AgentChat can work."
+                        } else {
+                            "The request was not completed. You can resend it safely."
+                        };
                         if let Some(turn) = page.turns.last_mut() {
-                            turn.error = Some(error.clone());
+                            turn.error = Some(if error.contains("No Company model is adopted")
+                                || error.contains("host_model_authority_missing")
+                                || error.contains("delegation required for company_os:tools")
+                            {
+                                guidance.to_owned()
+                            } else {
+                                error.clone()
+                            });
                         }
-                        page.status =
-                            Some("The request was not completed. You can resend it safely.".into());
+                        page.status = Some(SharedString::from(guidance));
                     }
                 }
                 cx.notify();
@@ -222,7 +237,7 @@ impl CompanyAgentChatPage {
         cx.notify();
     }
 
-    fn turn_row(turn: &Turn, index: usize, theme: &Theme) -> gpui::Div {
+    fn turn_row(turn: &Turn, index: usize, theme: &Theme) -> impl gpui::IntoElement {
         let mut row = div()
             .id(("company-agent-chat-turn", index))
             .flex()
@@ -293,7 +308,7 @@ impl Render for CompanyAgentChatPage {
         let routing = match mode_copy {
             SkillMode::Off => "Skill routing off",
             SkillMode::Recommend => "Trusted skill suggestions on",
-            SkillMode::AutoLoad => "Verified skill guidance when confident",
+            SkillMode::AutoLoad => "Verified guidance on clear fit",
         };
         div()
             .id("company-agent-chat")
@@ -309,7 +324,7 @@ impl Render for CompanyAgentChatPage {
                     .gap(px(16.0))
                     .child(div().flex().flex_col().gap(px(4.0))
                         .child(div().text_size(px(18.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Company AgentChat"))
-                        .child(div().text_size(px(12.0)).text_color(theme.text_muted).child("A governed Company OS conversation. The local Zeron harness stays separate from this tenant-bound thread.")))
+                        .child(div().text_size(px(12.0)).text_color(theme.text_muted).child("Open JEV ranks trusted skills and can abstain; AgentChat handles the request. Terminal outcomes are preliminary evidence; routing changes require verification.")))
                     .child(div().id("company-agent-chat-new").role(gpui::Role::Button).aria_label("Start new Company AgentChat conversation").tab_index(0)
                         .px(px(10.0)).py(px(6.0)).rounded(px(6.0)).border_1().border_color(theme.border).text_size(px(11.0)).cursor_pointer()
                         .on_click(cx.listener(|page, _, _, cx| page.new_conversation(cx))).child("New conversation")),
@@ -323,7 +338,7 @@ impl Render for CompanyAgentChatPage {
                             .on_click(cx.listener(|page, _, _, cx| { page.show_modes = !page.show_modes; cx.notify(); })).child("Change")))
                     .when(self.show_modes, |element| element.child(div().flex().flex_wrap().gap(px(7.0)).children([SkillMode::Off, SkillMode::Recommend, SkillMode::AutoLoad].into_iter().map(|mode| {
                         let selected = mode == mode_copy;
-                        div().id(("company-agent-chat-mode", mode.as_str())).role(gpui::Role::Button).aria_label(mode.label()).tab_index(0)
+                        div().id(format!("company-agent-chat-mode-{}", mode.as_str())).role(gpui::Role::Button).aria_label(mode.label()).tab_index(0)
                             .px(px(8.0)).py(px(5.0)).rounded(px(5.0)).border_1().border_color(if selected { theme.solid } else { theme.border }).text_size(px(10.0)).cursor_pointer()
                             .on_click(cx.listener(move |page, _, _, cx| page.set_mode(mode, cx))).child(mode.label())
                     }))))

@@ -943,6 +943,19 @@ impl CompanySurfacesClient {
             Some(value) => Some(parse_company_chat_thread_id(value)?),
             None => None,
         };
+        let active_model = self
+            .get("models/active")
+            .await?
+            .get("active_model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|model| !model.is_empty());
+        if active_model.is_none() {
+            return Err(
+                "No Company model is adopted. Connect a provider, run the model parity check, and adopt an eligible Company model before starting AgentChat."
+                    .to_owned(),
+            );
+        }
         let mut payload = serde_json::json!({
             "operation": "enqueue",
             "message": params.content.trim(),
