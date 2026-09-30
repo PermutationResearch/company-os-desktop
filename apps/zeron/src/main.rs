@@ -1002,6 +1002,8 @@ fn company_os_rtk_binary_value(
     let candidates = [
         executable_dir.parent()?.join("Resources/bin/rtk"),
         executable_dir.parent()?.join("lib/company-os-desktop/rtk"),
+        // Linux packages install rtk beside the binary in app/<version>/.
+        executable_dir.join("rtk"),
     ];
     candidates
         .into_iter()
@@ -1491,6 +1493,21 @@ mod company_os_launcher_tests {
         assert_eq!(
             company_os_rtk_recall_db_value(None, std::path::Path::new("/private/data")),
             std::ffi::OsString::from("/private/data/rtk/recall.db")
+        );
+    }
+
+    #[test]
+    fn linux_package_rtk_beside_the_binary_is_found() {
+        let app = tempfile::tempdir().expect("linux app fixture");
+        let version_dir = app.path().join("app/0.1.0");
+        let executable = version_dir.join("company-os-desktop");
+        let rtk = version_dir.join("rtk");
+        std::fs::create_dir_all(&version_dir).expect("version directory");
+        std::fs::write(&rtk, b"rtk fixture").expect("rtk fixture");
+
+        assert_eq!(
+            company_os_rtk_binary_value(None, Some(&executable)),
+            Some(rtk.into_os_string())
         );
     }
 
