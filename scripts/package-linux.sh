@@ -39,7 +39,6 @@ install -m 755 "$BIN" "$STAGE/company-os-desktop"
 install -m 644 "$ROOT/install/linux/company-os-desktop.desktop" "$STAGE/company-os-desktop.desktop"
 install -m 644 "$ROOT/dist/zeron.png" "$STAGE/company-os-desktop.png"
 
-
 tar -czf "$TARBALL" -C "$OUT_DIR" "$(basename "$STAGE")"
 rm -rf "$STAGE"
 

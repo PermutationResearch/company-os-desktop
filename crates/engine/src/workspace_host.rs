@@ -4,7 +4,8 @@
 //! (`/registry/{orgId}/ws` → room `reg1/{orgId}/{userId}`, offline-tolerant —
 //! spaces/sessions are private to their owner, never org-visible), the device
 //! registry row for THIS device, and the typed watch channels the
-//! WatchChats/WatchDevices/WatchSessions RPC streams are fed from.
+//! WatchChats/WatchDevices/WatchSessions/WatchSidebarPreferences RPC streams
+//! are fed from.
 //!
 //! Writer discipline (kept from the doc schema): this host writes its own device row,
 //! its own session-status rows, and rows for chats it hosts; renames/archives are LWW
@@ -26,10 +27,11 @@ use chrono::Utc;
 use tokio::sync::watch;
 
 use zeron_doc::{DeletedSpace, REGISTRY_DOC_ID, RegistryDoc, WorkspaceDoc};
-use zeron_proto::{Chat, ChatConfig, Device, Session, Space};
+use zeron_proto::{Chat, ChatConfig, Device, Session, SidebarPreferencesState, Space};
 use zeron_sync::{DocsStore, RegistryClient, RegistryTuning};
 
 use crate::doc_host::EdgeConfig;
+use crate::http_error::describe_http_error;
 use crate::{EngineError, now_ms};
 
 /// Legacy Loro workspace snapshot row — now only read once, as the migration
@@ -43,6 +45,15 @@ pub const DEFAULT_ORG_ID: &str = "dev-org";
 pub const DEFAULT_USER_ID: &str = "dev-user";
 /// Presence beat cadence.
 const PRESENCE_INTERVAL_MS: u64 = 15_000;
+/// Dial-gate thresholds (`peer_liveness`): a device is judged `Dark` — dials
+/// parked with zero network traffic — only on POSITIVE evidence: our registry
+/// room joined and warm past the warm-up window, and the device's freshest
+/// known heartbeat (live map ∪ session cache ∪ durable row) older than the
+/// dark window. m1-laptop shape: offline 6 days, yet hot-dialed in 3-dial
+/// bursts every ~60s for the life of the app.
+const DIAL_GATE_WARMUP_MS: i64 = 60_000;
+const DIAL_GATE_DARK_MS: i64 = 5 * 60_000;
+
 /// A presence heartbeat younger than this marks the device alive (3 missed
 /// beats = offline). Also the "peer is reachable" signal that clears the
 /// peer-dial cooldown.
@@ -65,7 +76,10 @@ const SNAPSHOT_DEBOUNCE_MS: u64 = 1_000;
 /// it lands. Jittered so N devices restarting together don't resynchronize
 /// their retries into a thundering herd on the cold DO.
 pub(crate) const JOIN_RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(500);
-pub(crate) const JOIN_RETRY_CAP: std::time::Duration = std::time::Duration::from_secs(30);
+/// 16s, matching the room clients' BACKOFF_CAP: the cap only bounds the dark
+/// window when every event wake (online bus, system wake, token change)
+/// missed, so it trades a few extra dials/minute for a tighter worst case.
+pub(crate) const JOIN_RETRY_CAP: std::time::Duration = std::time::Duration::from_secs(16);
 
 pub(crate) async fn token_changed(changes: &mut Option<tokio::sync::watch::Receiver<u64>>) {
     match changes {
@@ -78,7 +92,7 @@ pub(crate) async fn token_changed(changes: &mut Option<tokio::sync::watch::Recei
 
 async fn token_revoked(token: &Option<Arc<dyn zeron_rpc::TokenSource>>) -> bool {
     match token {
-        Some(token) => token.token().await.is_none(),
+        Some(token) => matches!(token.token().await, Err(zeron_rpc::TokenError::SignedOut)),
         // Fixed test/dev URLs have no revocable credential source.
         None => false,
     }
@@ -146,6 +160,7 @@ struct WorkspaceHostInner {
     devices_tx: watch::Sender<Vec<Device>>,
     sessions_tx: watch::Sender<Vec<Session>>,
     spaces_tx: watch::Sender<Vec<Space>>,
+    sidebar_preferences_tx: watch::Sender<SidebarPreferencesState>,
     room: Mutex<Option<Arc<RegistryClient>>>,
     /// Bumped on every registry change (local mutation or applied server
     /// frame) — drives republish + the snapshot debounce in `workspace_task`.
@@ -162,6 +177,10 @@ struct WorkspaceHostInner {
     peer_alive: Mutex<Option<PeerAliveHook>>,
     /// Deaf-socket tripwire state — see `check_presence_deafness`.
     presence_watch: Mutex<PresenceWatch>,
+    /// Epoch ms of the registry room's most recent (re)join — the dial gate's
+    /// warm-up clock (`peer_liveness`): a just-joined room hasn't heard
+    /// anyone's heartbeat yet, and that silence must not read as "offline".
+    room_joined_at: std::sync::atomic::AtomicI64,
 }
 
 /// "This peer is alive" callback (device id) — see `WorkspaceHost::set_peer_alive_hook`.
@@ -252,6 +271,8 @@ impl WorkspaceHost {
             // Every boot restamps the running binary's version (fleet staleness
             // on the Devices page; workspace version — same for every crate).
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            cursor_sdk_version: Some(zeron_harness::CursorHarness::sdk_version().into()),
+            capabilities: zeron_proto::capabilities::current(),
         })?;
 
         let state = doc.read_all()?;
@@ -259,6 +280,19 @@ impl WorkspaceHost {
         let (devices_tx, _) = watch::channel(state.devices);
         let (sessions_tx, _) = watch::channel(state.sessions);
         let (spaces_tx, _) = watch::channel(state.spaces);
+        let preferences = doc.sidebar_preferences();
+        let (sidebar_preferences_tx, _) = watch::channel(SidebarPreferencesState {
+            revision: 0,
+            synced: false,
+            initialized: preferences.is_some(),
+            sections: preferences
+                .as_ref()
+                .map(|p| p.sections.clone())
+                .unwrap_or_default(),
+            pinned_session_ids: preferences
+                .map(|preferences| preferences.pinned_session_ids)
+                .unwrap_or_default(),
+        });
         let (changed_tx, changed_rx) = watch::channel(0u64);
 
         let host = Self {
@@ -270,11 +304,13 @@ impl WorkspaceHost {
                 devices_tx,
                 sessions_tx,
                 spaces_tx,
+                sidebar_preferences_tx,
                 room: Mutex::new(None),
                 changed_tx,
                 presence_seen: Mutex::new(std::collections::HashMap::new()),
                 peer_alive: Mutex::new(None),
                 presence_watch: Mutex::new(PresenceWatch::default()),
+                room_joined_at: std::sync::atomic::AtomicI64::new(0),
             }),
         };
         // Persist immediately: after this boot the migration source is never
@@ -320,6 +356,7 @@ impl WorkspaceHost {
         let weak = Arc::downgrade(&self.inner);
         tokio::spawn(async move {
             let mut wake = zeron_sync::wake::subscribe();
+            let mut online = zeron_sync::wake::subscribe_online();
             // `RegistryClient` only self-reconnects AFTER a first successful
             // join; an INITIAL failure (a 500 from an overloaded DO, a token
             // racing a refresh, an edge deploy) must not end this task and
@@ -333,14 +370,25 @@ impl WorkspaceHost {
                 let tuning = RegistryTuning {
                     probe_quiet: REGISTRY_PROBE_QUIET,
                 };
-                match RegistryClient::connect_via_tuned(
-                    url.clone(),
-                    reg.clone(),
-                    &device_id,
-                    tuning,
-                )
-                .await
-                {
+                // Production path (token present): dual transport — the WS
+                // dials as before, and a plain-HTTPS pull/push seam derived
+                // from the same URL provider bootstraps the doc in ~1 RTT
+                // and keeps syncing at backoff cadence when the socket can't
+                // connect (airplane-wifi networks strip WS upgrades).
+                let result = if token.is_some() {
+                    RegistryClient::connect_via_transport(
+                        url.clone(),
+                        reg.clone(),
+                        &device_id,
+                        tuning,
+                        Arc::new(WsDerivedRegistryTransport::new(url.clone())),
+                    )
+                    .await
+                } else {
+                    RegistryClient::connect_via_tuned(url.clone(), reg.clone(), &device_id, tuning)
+                        .await
+                };
+                match result {
                     Ok(client) => {
                         let client = Arc::new(client);
                         client.set_presence(now_ms());
@@ -350,6 +398,9 @@ impl WorkspaceHost {
                         }
                         let Some(inner) = weak.upgrade() else { return };
                         *lock(&inner.room) = Some(client.clone());
+                        inner
+                            .room_joined_at
+                            .store(now_ms(), std::sync::atomic::Ordering::Relaxed);
                         inner.bump_changed();
                         tracing::info!(org = %org_id, "registry room joined");
                         drop(inner);
@@ -362,8 +413,17 @@ impl WorkspaceHost {
                         loop {
                             tokio::select! {
                                 event = events.recv() => match event {
-                                    Ok(zeron_sync::RegistryEvent::Applied)
-                                    | Ok(zeron_sync::RegistryEvent::Connected) => {
+                                    Ok(zeron_sync::RegistryEvent::Connected) => {
+                                        let Some(inner) = weak.upgrade() else { return };
+                                        // Re-join: restart the dial gate's
+                                        // warm-up clock (presence map is empty
+                                        // again; silence isn't evidence yet).
+                                        inner
+                                            .room_joined_at
+                                            .store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+                                        inner.bump_changed();
+                                    }
+                                    Ok(zeron_sync::RegistryEvent::Applied) => {
                                         let Some(inner) = weak.upgrade() else { return };
                                         inner.bump_changed();
                                     }
@@ -394,11 +454,17 @@ impl WorkspaceHost {
                             "registry room join failed; retrying");
                     }
                 }
+                // Drain stale online events so only successes DURING this
+                // wait cut it short (our own failed dial doesn't count).
+                while online.try_recv().is_ok() {}
                 tokio::select! {
                     _ = tokio::time::sleep(backoff + join_retry_jitter()) => {
                         backoff = (backoff * 2).min(JOIN_RETRY_CAP);
                     }
                     _ = wake.recv() => {
+                        backoff = JOIN_RETRY_BASE;
+                    }
+                    _ = online.recv() => {
                         backoff = JOIN_RETRY_BASE;
                     }
                     _ = token_changed(&mut token_changes) => {
@@ -424,6 +490,74 @@ impl WorkspaceHost {
         *lock(&self.inner.peer_alive) = Some(hook);
     }
 
+    /// Test seam: write a foreign device row (the relay version gate and the
+    /// dial gate read these; production rows arrive via registry sync).
+    #[doc(hidden)]
+    pub fn upsert_device_row(&self, device: &Device) {
+        if let Err(err) = self.mutate(|doc| doc.upsert_device(device)) {
+            tracing::warn!(error = %err, "device row upsert failed");
+        }
+    }
+
+    /// Dial-gate verdict for `LinkCache` (park dials to registry-dark peers).
+    /// `Dark` requires positive evidence; every ambiguous state — registry
+    /// room down or still in its warm-up window, unknown device, heartbeat in
+    /// the gray zone — stays `Unknown`, because a dead registry room (rows
+    /// down, relay fine: the 2026-08-18 03:45 incident shape) must never
+    /// park the relay. Un-park is presence-driven: heartbeats resume → the
+    /// verdict flips and the peer-alive hook clears any dial cooldown.
+    pub fn peer_liveness(&self, device_id: &str) -> zeron_rpc::PeerLiveness {
+        use zeron_rpc::PeerLiveness::{Dark, Live, Unknown};
+        if device_id == self.inner.config.device_id {
+            return Live;
+        }
+        let now = now_ms();
+        let (connected, live_beat) = {
+            let room = lock(&self.inner.room);
+            match room.as_ref() {
+                Some(room) => (
+                    room.stats().connected,
+                    room.presence().get(device_id).copied(),
+                ),
+                None => (false, None),
+            }
+        };
+        if !connected {
+            return Unknown;
+        }
+        let cached = lock(&self.inner.presence_seen).get(device_id).copied();
+        match live_beat.into_iter().chain(cached).max() {
+            Some(ms) if now.saturating_sub(ms) < PRESENCE_FRESH_MS => Live,
+            Some(ms) if now.saturating_sub(ms) >= DIAL_GATE_DARK_MS => Dark,
+            Some(_) => Unknown,
+            None => {
+                // Never heard this device beat. Silence is only evidence once
+                // OUR room has been joined long enough to have heard it.
+                let joined_at = self
+                    .inner
+                    .room_joined_at
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                if joined_at == 0 || now.saturating_sub(joined_at) < DIAL_GATE_WARMUP_MS {
+                    return Unknown;
+                }
+                // Fall back to the durable row: a device whose last stamped
+                // sighting is ancient AND which isn't beating now is dark.
+                let row_seen = self
+                    .read(|doc| doc.read_devices())
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .find(|d| d.id == device_id)
+                    .and_then(|d| d.last_seen_at)
+                    .map(|at| at.timestamp_millis());
+                match row_seen {
+                    Some(ms) if now.saturating_sub(ms) >= DIAL_GATE_DARK_MS => Dark,
+                    _ => Unknown,
+                }
+            }
+        }
+    }
+
     pub fn device_id(&self) -> &str {
         &self.inner.config.device_id
     }
@@ -432,6 +566,22 @@ impl WorkspaceHost {
         lock(&self.inner.room)
             .as_ref()
             .is_some_and(|room| room.stats().connected)
+    }
+
+    /// True once this replica has applied a server state this process (WS
+    /// hello answer or HTTPS pull) — or when no edge is configured at all
+    /// (local-only: the local table IS the whole truth). Destructive repair
+    /// (the orphan sweep) gates on this: a replica that has not heard from
+    /// the server this boot may be arbitrarily behind (gapped cursor,
+    /// pre-heal, offline at boot), and "row absent locally" on such a view
+    /// is not evidence of deletion.
+    pub fn registry_synced(&self) -> bool {
+        if self.inner.config.edge.is_none() {
+            return true;
+        }
+        lock(&self.inner.room)
+            .as_ref()
+            .is_some_and(|room| room.stats().synced)
     }
 
     /// Probe the registry room's liveness NOW (window-focus sweep). Probes are
@@ -448,6 +598,20 @@ impl WorkspaceHost {
     /// `None` = no room yet (edge-less, or the initial join is still retrying).
     pub fn sync_status(&self) -> Option<zeron_sync::RoomStatsSnapshot> {
         lock(&self.inner.room).as_ref().map(|room| room.stats())
+    }
+
+    /// The registry room's reconnect posture (next-dial deadline + sticky
+    /// last failure) for the connectivity stream. `None` = no room yet.
+    pub fn reconnect_state(&self) -> Option<zeron_sync::ReconnectState> {
+        lock(&self.inner.room)
+            .as_ref()
+            .map(|room| room.reconnect_state())
+    }
+
+    /// Whether this engine was configured with edge transports at all
+    /// (`false` = local profile: connectivity is `Disabled`, hide the pill).
+    pub fn edge_expected(&self) -> bool {
+        self.inner.config.edge.is_some()
     }
 
     // ── registry access helpers ─────────────────────────────────────────────
@@ -489,6 +653,29 @@ impl WorkspaceHost {
         Ok(self.read(|doc| doc.read_sessions())?)
     }
 
+    pub fn change_sidebar_pin(
+        &self,
+        change: &zeron_proto::SidebarPinChange,
+    ) -> Result<(), EngineError> {
+        let synced = self.sync_status().is_some_and(|status| status.synced);
+        self.mutate(|doc| {
+            if self.edge_expected() && !synced && doc.sidebar_preferences().is_none() {
+                return Err(EngineError::Other("Pins are still syncing".into()));
+            }
+            Ok(doc.change_sidebar_pin(change)?)
+        })?;
+        if matches!(
+            change,
+            zeron_proto::SidebarPinChange::Section {
+                change: zeron_proto::SidebarSectionChange::Import { .. }
+            }
+        ) {
+            // The UI removes its legacy copy only after this acknowledgement.
+            self.inner.persist_snapshot()?;
+        }
+        Ok(())
+    }
+
     // ── watches (WatchChats / WatchDevices / merged WatchSessions) ──────────
 
     pub fn watch_chats(&self) -> watch::Receiver<Vec<Chat>> {
@@ -506,6 +693,18 @@ impl WorkspaceHost {
 
     pub fn watch_spaces(&self) -> watch::Receiver<Vec<Space>> {
         self.inner.spaces_tx.subscribe()
+    }
+
+    pub fn watch_sidebar_preferences(&self) -> watch::Receiver<SidebarPreferencesState> {
+        self.inner.sidebar_preferences_tx.subscribe()
+    }
+
+    /// Mutation acknowledgements and watches share the same ordered revision.
+    pub fn sidebar_preferences_snapshot(&self) -> SidebarPreferencesState {
+        let synced = self.sync_status().is_some_and(|status| status.synced);
+        let doc = lock(&self.inner.reg);
+        self.inner.publish_sidebar_preferences(&doc, synced);
+        self.inner.sidebar_preferences_tx.borrow().clone()
     }
 
     /// WatchSessions source: remote devices' rows from the registry merged with
@@ -561,16 +760,15 @@ impl WorkspaceHost {
     /// older clocks — fields the claim never wrote (`config`, `title`) must
     /// still land then.
     ///
-    /// Spaces invariant: every chat belongs to a space, so the claim resolves an
-    /// own-device space matching `cwd` — or auto-creates one (gitDetected false;
-    /// SpacesSync corrects on its next pass). A cwd-less claim (e.g. note_message
-    /// racing ahead of the run command) leaves `spaceId` unset; the row is
-    /// invisible to the UI until a spaced claim/create lands.
+    /// Resolve project cwd claims to a space. The portable home marker `~`
+    /// is the composer's projectless target; preserve it without minting a
+    /// project when the run outruns createChat on the registry channel.
     pub fn claim_chat(&self, chat_id: &str, cwd: Option<&str>) -> Result<(), EngineError> {
         if self.read(|doc| doc.chat(chat_id))?.is_some() {
             return Ok(());
         }
         let space_id = match cwd {
+            Some("~" | "~/") => None,
             Some(cwd) => Some(self.space_for_path(cwd)?),
             None => None,
         };
@@ -700,6 +898,20 @@ impl WorkspaceHost {
         config: Option<ChatConfig>,
         cwd: Option<String>,
     ) -> Result<(), EngineError> {
+        self.create_chat_with_parent(chat_id, space_id, device_id, config, cwd, None)
+    }
+
+    /// [`create_chat`](Self::create_chat) recording the creating chat
+    /// (`parentChatId`) — the Zeron MCP's orchestration link.
+    pub fn create_chat_with_parent(
+        &self,
+        chat_id: &str,
+        space_id: Option<&str>,
+        device_id: Option<&str>,
+        config: Option<ChatConfig>,
+        cwd: Option<String>,
+        parent_chat_id: Option<String>,
+    ) -> Result<(), EngineError> {
         if self.read(|doc| doc.chat(chat_id))?.is_some() {
             return Ok(()); // idempotent: optimistic client retries never duplicate
         }
@@ -733,6 +945,7 @@ impl WorkspaceHost {
                 })),
                 branch: None,
                 checkout_id: None,
+                source_context: None,
                 config,
                 last_message_preview: None,
                 last_message_at: None,
@@ -745,6 +958,7 @@ impl WorkspaceHost {
                 harness_session_cwd: None,
                 space_id: space.as_ref().map(|s| s.id.clone()),
                 last_seen_at: None,
+                parent_chat_id: parent_chat_id.filter(|p| !p.trim().is_empty()),
             })
         })?;
         Ok(())
@@ -919,6 +1133,14 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.set_chat_branch(chat_id, branch))?)
     }
 
+    pub fn set_chat_source_context(
+        &self,
+        chat_id: &str,
+        context: &zeron_proto::ConversationSourceContext,
+    ) -> Result<bool, EngineError> {
+        Ok(self.mutate(|doc| doc.set_chat_source_context(chat_id, context))?)
+    }
+
     /// Retarget a chat onto another folder (mid-session switch to an existing
     /// worktree). Resume is cwd-scoped — the next run there starts fresh.
     pub fn set_chat_cwd(&self, chat_id: &str, cwd: &str) -> Result<bool, EngineError> {
@@ -955,21 +1177,82 @@ impl WorkspaceHostInner {
     }
 
     fn publish(&self) {
-        match lock(&self.reg).read_all() {
+        self.publish_lists(false);
+    }
+
+    fn publish_lists(&self, clock_tick: bool) {
+        let registry_synced = lock(&self.room)
+            .as_ref()
+            .is_some_and(|room| room.stats().synced);
+        let snapshot = {
+            let mut doc = lock(&self.reg);
+            match doc.reconcile_sidebar_pins(registry_synced) {
+                Ok(true) => {
+                    // Persist and transmit cleanup just like a user mutation.
+                    self.bump_changed();
+                    if let Some(room) = lock(&self.room).as_ref() {
+                        room.nudge();
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => tracing::warn!(%error, "sidebar pin cleanup failed"),
+            }
+            self.publish_sidebar_preferences(&doc, registry_synced);
+            doc.read_all()
+        };
+        match snapshot {
             Ok(mut state) => {
                 self.overlay_presence(&mut state.devices);
-                // send_replace, NOT send: `watch::Sender::send` drops the value when
-                // no receiver exists yet, so a stream subscribed later would start
-                // from a stale snapshot (found the hard way by the e2e smoke).
-                self.chats_tx.send_replace(state.chats);
-                self.devices_tx.send_replace(state.devices);
-                self.sessions_tx.send_replace(state.sessions);
-                self.spaces_tx.send_replace(state.spaces);
+                // Retain the latest value even with no subscribers, but don't
+                // wake every list for unrelated registry/presence changes.
+                publish_if_changed(&self.chats_tx, state.chats);
+                // The periodic presence tick also drives time-based expiry.
+                // Unrelated registry writes need no synthetic device event.
+                if clock_tick {
+                    self.devices_tx.send_replace(state.devices);
+                } else {
+                    publish_if_changed(&self.devices_tx, state.devices);
+                }
+                publish_if_changed(&self.sessions_tx, state.sessions);
+                publish_if_changed(&self.spaces_tx, state.spaces);
             }
             Err(err) => {
                 tracing::warn!(error = %err, "registry read failed");
             }
         }
+    }
+
+    /// Called under the registry lock so publications cannot overtake one another.
+    fn publish_sidebar_preferences(&self, doc: &RegistryDoc, synced: bool) {
+        let preferences = doc.sidebar_preferences();
+        let initialized = preferences.is_some();
+        let sections = preferences
+            .as_ref()
+            .map(|p| p.sections.clone())
+            .unwrap_or_default();
+        let pins = preferences
+            .map(|p| p.pinned_session_ids)
+            .unwrap_or_default();
+        self.sidebar_preferences_tx.send_if_modified(|current| {
+            // Readiness is sticky for this host. A caller that sampled stats
+            // before another publisher acquired the lock must not regress it.
+            let synced = synced || current.synced;
+            if current.synced == synced
+                && current.initialized == initialized
+                && current.pinned_session_ids == pins
+                && current.sections == sections
+            {
+                return false;
+            }
+            *current = SidebarPreferencesState {
+                revision: current.revision + 1,
+                synced,
+                initialized,
+                pinned_session_ids: pins,
+                sections,
+            };
+            true
+        });
     }
 
     /// Fold the 15s presence heartbeats into the device rows' `lastSeenAt`
@@ -1076,17 +1359,19 @@ impl WorkspaceHostInner {
     }
 
     fn save_snapshot(&self) {
-        let bytes = lock(&self.reg).to_bytes();
-        match bytes {
-            Ok(bytes) => {
-                if let Err(err) = self.store.save_snapshot(REGISTRY_DOC_ID, &bytes) {
-                    tracing::warn!(error = %err, "registry snapshot save failed");
-                }
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "registry snapshot export failed");
-            }
+        if let Err(error) = self.persist_snapshot() {
+            tracing::warn!(%error, "registry snapshot save failed");
         }
+    }
+
+    fn persist_snapshot(&self) -> Result<(), EngineError> {
+        // Keep export and disk write serialized: an older background snapshot
+        // must not overwrite an acknowledged migration's durable snapshot.
+        let doc = lock(&self.reg);
+        let bytes = doc.to_bytes()?;
+        self.store
+            .save_snapshot(REGISTRY_DOC_ID, &bytes)
+            .map_err(|error| EngineError::Other(format!("registry snapshot save failed: {error}")))
     }
 
     /// Presence heartbeat — a memory-only frame on the room, never a row write.
@@ -1102,7 +1387,7 @@ impl WorkspaceHostInner {
 /// checkout (`.git` is a directory), a non-repo folder, or any other layout
 /// (bare-repo worktrees have no `<root>` working copy to attribute to). Pure
 /// fs reads — no git subprocess; this runs on the synchronous claim path.
-fn linked_worktree_root(path: &std::path::Path) -> Option<String> {
+pub(crate) fn linked_worktree_root(path: &std::path::Path) -> Option<String> {
     let gitfile = path.join(".git");
     if !std::fs::metadata(&gitfile).ok()?.is_file() {
         return None;
@@ -1182,8 +1467,8 @@ async fn relay_probe_task(weak: Weak<WorkspaceHostInner>) {
         if stale.is_empty() {
             continue;
         }
-        let Some(bearer) = edge.bearer().await else {
-            continue; // signed out
+        let Ok(bearer) = edge.bearer().await else {
+            continue; // no usable token yet
         };
         let mut refreshed = false;
         for device_id in stale {
@@ -1251,7 +1536,9 @@ async fn workspace_task(weak: Weak<WorkspaceHostInner>, mut changed_rx: watch::R
             _ = tokio::time::sleep_until(sleep_until), if save_deadline.is_some() => {
                 save_deadline = None;
                 let Some(inner) = weak.upgrade() else { break };
-                inner.save_snapshot();
+                if let Err(error) = tokio::task::spawn_blocking(move || inner.save_snapshot()).await {
+                    tracing::warn!(%error, "registry snapshot worker failed");
+                }
             }
             _ = presence.tick() => {
                 let Some(inner) = weak.upgrade() else { break };
@@ -1259,10 +1546,21 @@ async fn workspace_task(weak: Weak<WorkspaceHostInner>, mut changed_rx: watch::R
                 // Re-publish on the same cadence: remote heartbeats decay when a
                 // device goes silent, and watchers (the UI online dot, "host
                 // offline" hints) need a tick to observe that staleness.
-                inner.publish();
+                inner.publish_lists(true);
             }
         }
     }
+}
+
+fn publish_if_changed<T: PartialEq>(sender: &watch::Sender<T>, value: T) {
+    sender.send_if_modified(|current| {
+        if *current == value {
+            false
+        } else {
+            *current = value;
+            true
+        }
+    });
 }
 
 fn device_name_on_boot(existing_name: Option<&str>, detected_name: &str) -> String {
@@ -1275,9 +1573,280 @@ fn device_name_on_boot(existing_name: Option<&str>, detected_name: &str) -> Stri
         .to_string()
 }
 
+/// Plain-HTTPS registry pull/push derived from the SAME WebSocket URL
+/// provider the dial uses (`wss://…/registry/{org}/ws?token=…&device=…`):
+/// swap the scheme, swap the `/ws` leaf for `/rows` or `/push`, keep the
+/// fresh token+device the provider already mints per attempt. No second
+/// auth path to maintain, and the `?beat=1` keeps presence alive for a
+/// device that can only reach the edge over HTTPS.
+struct WsDerivedRegistryTransport {
+    url: Arc<dyn zeron_sync::UrlProvider>,
+    client: reqwest::Client,
+}
+
+impl WsDerivedRegistryTransport {
+    fn new(url: Arc<dyn zeron_sync::UrlProvider>) -> Self {
+        Self {
+            url,
+            client: reqwest::Client::new(),
+        }
+    }
+
+    async fn leaf_url(
+        provider: &Arc<dyn zeron_sync::UrlProvider>,
+        leaf: &str,
+    ) -> Result<(reqwest::Url, Option<String>), zeron_sync::SyncError> {
+        let ws = provider.url().await?;
+        let mut u = reqwest::Url::parse(&ws)
+            .map_err(|e| zeron_sync::SyncError::Protocol(format!("bad ws url: {e}")))?;
+        let scheme = if u.scheme() == "wss" { "https" } else { "http" };
+        let _ = u.set_scheme(scheme);
+        let path = u.path().to_string();
+        let Some(base) = path.strip_suffix("/ws") else {
+            return Err(zeron_sync::SyncError::Protocol(
+                "ws url without /ws leaf".into(),
+            ));
+        };
+        let new_path = format!("{base}/{leaf}");
+        u.set_path(&new_path);
+        // Move the WS URL's ?token= into a bearer header (HTTP supports
+        // headers; query strings can reach request logs). Other params
+        // (device) stay.
+        let token = u
+            .query_pairs()
+            .find(|(k, _)| k == "token")
+            .map(|(_, v)| v.into_owned());
+        let kept: Vec<(String, String)> = u
+            .query_pairs()
+            .filter(|(k, _)| k != "token")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        u.query_pairs_mut().clear();
+        for (k, v) in kept {
+            u.query_pairs_mut().append_pair(&k, &v);
+        }
+        Ok((u, token))
+    }
+}
+
+impl zeron_sync::RegistryTransport for WsDerivedRegistryTransport {
+    fn fetch(
+        &self,
+        since: u64,
+    ) -> futures::future::BoxFuture<'static, Result<String, zeron_sync::SyncError>> {
+        let provider = self.url.clone();
+        let client = self.client.clone();
+        Box::pin(async move {
+            let (mut u, token) = Self::leaf_url(&provider, "rows").await?;
+            u.query_pairs_mut()
+                .append_pair("since", &since.to_string())
+                .append_pair("beat", "1");
+            let mut req = client.get(u);
+            if let Some(token) = token {
+                req = req.bearer_auth(token);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| zeron_sync::SyncError::WebSocket(describe_http_error(e)))?;
+            if !resp.status().is_success() {
+                return Err(zeron_sync::SyncError::Protocol(format!(
+                    "registry pull http {}",
+                    resp.status()
+                )));
+            }
+            resp.text()
+                .await
+                .map_err(|e| zeron_sync::SyncError::WebSocket(describe_http_error(e)))
+        })
+    }
+
+    fn push(
+        &self,
+        body: String,
+    ) -> futures::future::BoxFuture<'static, Result<String, zeron_sync::SyncError>> {
+        let provider = self.url.clone();
+        let client = self.client.clone();
+        Box::pin(async move {
+            let (u, token) = Self::leaf_url(&provider, "push").await?;
+            let mut req = client
+                .post(u)
+                .header("content-type", "application/json")
+                .body(body);
+            if let Some(token) = token {
+                req = req.bearer_auth(token);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| zeron_sync::SyncError::WebSocket(describe_http_error(e)))?;
+            if !resp.status().is_success() {
+                return Err(zeron_sync::SyncError::Protocol(format!(
+                    "registry push http {}",
+                    resp.status()
+                )));
+            }
+            resp.text()
+                .await
+                .map_err(|e| zeron_sync::SyncError::WebSocket(describe_http_error(e)))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{device_name_on_boot, linked_worktree_root};
+
+    #[tokio::test]
+    async fn registry_http_sync_retains_dns_cause() {
+        use super::*;
+        use crate::http_error::test_support::FailingDns;
+        use zeron_sync::RegistryTransport;
+
+        let dns = Arc::new(FailingDns::default());
+        let transport = WsDerivedRegistryTransport {
+            url: Arc::new(zeron_sync::StaticUrl(
+                "wss://edge.invalid/registry/org/ws?token=token-secret".into(),
+            )),
+            client: dns.client(),
+        };
+        let pull = transport.fetch(0).await.unwrap_err();
+        let push = transport.push("{}".into()).await.unwrap_err();
+        for error in [pull, push] {
+            let message = error.to_string();
+            assert!(message.contains("injected DNS lookup failure"), "{message}");
+            assert!(!message.contains("token-secret"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn presence_publish_keeps_unchanged_lists_quiet_and_late_subscribers_current() {
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = WorkspaceHost::open(
+            Arc::new(DocsStore::open(dir.path()).unwrap()),
+            WorkspaceHostConfig {
+                device_id: "test-device".into(),
+                device_name: "Test device".into(),
+                platform: "macos".into(),
+                org_id: "test-org".into(),
+                user_id: "test-user".into(),
+                edge: None,
+            },
+        )
+        .unwrap();
+        let chats = host.watch_chats();
+        let sessions = host.watch_session_rows();
+        let mut spaces = host.watch_spaces();
+        let devices = host.watch_devices();
+
+        host.inner.publish();
+        assert!(!chats.has_changed().unwrap());
+        assert!(!sessions.has_changed().unwrap());
+        assert!(!spaces.has_changed().unwrap());
+        assert!(!devices.has_changed().unwrap());
+        host.inner.publish_lists(true);
+        assert!(
+            devices.has_changed().unwrap(),
+            "presence expiry still ticks"
+        );
+        assert!(!chats.has_changed().unwrap());
+        assert!(!sessions.has_changed().unwrap());
+        assert!(!spaces.has_changed().unwrap());
+
+        host.create_space("space", "test-device", "/project", None, false)
+            .unwrap();
+        host.inner.publish();
+        assert!(
+            spaces.has_changed().unwrap(),
+            "real changes must wake readers"
+        );
+        assert_eq!(spaces.borrow_and_update()[0].id, "space");
+        assert!(!chats.has_changed().unwrap());
+        assert!(!sessions.has_changed().unwrap());
+        drop(spaces);
+
+        host.rename_space("space", Some("Renamed")).unwrap();
+        host.inner.publish();
+        assert_eq!(
+            host.watch_spaces().borrow()[0].name.as_deref(),
+            Some("Renamed")
+        );
+    }
+
+    #[tokio::test]
+    async fn sidebar_preferences_watch_preserves_explicit_empty_state() {
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = WorkspaceHost::open(
+            Arc::new(DocsStore::open(dir.path()).unwrap()),
+            WorkspaceHostConfig {
+                device_id: "test-device".into(),
+                device_name: "Test device".into(),
+                platform: "macos".into(),
+                org_id: "test-org".into(),
+                user_id: "test-user".into(),
+                edge: None,
+            },
+        )
+        .unwrap();
+        let mut preferences = host.watch_sidebar_preferences();
+        assert!(!preferences.borrow().initialized);
+
+        host.change_sidebar_pin(&zeron_proto::SidebarPinChange::Unpin {
+            session_id: "absent".into(),
+        })
+        .unwrap();
+        host.inner.publish();
+        assert!(preferences.has_changed().unwrap());
+        let state = preferences.borrow_and_update();
+        assert!(state.initialized);
+        assert!(!state.synced);
+        assert!(state.pinned_session_ids.is_empty());
+        let first_revision = state.revision;
+        drop(state);
+        let acknowledgement = host.sidebar_preferences_snapshot();
+        assert_eq!(acknowledgement.revision, first_revision);
+        assert!(
+            !preferences.has_changed().unwrap(),
+            "unchanged acknowledgements must not churn watches"
+        );
+        host.create_chat("cached", None, Some("test-device"), None, None)
+            .unwrap();
+        host.change_sidebar_pin(&zeron_proto::SidebarPinChange::Pin {
+            session_id: "cached".into(),
+            after: None,
+            before: None,
+        })
+        .unwrap();
+        let acknowledgement = host.sidebar_preferences_snapshot();
+        assert!(acknowledgement.revision > first_revision);
+        assert_eq!(*preferences.borrow(), acknowledgement);
+        host.change_sidebar_pin(&zeron_proto::SidebarPinChange::Section {
+            change: zeron_proto::SidebarSectionChange::Create {
+                id: "focus".into(),
+                name: "Focus".into(),
+            },
+        })
+        .unwrap();
+        let sections = host.sidebar_preferences_snapshot();
+        assert!(sections.revision > acknowledgement.revision);
+        assert_eq!(sections.sections[0].name, "Focus");
+        assert_eq!(*preferences.borrow(), sections);
+        host.change_sidebar_pin(&zeron_proto::SidebarPinChange::Section {
+            change: zeron_proto::SidebarSectionChange::Collapse {
+                id: "focus".into(),
+                collapsed: true,
+            },
+        })
+        .unwrap();
+        let collapsed = host.sidebar_preferences_snapshot();
+        assert!(collapsed.revision > sections.revision);
+        assert!(collapsed.sections[0].collapsed);
+        assert_eq!(*preferences.borrow(), collapsed);
+    }
 
     #[test]
     fn boot_repairs_the_legacy_unknown_device_sentinel() {

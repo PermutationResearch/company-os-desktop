@@ -2,7 +2,9 @@
 resolver = "2"
 members = [
     "crates/company-os-viewport",
+    "crates/theme",
     "crates/proto",
+    "crates/preview",
     "crates/doc",
     "crates/sync",
     "crates/harness",
@@ -13,17 +15,23 @@ members = [
     "crates/syntax",
     "crates/secret-broker",
     "crates/device",
+    "crates/markdown",
+    "crates/mobile",
+    "crates/client",
+    "crates/mcp",
+    "crates/text",
     "apps/zeron",
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.99"
 edition = "2024"
 license = "MIT"
 publish = false
 
 [workspace.dependencies]
 zeron-proto = { path = "crates/proto" }
+zeron-preview = { path = "crates/preview" }
 zeron-doc = { path = "crates/doc" }
 zeron-sync = { path = "crates/sync" }
 zeron-harness = { path = "crates/harness" }
@@ -35,6 +43,12 @@ zeron-syntax = { path = "crates/syntax" }
 company-os-viewport = { path = "crates/company-os-viewport" }
 secret-broker = { path = "crates/secret-broker" }
 company-os-device = { path = "crates/device" }
+zeron-markdown = { path = "crates/markdown" }
+zeron-mobile = { path = "crates/mobile" }
+zeron-client = { path = "crates/client" }
+zeron-theme = { path = "crates/theme" }
+zeron-mcp = { path = "crates/mcp" }
+zeron-text = { path = "crates/text" }
 
 # CRDT
 loro = "1.13"
@@ -43,7 +57,10 @@ loro = "1.13"
 # frames, cross-checked by its js_snapshots tests).
 loro-protocol = "0.3"
 
-# gpui — the wingleeio/zed fork: upstream f14fea9 + commits on
+# gpui — zeronsh/zui, extracted from wingleeio/zed e2ddcc6 with identical
+# crate sources; adds bounded blur passes and shared Gaussian weights.
+# Removes GPL tracing crates and composites deferred GPUI content above native macOS views.
+# Preserved fork history: upstream f14fea9 + commits on
 # `comet/edge-fade-horizontal` (tip of `comet/line-wrap-closing-punctuation`
 # + 5d1f83d horizontal per-pixel EdgeFade for quads/images; rebase when bumping the
 # upstream rev): a6bf17c fixes BOTH wrap-rule copies (LineWrapper +
@@ -60,15 +77,20 @@ loro-protocol = "0.3"
 # per-pixel EdgeFade for quads/images (true fade-into-glass), and
 # object-fit Cover cropping via atlas-tile UVs so image corner radii hold;
 # 8a8954c switches the macOS blurred view to UnderWindowBackground (macOS 26
-# stopped vending CABackdropLayer for Selection — window blur went dead).
-gpui = { git = "https://github.com/wingleeio/zed", rev = "5d1f83d9f27a19bec1fb241dc33b42238af9cf8d" }
-gpui_platform = { git = "https://github.com/wingleeio/zed", rev = "5d1f83d9f27a19bec1fb241dc33b42238af9cf8d", features = [
+# stopped vending CABackdropLayer for Selection — window blur went dead);
+# b68970e rasterizes BackdropBlur in the wgpu renderer (frosted floats on
+# Linux — the Metal path's snapshot/blur/composite, ported).
+# Paint-time rounded image masks (#9), bounded Windows backdrop blur and
+# translucent compositing, plus blur-aware scene batching (#10).
+gpui = { git = "https://github.com/zeronsh/zui", rev = "18a89af04cfe079d55275b111ac349d5640d9cda" }
+gpui_platform = { git = "https://github.com/zeronsh/zui", rev = "18a89af04cfe079d55275b111ac349d5640d9cda", features = [
     "wayland",
     "x11",
     "font-kit",
     "runtime_shaders",
 ] }
-gpui_tokio = { git = "https://github.com/wingleeio/zed", rev = "5d1f83d9f27a19bec1fb241dc33b42238af9cf8d" }
+gpui_tokio = { git = "https://github.com/zeronsh/zui", rev = "18a89af04cfe079d55275b111ac349d5640d9cda" }
+gpui-base = { git = "https://github.com/zeronsh/gpui-component", rev = "103f13da91ff2c7c52941bdc2b1910f29716dc19" }
 
 # diffs
 similar = "2"
@@ -85,16 +107,25 @@ async-trait = "0.1"
 # serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+json5 = "0.4"
+# antigravity writes `settings.json` but reads it back with `hjson.load`, so a
+# user's comments and unquoted keys have to survive our read of the same file.
+deser-hjson = "2.2"
+plist = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 # storage
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 # misc
-# Global allocator for the binaries: returns freed pages to the OS. System
-# malloc (macOS libmalloc especially) retains the churn high-water mark as
-# permanent RSS - measured as the top residency cause in docs/memory-plan.md.
-mimalloc = "0.1"
+# Global allocator on macOS only: libmalloc retains the churn high-water mark
+# as permanent RSS - measured as the top residency cause in
+# docs/memory-plan.md. Pinned to mimalloc v2: the crate's default (v3.3.2)
+# has the same watermark pathology itself - transient streaming/render churn
+# became permanent RSS (~6x glibc growth, daemon at 908MB for 7.3MB of docs,
+# no idle recovery). Linux stays on glibc, which measured flat on the same
+# workloads.
+mimalloc = { version = "0.1", features = ["v2"] }
 anyhow = "1"
 tempfile = "3"
 thiserror = "2"
@@ -112,13 +143,20 @@ rand = "0.8"
 hex = "0.4"
 serde_yaml = "0.9"
 semver = "1"
+zip = { version = "7.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 notify = "7"
 portable-pty = "0.8"
 alacritty_terminal = "0.26"
 pulldown-cmark = "0.12"
 unicode-segmentation = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+unicode-width = "0.2"
+fontdb = "0.23"
+ttf-parser = "0.25.1"
+# Packaged GUI apps do not inherit shell proxy variables; honor the macOS and
+# Windows system proxy for provider usage probes and other HTTP clients.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "system-proxy"] }
 ignore = "0.4"
+nucleo-matcher = "0.3"
 
 [patch.crates-io]
 # Both upstream crates are archived at their latest published versions. These
@@ -138,3 +176,20 @@ opt-level = 0
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# Mobile core (scripts/ios/build-core.sh). Always optimized — layout and sync
+# run on the phone's hot paths, so even Debug app builds link an -O core.
+[profile.mobile]
+inherits = "release"
+lto = false
+strip = false
+debug = "line-tables-only"
+incremental = true
+codegen-units = 16
+
+# TestFlight/App Store archives.
+[profile.mobile-dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

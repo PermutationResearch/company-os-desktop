@@ -11,16 +11,26 @@
 //!   hunk header, and diff line is its own row (the flat model Zed's editor
 //!   uses for its project diff: only the visible slice materializes, and a
 //!   collapsed file's body rows are removed from the list outright, not
-//!   hidden); each section collapses with a 180 ms height tween on a
+//!   hidden); nowrap sections collapse with a 180 ms height tween on a
 //!   clipped stand-in row (analytic heights, capped to what the clip can
-//!   reveal) and a 200 ms chevron transition;
+//!   reveal), while variable-height wrapped sections settle immediately;
 //! - syntax highlight reuses the markdown tokenizer per diff line, computed
 //!   time-sliced on the background executor and applied as paint-only run
 //!   colors (layout never changes);
 //! - scopes (t3code parity): *Working tree* rides the watch stream; *Branch
 //!   changes* (vs a selectable base ref, default branch preselected) and
 //!   *Latest turn* fetch one-shot `GetCheckoutDiff` captures, refreshed when
-//!   the watch checksum says the tree moved.
+//!   the watch checksum says the tree moved;
+//! - two layouts ([`DiffMode`], toolbar toggle, persisted): *unified* stacks
+//!   old and new; *split* pairs each hunk's deletions against its additions
+//!   into one row with two columns. Split is a pure re-flatten of the same
+//!   parse — the row model, virtualization, folds, and highlights are shared.
+//!   Its left column is inert: notes are cited against the post-change file,
+//!   so only the right column takes a `+` (already-staged old-side notes
+//!   still show their cards).
+//! - long-line wrapping is a persisted toolbar choice. It only changes the
+//!   code plane: gutters, comment affordances, and sticky headers stay fixed,
+//!   while the virtual list measures each logical row's resulting height.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -31,12 +41,17 @@ use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable as _, ListAlignment, ListState,
     SharedString, Subscription, Task, Window, div, font, list, prelude::*, px,
 };
+use unicode_width::UnicodeWidthChar as _;
 
 use zeron_proto::{Chat, CheckoutDiff, GitHistoryCommit};
 use zeron_rpc::methods;
 
+use crate::comments::{self, CommentSide, ReviewComment};
 use crate::composer::{ComposerInput, ComposerInputEvent};
-use crate::history::{GitHistory, GitHistoryCount, GitHistoryEvent, GitHistoryFetchButton};
+use crate::history::{
+    GitHistory, GitHistoryCount, GitHistoryEvent, GitHistoryFetchButton, GitHistorySearchControl,
+    GitHistoryViewButton,
+};
 use crate::markdown::render;
 use crate::motion::{self, AnimationExt as _, CHEVRON, COLLAPSE};
 use crate::popover::{self, Popup};
@@ -48,7 +63,13 @@ use zeron_syntax::LanguageId as Lang;
 // Layout numbers (analytic — they drive the fold tween)
 // ---------------------------------------------------------------------------
 
-pub const FILE_HEADER_HEIGHT: f32 = 36.0;
+pub const FILE_HEADER_HEIGHT: f32 = crate::surface_chrome::HEADER_HEIGHT;
+const STICKY_FILE_HEADER_BLUR: f32 = 16.0;
+/// Coverage of the theme's content-plane tint over the sticky header blur.
+/// Light needs substantially more coverage: dark text is much more vulnerable
+/// to rows ghosting through the blur than light text is on a dark tint.
+const STICKY_FILE_HEADER_TINT_ALPHA_DARK: f32 = 0.40;
+const STICKY_FILE_HEADER_TINT_ALPHA_LIGHT: f32 = 0.85;
 pub const HUNK_HEADER_HEIGHT: f32 = 28.0;
 pub const DIFF_LINE_HEIGHT: f32 = 21.0;
 pub const NOTICE_HEIGHT: f32 = 24.0;
@@ -59,7 +80,62 @@ pub const GUTTER_WIDTH: f32 = 36.0;
 pub const MARKER_WIDTH: f32 = 28.0;
 /// Width of the coloured accent bar on the left edge of +/− rows.
 pub const ACCENT_BAR_WIDTH: f32 = 3.0;
+/// The marker column in split mode: each half pays for its own, so it is
+/// narrower than [`MARKER_WIDTH`] to leave the code the room.
+pub const SPLIT_MARKER_WIDTH: f32 = 18.0;
+/// Hairline between the two split columns.
+pub const SPLIT_DIVIDER_WIDTH: f32 = 1.0;
 const DIFF_TEXT_SIZE: f32 = 12.0;
+const DIFF_TAB_SIZE: usize = 4;
+/// One shared `code_font_size` setting drives several surfaces that never
+/// agreed on a size historically. Each scales off its own baseline so the
+/// default setting reproduces the size that surface always had, and a
+/// user-chosen size moves them all while keeping those proportions.
+const DIFF_TEXT_SIZE_RATIO: f32 = DIFF_TEXT_SIZE / crate::typography::CODE_FONT_SIZE_DEFAULT;
+
+/// Size of the painted diff body text, and the size the column measurement in
+/// [`DiffHorizontalGeometry::resolve`] must use: they desync otherwise.
+fn diff_text_size(theme: &Theme) -> f32 {
+    crate::typography::clamp_font_size(theme.code_font_size * DIFF_TEXT_SIZE_RATIO)
+}
+
+/// The row box and the painted line box must agree, or code clips once the
+/// user moves the code font size off [`DIFF_TEXT_SIZE`].
+fn diff_line_height(theme: &Theme) -> f32 {
+    diff_text_size(theme) * (DIFF_LINE_HEIGHT / DIFF_TEXT_SIZE)
+}
+
+const UNIFIED_CODE_PADDING_LEFT: f32 = 12.0;
+const SPLIT_CODE_PADDING_LEFT: f32 = 6.0;
+/// Breathing room after the widest source line when scrolled fully right.
+const CODE_PADDING_RIGHT: f32 = 24.0;
+
+/// How the diff is laid out. Persisted in `ui-settings.json` (`diffSplit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiffMode {
+    /// One column: deletions above additions (the classic patch reading).
+    #[default]
+    Unified,
+    /// Two columns: old on the left, new on the right, paired per hunk.
+    Split,
+}
+
+impl DiffMode {
+    pub fn from_split(split: bool) -> Self {
+        if split { Self::Split } else { Self::Unified }
+    }
+
+    pub fn is_split(self) -> bool {
+        self == Self::Split
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Unified => Self::Split,
+            Self::Split => Self::Unified,
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Patch model + parser (pure)
@@ -200,6 +276,134 @@ impl FileDiff {
 pub fn gutter_width(file: &FileDiff) -> f32 {
     let digits = file.max_line.max(1).ilog10() + 1;
     (digits as f32 * 6.6 + 8.0 + 6.0).max(GUTTER_WIDTH)
+}
+
+/// Width inputs that are independent of the active window's font metrics.
+/// They are computed once with the parsed patch, off the render path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DiffHorizontalGeometry {
+    max_code_columns: usize,
+    max_gutter_width: f32,
+}
+
+impl DiffHorizontalGeometry {
+    fn from_file(file: &FileDiff) -> Self {
+        let max_code_columns = file
+            .hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .map(|line| visual_columns(&line.text))
+            .max()
+            .unwrap_or(0);
+        let max_gutter_width = gutter_width(file);
+        Self {
+            max_code_columns,
+            max_gutter_width,
+        }
+    }
+}
+
+/// Measure the same runs the row paints. Color boundaries can break kerning
+/// and ligatures on native platforms even when every run uses the same font.
+fn max_shaped_text_width(
+    file: &FileDiff,
+    highlights: Option<&DiffHighlights>,
+    theme: &Theme,
+    text_system: &gpui::WindowTextSystem,
+) -> f32 {
+    let mono = font(theme.font_mono.clone());
+    let size = px(diff_text_size(theme));
+    let column_width = text_system
+        .ch_advance(text_system.resolve_font(&mono), size)
+        .unwrap_or(size * 0.6)
+        .as_f32();
+    file.hunks
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .fold(0.0f32, |widest, line| {
+            let runs = line_runs(line, highlights, theme);
+            let shaped = text_system
+                .shape_line(line.text.clone().into(), size, &runs, None)
+                .width()
+                .as_f32();
+            // Preserve the old column estimate as a floor, including tab stops.
+            widest
+                .max(shaped)
+                .max(visual_columns(&line.text) as f32 * column_width)
+        })
+}
+
+/// Count terminal-style display columns, including tab stops and wide
+/// Unicode glyphs. This is only a floor; actual shaped runs determine the extent.
+fn visual_columns(text: &str) -> usize {
+    text.chars().fold(0usize, |columns, ch| {
+        if ch == '\t' {
+            columns + (DIFF_TAB_SIZE - columns % DIFF_TAB_SIZE)
+        } else {
+            columns + ch.width().unwrap_or(0)
+        }
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DiffHorizontalMetrics {
+    max_text_width: f32,
+    max_gutter_width: f32,
+}
+
+impl DiffHorizontalMetrics {
+    /// Compensating for the file-local gutter keeps every unified code
+    /// viewport's effective scroll range identical.
+    fn unified_content_width(self, gutter_width: f32) -> f32 {
+        self.max_text_width
+            + UNIFIED_CODE_PADDING_LEFT
+            + CODE_PADDING_RIGHT
+            + 2.0 * (self.max_gutter_width - gutter_width)
+    }
+
+    /// Split has one gutter per half. Both halves use this same extent so old
+    /// and new remain synchronized even when one side is a filler.
+    fn split_content_width(self, gutter_width: f32) -> f32 {
+        self.max_text_width
+            + SPLIT_CODE_PADDING_LEFT
+            + CODE_PADDING_RIGHT
+            + (self.max_gutter_width - gutter_width)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DiffCodeWidth {
+    /// Inline tool diffs keep their existing local clipping behavior.
+    Clipped,
+    /// Changes rows expose a stable intrinsic code width.
+    Scrollable(DiffHorizontalMetrics),
+    /// Changes rows consume their viewport width and grow vertically.
+    Wrapped,
+}
+
+#[derive(Clone)]
+struct DiffCodeScroll {
+    handle: gpui::ScrollHandle,
+    id: SharedString,
+}
+
+#[derive(Clone)]
+struct DiffCodeScrollContext {
+    handle: gpui::ScrollHandle,
+    prefix: SharedString,
+}
+
+impl DiffCodeScrollContext {
+    fn slot(&self, suffix: impl std::fmt::Display) -> DiffCodeScroll {
+        DiffCodeScroll {
+            handle: self.handle.clone(),
+            id: SharedString::from(format!("{}-{suffix}", self.prefix)),
+        }
+    }
+}
+
+fn reset_horizontal_scroll(handle: &gpui::ScrollHandle) {
+    handle.set_offset(gpui::Point::default());
 }
 
 fn strip_git_prefix(path: &str) -> &str {
@@ -442,10 +646,179 @@ pub fn truncate_file_lines(file: &mut FileDiff, max_lines: usize) {
 /// Analytic expanded-body height — drives the 180 ms fold tween without
 /// measurement.
 pub fn body_height(file: &FileDiff) -> f32 {
-    let notices = file_notices(file).len() as f32 * NOTICE_HEIGHT;
-    let hunks = file.hunks.len() as f32 * HUNK_HEADER_HEIGHT;
-    let lines: usize = file.hunks.iter().map(|h| h.lines.len()).sum();
-    notices + hunks + lines as f32 * DIFF_LINE_HEIGHT + BODY_BOTTOM_PAD
+    body_height_with(file, &[], None, DiffMode::Unified, DIFF_LINE_HEIGHT)
+}
+
+pub fn body_height_with(
+    file: &FileDiff,
+    comments: &[ReviewComment],
+    draft: Option<(CommentSide, u32)>,
+    mode: DiffMode,
+    line_h: f32,
+) -> f32 {
+    body_rows(0, file, comments, draft, mode)
+        .iter()
+        .map(|row| row.height(comments, line_h))
+        .sum()
+}
+
+/// One split row: indices into the hunk's lines for the left (old) and right
+/// (new) column. `None` on a side means that column is empty for this row.
+pub type LinePair = (Option<u32>, Option<u32>);
+
+/// Pair a hunk's lines into split rows.
+///
+/// A hunk reads as runs: context lines sit on both sides, and each run of
+/// deletions immediately followed by additions is a *change block* whose two
+/// sides line up index-for-index (the shape git already emits — an edited
+/// line's `-`/`+` are adjacent). The longer side's leftovers get one-sided
+/// rows, so a 3-for-1 rewrite is 1 paired row and 2 add-only rows rather than
+/// a ragged interleave. A deletion arriving after additions opens a new block
+/// (`-a +b -c +d` is two edits, not one four-line one).
+///
+/// Pure and index-only: the caller keeps owning the lines, and the result is
+/// small enough to live in the row model.
+pub fn split_pairs(lines: &[DiffLine]) -> Vec<LinePair> {
+    split_pairs_upto(lines, usize::MAX)
+}
+
+/// [`split_pairs`], stopping at `max_rows`.
+///
+/// The fold tween's stand-in builds only the slice its clip can reveal and
+/// re-renders every frame of the tween, so it must not pay to pair a 50k-line
+/// hunk to draw twenty rows of it. Bounding the *output* is not enough — the
+/// pending runs are bounded too, since a change block yields
+/// `max(dels, adds)` rows and so anything past the budget can only land past
+/// it as well.
+pub fn split_pairs_upto(lines: &[DiffLine], max_rows: usize) -> Vec<LinePair> {
+    /// The block being accumulated: the two sides' code lines, plus the
+    /// `\ No newline…` marker each side may end on.
+    #[derive(Default)]
+    struct Block {
+        dels: Vec<u32>,
+        adds: Vec<u32>,
+        del_meta: Vec<u32>,
+        add_meta: Vec<u32>,
+    }
+
+    fn flush(pairs: &mut Vec<LinePair>, block: &mut Block, max_rows: usize) {
+        let mut drain = |left: &mut Vec<u32>, right: &mut Vec<u32>| {
+            for ix in 0..left.len().max(right.len()) {
+                if pairs.len() >= max_rows {
+                    break;
+                }
+                pairs.push((left.get(ix).copied(), right.get(ix).copied()));
+            }
+            left.clear();
+            right.clear();
+        };
+        drain(&mut block.dels, &mut block.adds);
+        // Markers trail the code they annotate, and pair with each other — a
+        // modification where both files lost their final newline is one
+        // aligned row plus one marker row, not two one-sided rows plus two
+        // markers. They never share a row with code, so both render arms can
+        // treat a marker on either side as spanning the row.
+        drain(&mut block.del_meta, &mut block.add_meta);
+    }
+
+    let mut pairs = Vec::with_capacity(lines.len().min(max_rows));
+    let mut block = Block::default();
+    let mut pending_side: Option<LineKind> = None;
+    for (ix, line) in lines.iter().enumerate() {
+        match line.kind {
+            LineKind::Del => {
+                // A marker already closes its side, so code arriving after one
+                // starts a fresh block — the marker row keeps its place in the
+                // file's order.
+                if !block.adds.is_empty()
+                    || !block.del_meta.is_empty()
+                    || !block.add_meta.is_empty()
+                {
+                    flush(&mut pairs, &mut block, max_rows);
+                }
+                let remaining = max_rows - pairs.len().min(max_rows);
+                if remaining == 0 {
+                    break;
+                }
+                if block.dels.len() < remaining {
+                    block.dels.push(ix as u32);
+                }
+                pending_side = Some(LineKind::Del);
+            }
+            LineKind::Add => {
+                // The old side's marker is the one case where a marker does
+                // not close the block: `-old`, marker, `+new` is one edit.
+                if !block.add_meta.is_empty() {
+                    flush(&mut pairs, &mut block, max_rows);
+                }
+                let remaining = max_rows - pairs.len().min(max_rows);
+                if remaining == 0 {
+                    break;
+                }
+                if block.adds.len() < remaining {
+                    block.adds.push(ix as u32);
+                }
+                pending_side = Some(LineKind::Add);
+            }
+            // `\ No newline at end of file` belongs to the side whose line it
+            // follows, so it must NOT close the block: git writes `-old`,
+            // marker, `+new`, marker for an edited last line, and treating
+            // either marker as a boundary would tear that edit apart. A marker
+            // after context describes the same line on both sides.
+            LineKind::Meta => match pending_side {
+                Some(LineKind::Del) => block.del_meta.push(ix as u32),
+                Some(LineKind::Add) => block.add_meta.push(ix as u32),
+                _ => {
+                    block.del_meta.push(ix as u32);
+                    block.add_meta.push(ix as u32);
+                }
+            },
+            // Context sits on both sides.
+            LineKind::Context => {
+                flush(&mut pairs, &mut block, max_rows);
+                if pairs.len() >= max_rows {
+                    break;
+                }
+                pairs.push((Some(ix as u32), Some(ix as u32)));
+                pending_side = Some(LineKind::Context);
+            }
+        }
+    }
+    flush(&mut pairs, &mut block, max_rows);
+    pairs.truncate(max_rows);
+    pairs
+}
+
+/// Every anchor a split row can *display* a card for, left column first.
+///
+/// Wider than what the row lets you write: only the right column takes a `+`
+/// (see the `SplitLine` render arm), but an old-side note staged from the
+/// unified layout must still show its card here, or toggling layouts would
+/// look like it dropped one. A context row names the same anchor on both
+/// sides, so the duplicate is dropped — the caller flattens, and two
+/// identical anchors would stage the card twice. A fixed array, not a `Vec`:
+/// this runs per row of every re-flatten.
+fn pair_anchors(lines: &[DiffLine], pair: LinePair) -> [Option<(CommentSide, u32)>; 2] {
+    let anchor = |ix: Option<u32>| {
+        ix.and_then(|ix| lines.get(ix as usize))
+            .and_then(line_anchor)
+    };
+    let (left, right) = (anchor(pair.0), anchor(pair.1));
+    if left == right {
+        [left, None]
+    } else {
+        [left, right]
+    }
+}
+
+/// A deletion only exists in the pre-change file; everything else is cited
+/// against the post-change file, which is what the agent edits.
+pub fn line_anchor(line: &DiffLine) -> Option<(CommentSide, u32)> {
+    match line.kind {
+        LineKind::Meta => None,
+        LineKind::Del => line.old_no.map(|no| (CommentSide::Old, no)),
+        _ => line.new_no.map(|no| (CommentSide::New, no)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -504,7 +877,9 @@ pub enum DiffScope {
     Branch,
     /// Changes since the current chat's last turn started.
     LatestTurn,
-    /// Repository commit graph. Hosted here until the right pane becomes tabs.
+    /// Repository commit graph. History owns this scope in its own right-pane
+    /// surface tab; it remains a `Changes` variant so commit rows can open
+    /// their corresponding diff tabs through the existing event path.
     History,
     /// One commit's own changes (parent vs commit) — the per-commit tab a
     /// History row click opens. Never listed in the scope menu
@@ -513,12 +888,9 @@ pub enum DiffScope {
 }
 
 impl DiffScope {
-    pub const ALL: [DiffScope; 4] = [
-        Self::WorkingTree,
-        Self::Branch,
-        Self::LatestTurn,
-        Self::History,
-    ];
+    /// Scopes available from a Diff tab. History is selected from the surface
+    /// picker instead, so it can keep its own tab and toolbar state.
+    pub const ALL: [DiffScope; 3] = [Self::WorkingTree, Self::Branch, Self::LatestTurn];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -621,6 +993,21 @@ pub fn apply_diff_frame(diffs: &mut Vec<CheckoutDiff>, value: serde_json::Value)
             false
         }
     }
+}
+
+fn comment_state_key(
+    comments: &[ReviewComment],
+    draft: Option<&(String, CommentSide, u32)>,
+) -> u64 {
+    let mut parts: Vec<String> = comments
+        .iter()
+        .flat_map(|comment| [comment.id.clone(), comment.body.clone()])
+        .collect();
+    if let Some((path, side, line)) = draft {
+        parts.push(format!("draft:{path}:{}:{line}", side.tag()));
+    }
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    hash64(&refs)
 }
 
 fn hash64(parts: &[&str]) -> u64 {
@@ -783,6 +1170,71 @@ fn full_highlights(
 // Entity
 // ---------------------------------------------------------------------------
 
+struct MeasuredDiffWidth {
+    key: (u32, u32, u32, SharedString),
+    // Retaining the Arc makes pointer identity safe against allocator reuse.
+    highlights: Option<Arc<DiffHighlights>>,
+    width: f32,
+}
+
+struct FileHorizontalState {
+    geometry: DiffHorizontalGeometry,
+    scroll: gpui::ScrollHandle,
+    /// Shape once per file, typography/theme, and highlight revision.
+    measured: std::cell::RefCell<Option<MeasuredDiffWidth>>,
+}
+
+impl FileHorizontalState {
+    fn new(file: &FileDiff) -> Self {
+        Self {
+            geometry: DiffHorizontalGeometry::from_file(file),
+            scroll: gpui::ScrollHandle::new(),
+            measured: std::cell::RefCell::new(None),
+        }
+    }
+
+    fn metrics(
+        &self,
+        file: &FileDiff,
+        highlights: Option<&Arc<DiffHighlights>>,
+        theme: &Theme,
+        text_system: &gpui::WindowTextSystem,
+        generation: u32,
+    ) -> DiffHorizontalMetrics {
+        let key = (
+            generation,
+            crate::theme::style_generation(),
+            diff_text_size(theme).to_bits(),
+            theme.font_mono.clone(),
+        );
+        let mut cached = self.measured.borrow_mut();
+        let current = cached.as_ref().is_some_and(|cached| {
+            cached.key == key
+                && match (cached.highlights.as_ref(), highlights) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    _ => false,
+                }
+        });
+        if !current {
+            *cached = Some(MeasuredDiffWidth {
+                key,
+                highlights: highlights.cloned(),
+                width: max_shaped_text_width(
+                    file,
+                    highlights.map(AsRef::as_ref),
+                    theme,
+                    text_system,
+                ),
+            });
+        }
+        DiffHorizontalMetrics {
+            max_text_width: cached.as_ref().unwrap().width,
+            max_gutter_width: self.geometry.max_gutter_width,
+        }
+    }
+}
+
 struct ParsedDiff {
     /// `checkout_id:checksum` — identity of the parsed content.
     key: String,
@@ -790,6 +1242,8 @@ struct ParsedDiff {
     additions: u32,
     deletions: u32,
     file_count: usize,
+    /// Indexed like `files`; survives row virtualization and folding.
+    horizontal: Vec<FileHorizontalState>,
     files: Arc<Vec<FileDiff>>,
 }
 
@@ -801,7 +1255,8 @@ struct ParsedDiff {
 /// its own row (Zed's editor draws exactly the visible line range the same
 /// way): scrolling a 10k-line file materializes ~50 line rows per frame, not
 /// one 10k-line element, and a collapsed file contributes no body rows at
-/// all. Heights are the analytic constants above — no measurement.
+/// all. Nowrap heights use the analytic constants above; wrapped line rows
+/// are measured by the list at the current pane width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffRow {
     FileHeader {
@@ -822,6 +1277,23 @@ pub enum DiffRow {
         /// Flat index across the file's hunks — keys into the highlight slot.
         flat: u32,
     },
+    /// One split row: the two line indices [`split_pairs`] paired. Carrying
+    /// them inline keeps the pairing off the render path — it is computed
+    /// once, when the body is flattened.
+    SplitLine {
+        file: u32,
+        hunk: u32,
+        left: Option<u32>,
+        right: Option<u32>,
+    },
+    /// `card` indexes the file's own staged-comment slice, in staged order.
+    CommentCard {
+        file: u32,
+        card: u32,
+    },
+    CommentDraft {
+        file: u32,
+    },
     /// Trailing pad closing an expanded body ([`BODY_BOTTOM_PAD`]).
     BodyPad {
         file: u32,
@@ -834,14 +1306,76 @@ pub enum DiffRow {
     },
 }
 
-/// Rows an expanded body contributes (notices + hunk headers + lines + pad).
+impl DiffRow {
+    fn file(self) -> usize {
+        match self {
+            Self::FileHeader { file }
+            | Self::Notice { file, .. }
+            | Self::HunkHeader { file, .. }
+            | Self::Line { file, .. }
+            | Self::SplitLine { file, .. }
+            | Self::CommentCard { file, .. }
+            | Self::CommentDraft { file }
+            | Self::BodyPad { file }
+            | Self::FoldingBody { file } => file as usize,
+        }
+    }
+
+    /// `FoldingBody` is height-animated, so it reports 0 and never lands in a
+    /// height sum.
+    fn height(self, comments: &[ReviewComment], line_h: f32) -> f32 {
+        match self {
+            DiffRow::FileHeader { .. } => FILE_HEADER_HEIGHT,
+            DiffRow::Notice { .. } => NOTICE_HEIGHT,
+            DiffRow::HunkHeader { .. } => HUNK_HEADER_HEIGHT,
+            DiffRow::Line { .. } | DiffRow::SplitLine { .. } => line_h,
+            DiffRow::CommentCard { card, .. } => comments
+                .get(card as usize)
+                .map(|comment| comments::card_height(&comment.body))
+                .unwrap_or(0.0),
+            DiffRow::CommentDraft { .. } => comments::DRAFT_CARD_HEIGHT,
+            DiffRow::BodyPad { .. } => BODY_BOTTOM_PAD,
+            DiffRow::FoldingBody { .. } => 0.0,
+        }
+    }
+}
+
+/// Capacity hint only — comment cards are not counted. Split pairs can only
+/// shrink the line count, so the unified count is a safe hint for both.
 pub fn body_row_count(file: &FileDiff) -> usize {
     let lines: usize = file.hunks.iter().map(|h| h.lines.len()).sum();
     file_notices(file).len() + file.hunks.len() + lines + 1
 }
 
-/// The steady-state body rows of one expanded file.
-pub fn body_rows(file_ix: u32, file: &FileDiff) -> Vec<DiffRow> {
+pub fn body_rows(
+    file_ix: u32,
+    file: &FileDiff,
+    comments: &[ReviewComment],
+    draft: Option<(CommentSide, u32)>,
+    mode: DiffMode,
+) -> Vec<DiffRow> {
+    fn push_cards(
+        rows: &mut Vec<DiffRow>,
+        file_ix: u32,
+        comments: &[ReviewComment],
+        draft: Option<(CommentSide, u32)>,
+        anchors: &[Option<(CommentSide, u32)>],
+    ) {
+        for anchor in anchors.iter().flatten() {
+            for (ix, comment) in comments.iter().enumerate() {
+                if comment.diff_anchor() == Some(*anchor) {
+                    rows.push(DiffRow::CommentCard {
+                        file: file_ix,
+                        card: ix as u32,
+                    });
+                }
+            }
+            if draft == Some(*anchor) {
+                rows.push(DiffRow::CommentDraft { file: file_ix });
+            }
+        }
+    }
+
     let mut rows = Vec::with_capacity(body_row_count(file));
     for notice in 0..file_notices(file).len() {
         rows.push(DiffRow::Notice {
@@ -849,21 +1383,38 @@ pub fn body_rows(file_ix: u32, file: &FileDiff) -> Vec<DiffRow> {
             notice: notice as u32,
         });
     }
-    let mut flat = 0u32;
+    let mut hunk_flat = 0u32;
     for (hunk_ix, hunk) in file.hunks.iter().enumerate() {
         rows.push(DiffRow::HunkHeader {
             file: file_ix,
             hunk: hunk_ix as u32,
         });
-        for line_ix in 0..hunk.lines.len() {
-            rows.push(DiffRow::Line {
-                file: file_ix,
-                hunk: hunk_ix as u32,
-                line: line_ix as u32,
-                flat,
-            });
-            flat += 1;
+        match mode {
+            DiffMode::Unified => {
+                for (line_ix, line) in hunk.lines.iter().enumerate() {
+                    rows.push(DiffRow::Line {
+                        file: file_ix,
+                        hunk: hunk_ix as u32,
+                        line: line_ix as u32,
+                        flat: hunk_flat + line_ix as u32,
+                    });
+                    push_cards(&mut rows, file_ix, comments, draft, &[line_anchor(line)]);
+                }
+            }
+            DiffMode::Split => {
+                for (left, right) in split_pairs(&hunk.lines) {
+                    rows.push(DiffRow::SplitLine {
+                        file: file_ix,
+                        hunk: hunk_ix as u32,
+                        left,
+                        right,
+                    });
+                    let anchors = pair_anchors(&hunk.lines, (left, right));
+                    push_cards(&mut rows, file_ix, comments, draft, &anchors);
+                }
+            }
         }
+        hunk_flat += hunk.lines.len() as u32;
     }
     rows.push(DiffRow::BodyPad { file: file_ix });
     rows
@@ -871,9 +1422,13 @@ pub fn body_rows(file_ix: u32, file: &FileDiff) -> Vec<DiffRow> {
 
 /// Flatten all files into rows + each file's row span (header at
 /// `range.start`, body rows after it). `collapsed(ix)` folds a file to just
-/// its header.
+/// its header. `comments` is the whole staged set; each file takes its own
+/// path's slice.
 pub fn flatten_rows(
     files: &[FileDiff],
+    comments: &[ReviewComment],
+    draft: Option<(&str, CommentSide, u32)>,
+    mode: DiffMode,
     mut collapsed: impl FnMut(usize) -> bool,
 ) -> (Vec<DiffRow>, Vec<std::ops::Range<usize>>) {
     let mut rows = Vec::new();
@@ -882,11 +1437,113 @@ pub fn flatten_rows(
         let start = rows.len();
         rows.push(DiffRow::FileHeader { file: ix as u32 });
         if !collapsed(ix) {
-            rows.extend(body_rows(ix as u32, file));
+            let file_comments: Vec<ReviewComment> = comments
+                .iter()
+                .filter(|comment| !comment.is_file() && comment.path == file.path)
+                .cloned()
+                .collect();
+            let file_draft = draft
+                .filter(|(path, _, _)| *path == file.path)
+                .map(|(_, side, line)| (side, line));
+            rows.extend(body_rows(ix as u32, file, &file_comments, file_draft, mode));
         }
         ranges.push(start..rows.len());
     }
     (rows, ranges)
+}
+
+/// The file header that should remain visible for a logical list position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StickyFileHeader {
+    file_ix: usize,
+    header_row: usize,
+    next_header_row: Option<usize>,
+}
+
+/// Resolve a sticky file header from the current flattened row ranges.
+///
+/// This remains independent of the rendered list so folds and diff resets
+/// cannot leave a second, stale active-file state behind.
+fn sticky_file_header(
+    row_ranges: &[std::ops::Range<usize>],
+    item_ix: usize,
+    offset_in_item: f32,
+) -> Option<StickyFileHeader> {
+    let file_ix = row_ranges
+        .partition_point(|range| range.start <= item_ix)
+        .checked_sub(1)?;
+    let range = row_ranges.get(file_ix)?;
+
+    // A reset can briefly leave ListState pointing past the replacement
+    // model. Treat that frame as having no sticky header.
+    if !range.contains(&item_ix) || (item_ix == range.start && offset_in_item <= 0.0) {
+        return None;
+    }
+
+    Some(StickyFileHeader {
+        file_ix,
+        header_row: range.start,
+        next_header_row: row_ranges.get(file_ix + 1).map(|range| range.start),
+    })
+}
+
+/// Offset a sticky header upward as the next file header enters its slot.
+fn sticky_header_push_offset(next_header_y: Option<f32>) -> f32 {
+    next_header_y
+        .map(|y| (y - FILE_HEADER_HEIGHT).min(0.0))
+        .unwrap_or(0.0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileHeaderPresentation {
+    Row,
+    Sticky,
+}
+
+impl FileHeaderPresentation {
+    fn key_prefix(self) -> &'static str {
+        match self {
+            Self::Row => "file-hdr",
+            Self::Sticky => "sticky-file-hdr",
+        }
+    }
+
+    fn element_id(self, file_ix: usize) -> SharedString {
+        let prefix = self.key_prefix();
+        SharedString::from(format!("{prefix}-{file_ix}"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StickyFileHeaderPaint {
+    rest_bg: gpui::Hsla,
+    hover_bg: gpui::Hsla,
+    border: gpui::Hsla,
+    frost_tint: Option<gpui::Hsla>,
+}
+
+/// Resolve the sticky header from the diff's content plane, not the elevated
+/// overlay plane used by menus and popovers.
+fn sticky_file_header_paint(theme: &Theme) -> StickyFileHeaderPaint {
+    if theme.is_frost() {
+        let tint_alpha = match theme.appearance {
+            crate::theme::Appearance::Dark => STICKY_FILE_HEADER_TINT_ALPHA_DARK,
+            crate::theme::Appearance::Light => STICKY_FILE_HEADER_TINT_ALPHA_LIGHT,
+        };
+        StickyFileHeaderPaint {
+            rest_bg: theme.ink(0.025),
+            hover_bg: theme.glass_hover(),
+            border: theme.border,
+            frost_tint: Some(theme.bg.opacity(tint_alpha)),
+        }
+    } else {
+        StickyFileHeaderPaint {
+            rest_bg: crate::theme::flatten(theme.ink(0.025), theme.bg),
+            hover_bg: crate::theme::flatten(theme.element_hover, theme.bg),
+            border: theme.border,
+            frost_tint: None,
+        }
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -950,6 +1607,32 @@ struct RefMenu {
     _search_events: Subscription,
 }
 
+/// The line the pointer is on. Only one element per anchor ever takes the
+/// hover — the unified row, or a split row's right column — so the anchor
+/// alone identifies it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HoverRow {
+    path: String,
+    side: CommentSide,
+    line: u32,
+}
+
+struct CommentDraft {
+    editing_id: Option<String>,
+    /// Composer the note will stage onto, captured when the card opened. A
+    /// draft belongs to the checkout it was written over, so it must not
+    /// follow the user onto whatever chat is selected by commit time.
+    key: String,
+    path: String,
+    /// The file's pre-rename path, when it moved — carried onto the comment so
+    /// an `Old`-side citation names the file that line lives in.
+    old_path: Option<String>,
+    side: CommentSide,
+    line: u32,
+    input: Entity<ComposerInput>,
+    _events: Subscription,
+}
+
 /// The Changes pane entity. Lazy: no RPC until [`Changes::ensure_watch`] runs
 /// (the shell calls it when the pane first opens).
 pub struct Changes {
@@ -977,6 +1660,10 @@ pub struct Changes {
     list: ListState,
     /// What the pane diffs against (toolbar dropdown).
     scope: DiffScope,
+    /// Unified or side-by-side (toolbar toggle, persisted per user).
+    mode: DiffMode,
+    /// Wrap long source lines instead of exposing the horizontal code plane.
+    wrap_lines: bool,
     /// Comparison ref for [`DiffScope::Branch`] — preset to the repo's
     /// default branch once the branch list lands.
     base_ref: Option<String>,
@@ -992,9 +1679,16 @@ pub struct Changes {
     scoped_task: Option<Task<()>>,
     scope_menu: Popup<()>,
     ref_menu: Popup<RefMenu>,
+    /// Only ever one: a second `+` moves the card rather than stacking two
+    /// half-written notes.
+    draft: Option<CommentDraft>,
+    hover: Option<HoverRow>,
+    comment_key: u64,
     history: Option<Entity<GitHistory>>,
     history_count: Option<Entity<GitHistoryCount>>,
+    history_search_control: Option<Entity<GitHistorySearchControl>>,
     history_fetch_button: Option<Entity<GitHistoryFetchButton>>,
+    history_view_button: Option<Entity<GitHistoryViewButton>>,
     history_events: Option<Subscription>,
     /// Pinned commit for a [`DiffScope::Commit`] pane (sha + subject drive
     /// the fetch and the surface-tab title).
@@ -1003,18 +1697,55 @@ pub struct Changes {
 }
 
 /// Events the host (the right pane's surface strip) listens for.
+#[derive(Debug, Clone)]
+pub struct DiscardWorkingTreeRequest {
+    pub chat_id: String,
+    pub checkout_id: String,
+    pub expected_checksum: String,
+    pub target_device_id: Option<String>,
+    pub file_count: usize,
+}
+
 pub enum ChangesEvent {
     /// A History row was clicked — open this commit as its own diff tab.
     OpenCommit(GitHistoryCommit),
+    /// Open the post-change path in the workspace file browser.
+    OpenFile(String),
+    /// The working-tree trash button was clicked. The shell owns the global
+    /// confirmation dialog and only then dispatches the destructive RPC.
+    DiscardWorkingTree(DiscardWorkingTreeRequest),
 }
 
 impl gpui::EventEmitter<ChangesEvent> for Changes {}
 
+struct DiffHeaderTooltip(&'static str);
+
+impl Render for DiffHeaderTooltip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx);
+        div()
+            .px(px(8.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(theme.border_strong)
+            .bg(theme.surface_raised)
+            .shadow_md()
+            .text_size(px(11.0))
+            .text_color(theme.text)
+            .child(self.0)
+    }
+}
+
 impl Changes {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let observe = cx.observe(&state, |this: &mut Self, _, cx| this.sync(cx));
+        let settings = crate::settings::current(cx);
+        let mode = DiffMode::from_split(settings.diff_split);
         Self {
             state,
+            mode,
+            wrap_lines: settings.diff_wrap,
             diffs: Vec::new(),
             started: false,
             error: None,
@@ -1042,9 +1773,14 @@ impl Changes {
             scoped_task: None,
             scope_menu: Popup::default(),
             ref_menu: Popup::default(),
+            draft: None,
+            hover: None,
+            comment_key: 0,
             history: None,
             history_count: None,
+            history_search_control: None,
             history_fetch_button: None,
+            history_view_button: None,
             history_events: None,
             commit: None,
             _observe: observe,
@@ -1062,6 +1798,18 @@ impl Changes {
         changes.scope = DiffScope::Commit;
         changes.commit = Some(commit);
         changes
+    }
+
+    /// A dedicated History surface. It shares the commit-opening event path
+    /// with diffs, but is never offered as an item in a Diff tab's scope menu.
+    pub fn for_history(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let mut changes = Self::new(state, cx);
+        changes.scope = DiffScope::History;
+        changes
+    }
+
+    pub fn is_history(&self) -> bool {
+        self.scope == DiffScope::History
     }
 
     /// The surface-tab title (contextual, user request): the pinned commit's
@@ -1198,6 +1946,24 @@ impl Changes {
             DiffScope::Branch | DiffScope::LatestTurn | DiffScope::Commit => self.scoped.clone(),
             DiffScope::History => None,
         }
+    }
+
+    fn discard_request(&self, cx: &App) -> Option<DiscardWorkingTreeRequest> {
+        if self.scope != DiffScope::WorkingTree {
+            return None;
+        }
+        let diff = self.resolved(cx)?;
+        if diff.truncated || (diff.files.is_empty() && diff.patch.trim().is_empty()) {
+            return None;
+        }
+        let chat = self.state.read(cx).selected_chat_row()?;
+        Some(DiscardWorkingTreeRequest {
+            chat_id: chat.id.clone(),
+            checkout_id: diff.checkout_id,
+            expected_checksum: diff.checksum,
+            target_device_id: self.desired_target(cx),
+            file_count: diff.files.len(),
+        })
     }
 
     /// Scope discriminant folded into the parse key, so a scope or base
@@ -1399,9 +2165,18 @@ impl Changes {
         }));
     }
 
+    fn reset_horizontal_scroll(&self) {
+        if let Some(parsed) = &self.parsed {
+            for file in &parsed.horizontal {
+                reset_horizontal_scroll(&file.scroll);
+            }
+        }
+    }
+
     fn set_scope(&mut self, scope: DiffScope, cx: &mut Context<Self>) {
         if self.scope != scope {
             self.scope = scope;
+            self.reset_horizontal_scroll();
             if scope == DiffScope::History {
                 self.history_pane(cx)
                     .update(cx, |history, cx| history.ensure_loaded(cx));
@@ -1463,6 +2238,29 @@ impl Changes {
         button
     }
 
+    fn history_search_control(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Entity<GitHistorySearchControl> {
+        if let Some(control) = &self.history_search_control {
+            return control.clone();
+        }
+        let history = self.history_pane(cx);
+        let control = cx.new(|cx| GitHistorySearchControl::new(history, cx));
+        self.history_search_control = Some(control.clone());
+        control
+    }
+
+    fn history_view_button(&mut self, cx: &mut Context<Self>) -> Entity<GitHistoryViewButton> {
+        if let Some(button) = &self.history_view_button {
+            return button.clone();
+        }
+        let history = self.history_pane(cx);
+        let button = cx.new(|cx| GitHistoryViewButton::new(history, cx));
+        self.history_view_button = Some(button.clone());
+        button
+    }
+
     fn set_base_ref(&mut self, base: String, cx: &mut Context<Self>) {
         if self.base_ref.as_deref() != Some(base.as_str()) {
             self.base_ref = Some(base);
@@ -1480,6 +2278,7 @@ impl Changes {
 
     /// Reconcile parsed content with the currently-active diff.
     fn sync(&mut self, cx: &mut Context<Self>) {
+        self.discard_stale_draft(cx);
         // The watch follows the selected chat's host device (idempotent when
         // the target is unchanged); a boot-deferred attempt retries here too.
         self.ensure_watch(cx);
@@ -1505,6 +2304,7 @@ impl Changes {
         };
         let key = self.parse_key(&diff);
         if self.parsed.as_ref().is_some_and(|p| p.key == key) {
+            self.sync_comment_rows(cx);
             return;
         }
         // Parse off the render path — patches run to megabytes.
@@ -1529,15 +2329,28 @@ impl Changes {
                 } else {
                     files.len()
                 };
+                let horizontal = files.iter().map(FileHorizontalState::new).collect();
                 changes.folds.clear();
                 changes.highlights.clear();
-                let (rows, ranges) = flatten_rows(&files, |_| false);
+                let staged = changes.staged_comments(cx);
+                let draft = changes.draft_anchor();
+                let (rows, ranges) = flatten_rows(
+                    &files,
+                    &staged,
+                    draft
+                        .as_ref()
+                        .map(|(path, side, line)| (path.as_str(), *side, *line)),
+                    changes.mode,
+                    |_| false,
+                );
+                changes.comment_key = comment_state_key(&staged, draft.as_ref());
                 // The uniform hint keeps offsets for never-rendered rows
                 // sane (most rows ARE lines); real heights land as rows
                 // render.
+                let row_height = px(diff_line_height(Theme::of(cx)));
                 changes
                     .list
-                    .reset_with_uniform_height(rows.len(), px(DIFF_LINE_HEIGHT));
+                    .reset_with_uniform_height(rows.len(), row_height);
                 changes.rows = rows;
                 changes.row_ranges = ranges;
                 changes.parsed = Some(ParsedDiff {
@@ -1546,6 +2359,7 @@ impl Changes {
                     additions,
                     deletions,
                     file_count,
+                    horizontal,
                     files: Arc::new(files),
                 });
                 cx.notify();
@@ -1564,8 +2378,31 @@ impl Changes {
         };
         let body = range.start + 1..range.end;
         let delta = new_body.len() as isize - body.len() as isize;
-        self.list.splice(body.clone(), new_body.len());
-        self.rows.splice(body, new_body);
+        // Only splice the rows that moved: `ListState::splice` clamps the
+        // scroll anchor to the range start when the anchored row is inside it,
+        // so replacing a whole body jumped the pane to the top of the file.
+        let (prefix, suffix) = {
+            let old = &self.rows[body.clone()];
+            let prefix = old
+                .iter()
+                .zip(&new_body)
+                .take_while(|(a, b)| a == b)
+                .count();
+            let suffix = old[prefix..]
+                .iter()
+                .rev()
+                .zip(new_body[prefix..].iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count();
+            (prefix, suffix)
+        };
+        if delta == 0 && prefix + suffix >= body.len() {
+            return;
+        }
+        let changed = body.start + prefix..body.end - suffix;
+        let mid: Vec<DiffRow> = new_body[prefix..new_body.len() - suffix].to_vec();
+        self.list.splice(changed.clone(), mid.len());
+        self.rows.splice(changed, mid);
         self.row_ranges[file_ix] = range.start..(range.end as isize + delta) as usize;
         for r in &mut self.row_ranges[file_ix + 1..] {
             *r = (r.start as isize + delta) as usize..(r.end as isize + delta) as usize;
@@ -1579,7 +2416,36 @@ impl Changes {
         let Some(file) = parsed.files.get(file_ix) else {
             return;
         };
-        let expanded_height = body_height(file);
+        if self.wrap_lines {
+            let collapsed = !self
+                .folds
+                .get(&file.path)
+                .is_some_and(|fold| fold.collapsed);
+            let body = if collapsed {
+                Vec::new()
+            } else {
+                body_rows(
+                    file_ix as u32,
+                    file,
+                    &self.comments_for(&file.path, cx),
+                    self.draft_anchor_in(&file.path),
+                    self.mode,
+                )
+            };
+            let fold = self.folds.entry(file.path.clone()).or_default();
+            fold.collapsed = collapsed;
+            fold.toggled_at = None;
+            self.replace_file_body(file_ix, body);
+            cx.notify();
+            return;
+        }
+        let expanded_height = body_height_with(
+            file,
+            &self.comments_for(&file.path, cx),
+            self.draft_anchor_in(&file.path),
+            self.mode,
+            diff_line_height(Theme::of(cx)),
+        );
         let fold = self.folds.entry(file.path.clone()).or_default();
         let currently_collapsed = fold.collapsed;
         fold.from = if currently_collapsed {
@@ -1656,7 +2522,13 @@ impl Changes {
             let body = if fold.collapsed {
                 Vec::new()
             } else {
-                body_rows(file_ix as u32, file)
+                body_rows(
+                    file_ix as u32,
+                    file,
+                    &self.comments_for(&file.path, cx),
+                    self.draft_anchor_in(&file.path),
+                    self.mode,
+                )
             };
             self.replace_file_body(file_ix, body);
         }
@@ -1677,6 +2549,14 @@ impl Changes {
             })
     }
 
+    fn fold_all_label(&self) -> &'static str {
+        if self.all_collapsed() {
+            "Expand all files"
+        } else {
+            "Collapse all files"
+        }
+    }
+
     /// Collapse every file section, or expand them all when everything is
     /// already shut (the toolbar's fold button, t3code parity). Steady-state
     /// writes — no per-row tween arming, the whole list just snaps. List
@@ -1694,21 +2574,371 @@ impl Changes {
             fold.collapsed = collapse;
             fold.toggled_at = None;
         }
+        let staged = self.staged_comments(cx);
+        let draft = self.draft_anchor();
         for file_ix in (0..self.row_ranges.len().min(files.len())).rev() {
             let range = &self.row_ranges[file_ix];
             let body = range.start + 1..range.end;
             let new_len = if collapse {
                 0
             } else {
-                body_row_count(&files[file_ix])
+                let file = &files[file_ix];
+                let comments: Vec<ReviewComment> = staged
+                    .iter()
+                    .filter(|comment| !comment.is_file() && comment.path == file.path)
+                    .cloned()
+                    .collect();
+                body_rows(
+                    file_ix as u32,
+                    file,
+                    &comments,
+                    self.draft_anchor_in(&file.path),
+                    self.mode,
+                )
+                .len()
             };
             if body.len() != new_len {
                 self.list.splice(body, new_len);
             }
         }
-        let (rows, ranges) = flatten_rows(&files, |_| collapse);
+        let (rows, ranges) = flatten_rows(
+            &files,
+            &staged,
+            draft
+                .as_ref()
+                .map(|(path, side, line)| (path.as_str(), *side, *line)),
+            self.mode,
+            |_| collapse,
+        );
         self.rows = rows;
         self.row_ranges = ranges;
+        cx.notify();
+    }
+
+    /// Swap unified ⇄ split (toolbar toggle). The parse is untouched — only
+    /// the flattening changes — so this rebuilds the row model and re-anchors
+    /// the scroll onto whichever file was under the viewport's top edge (row
+    /// indices do not survive the re-pairing).
+    fn toggle_mode(&mut self, cx: &mut Context<Self>) {
+        self.mode = self.mode.toggled();
+        self.reset_horizontal_scroll();
+        let split = self.mode.is_split();
+        crate::settings::update(crate::settings::SavePolicy::Immediate, cx, |settings| {
+            settings.diff_split = split;
+        });
+        // A draft's `+` sits in a column that may not exist after the swap.
+        self.hover = None;
+        self.reflatten(cx);
+    }
+
+    fn toggle_wrap(&mut self, cx: &mut Context<Self>) {
+        self.wrap_lines = !self.wrap_lines;
+        self.reset_horizontal_scroll();
+        let wrap = self.wrap_lines;
+        crate::settings::update(crate::settings::SavePolicy::Immediate, cx, |settings| {
+            settings.diff_wrap = wrap;
+        });
+
+        // A folding stand-in has an analytic fixed-line height. Settle it
+        // before switching to variable-height rows; steady rows can then be
+        // measured by the virtual list at the current pane width.
+        let folding = self
+            .rows
+            .iter()
+            .any(|row| matches!(row, DiffRow::FoldingBody { .. }));
+        if folding {
+            self.fold_settle = None;
+            for fold in self.folds.values_mut() {
+                fold.toggled_at = None;
+            }
+            self.reflatten(cx);
+        } else {
+            self.list.remeasure();
+            cx.notify();
+        }
+    }
+
+    fn reflatten(&mut self, cx: &mut Context<Self>) {
+        let Some(parsed) = &self.parsed else {
+            cx.notify();
+            return;
+        };
+        let files = parsed.files.clone();
+        let top = self.list.logical_scroll_top().item_ix;
+        let anchor_file = self
+            .row_ranges
+            .iter()
+            .position(|range| range.contains(&top));
+        let collapsed: Vec<bool> = files
+            .iter()
+            .map(|file| {
+                self.folds
+                    .get(&file.path)
+                    .is_some_and(|fold| fold.collapsed)
+            })
+            .collect();
+        let staged = self.staged_comments(cx);
+        let draft = self.draft_anchor();
+        let (rows, ranges) = flatten_rows(
+            &files,
+            &staged,
+            draft
+                .as_ref()
+                .map(|(path, side, line)| (path.as_str(), *side, *line)),
+            self.mode,
+            |ix| collapsed.get(ix).copied().unwrap_or(false),
+        );
+        let row_height = px(diff_line_height(Theme::of(cx)));
+        self.list.reset_with_uniform_height(rows.len(), row_height);
+        self.rows = rows;
+        self.row_ranges = ranges;
+        if let Some(start) = anchor_file
+            .and_then(|ix| self.row_ranges.get(ix))
+            .map(|r| r.start)
+        {
+            self.list.scroll_to_reveal_item(start);
+        }
+        cx.notify();
+    }
+
+    /// Cloned because rendering borrows `self` mutably a moment later.
+    fn staged_comments(&self, cx: &App) -> Vec<ReviewComment> {
+        let state = self.state.read(cx);
+        state
+            .review_comments(&state.composer_key())
+            .iter()
+            .filter(|comment| {
+                self.draft
+                    .as_ref()
+                    .and_then(|draft| draft.editing_id.as_ref())
+                    != Some(&comment.id)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn comments_for(&self, path: &str, cx: &App) -> Vec<ReviewComment> {
+        self.staged_comments(cx)
+            .into_iter()
+            .filter(|comment| !comment.is_file() && comment.path == path)
+            .collect()
+    }
+
+    /// The parsed diff's pre-rename path for `path`, when the file moved.
+    fn old_path_of(&self, path: &str) -> Option<String> {
+        self.parsed
+            .as_ref()?
+            .files
+            .iter()
+            .find(|file| file.path == path)?
+            .old_path
+            .clone()
+    }
+
+    /// A draft belongs to the checkout it was opened over. Chat navigation
+    /// swaps both the diff under it and the composer it would stage onto, so
+    /// the half-written note is dropped rather than following the user across.
+    fn discard_stale_draft(&mut self, cx: &mut Context<Self>) {
+        let key = self.state.read(cx).composer_key();
+        if self.draft.as_ref().is_some_and(|draft| draft.key != key) {
+            self.draft = None;
+            self.sync_comment_rows(cx);
+            cx.notify();
+        }
+    }
+
+    fn draft_anchor(&self) -> Option<(String, CommentSide, u32)> {
+        self.draft
+            .as_ref()
+            .map(|draft| (draft.path.clone(), draft.side, draft.line))
+    }
+
+    fn draft_anchor_in(&self, path: &str) -> Option<(CommentSide, u32)> {
+        self.draft
+            .as_ref()
+            .filter(|draft| draft.path == path)
+            .map(|draft| (draft.side, draft.line))
+    }
+
+    fn sync_comment_rows(&mut self, cx: &mut Context<Self>) {
+        if self.parsed.is_none() {
+            return;
+        }
+        let staged = self.staged_comments(cx);
+        let draft = self.draft_anchor();
+        let key = comment_state_key(&staged, draft.as_ref());
+        if key == self.comment_key {
+            return;
+        }
+        self.comment_key = key;
+        let Some(parsed) = &self.parsed else {
+            return;
+        };
+        let files = parsed.files.clone();
+        for file_ix in (0..self.row_ranges.len().min(files.len())).rev() {
+            let file = &files[file_ix];
+            // A mid-tween stand-in is the settle sweep's to replace.
+            if self
+                .folds
+                .get(&file.path)
+                .is_some_and(|fold| fold.collapsed)
+            {
+                continue;
+            }
+            let range = &self.row_ranges[file_ix];
+            if self.rows.get(range.start + 1)
+                == Some(&DiffRow::FoldingBody {
+                    file: file_ix as u32,
+                })
+            {
+                continue;
+            }
+            let comments: Vec<ReviewComment> = staged
+                .iter()
+                .filter(|comment| !comment.is_file() && comment.path == file.path)
+                .cloned()
+                .collect();
+            let body = body_rows(
+                file_ix as u32,
+                file,
+                &comments,
+                self.draft_anchor_in(&file.path),
+                self.mode,
+            );
+            self.replace_file_body(file_ix, body);
+        }
+        cx.notify();
+    }
+
+    fn set_hover(
+        &mut self,
+        path: &str,
+        anchor: Option<(CommentSide, u32)>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = anchor.map(|(side, line)| HoverRow {
+            path: path.to_string(),
+            side,
+            line,
+        });
+        if next != self.hover {
+            self.hover = next;
+            cx.notify();
+        }
+    }
+
+    fn hovering(&self, path: &str, anchor: (CommentSide, u32)) -> bool {
+        self.hover
+            .as_ref()
+            .is_some_and(|hover| hover.path == path && (hover.side, hover.line) == anchor)
+    }
+
+    fn clear_hover_at(&mut self, path: &str, anchor: (CommentSide, u32), cx: &mut Context<Self>) {
+        if self.hovering(path, anchor) {
+            self.hover = None;
+            cx.notify();
+        }
+    }
+
+    fn open_draft(
+        &mut self,
+        path: String,
+        side: CommentSide,
+        line: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| ComposerInput::new("Request a change…", cx));
+        let events = cx.subscribe(&input, |this: &mut Self, _, event, cx| match event {
+            ComposerInputEvent::Submitted => this.commit_draft(cx),
+            ComposerInputEvent::Edited => cx.notify(),
+            _ => {}
+        });
+        let handle = input.read(cx).focus_handle(cx);
+        let key = self.state.read(cx).composer_key();
+        let old_path = self.old_path_of(&path);
+        self.draft = Some(CommentDraft {
+            editing_id: None,
+            key,
+            path,
+            old_path,
+            side,
+            line,
+            input,
+            _events: events,
+        });
+        window.focus(&handle, cx);
+        self.sync_comment_rows(cx);
+        cx.notify();
+    }
+
+    fn edit_comment(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let Some(comment) = state
+            .review_comments(&state.composer_key())
+            .iter()
+            .find(|comment| comment.id == id && !comment.is_file())
+            .cloned()
+        else {
+            return;
+        };
+        let Some((side, line)) = comment.diff_anchor() else {
+            return;
+        };
+        self.open_draft(comment.path.clone(), side, line, window, cx);
+        let draft = self.draft.as_mut().unwrap();
+        draft.editing_id = Some(comment.id);
+        if let comments::CommentSource::Diff { old_path, .. } = comment.source {
+            draft.old_path = old_path;
+        }
+        draft
+            .input
+            .update(cx, |input, cx| input.set_text(comment.body, cx));
+        self.sync_comment_rows(cx);
+        cx.notify();
+    }
+
+    fn cancel_draft(&mut self, cx: &mut Context<Self>) {
+        self.draft = None;
+        self.sync_comment_rows(cx);
+        cx.notify();
+    }
+
+    fn commit_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.draft.take() else {
+            return;
+        };
+        let body = draft.input.read(cx).text().trim().to_string();
+        if body.is_empty() {
+            self.sync_comment_rows(cx);
+            cx.notify();
+            return;
+        }
+
+        // `draft.key`, not the live one: the note stages onto the composer it
+        // was written against even if the selection moved under it.
+        let key = draft.key;
+        self.state.update(cx, |state, cx| {
+            if let Some(id) = draft.editing_id {
+                state.update_review_comment_body(&key, &id, body);
+            } else {
+                let comment = ReviewComment::new(draft.path, draft.side, draft.line, body)
+                    .renamed_from(draft.old_path);
+                state.add_review_comment(&key, comment);
+            }
+            cx.notify();
+        });
+        self.sync_comment_rows(cx);
+        cx.notify();
+    }
+
+    fn remove_comment(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| {
+            let key = state.composer_key();
+            state.remove_review_comment(&key, id);
+            cx.notify();
+        });
+        self.sync_comment_rows(cx);
         cx.notify();
     }
 
@@ -1722,6 +2952,20 @@ impl Changes {
         if self.ref_menu.begin_close() {
             popover::reap_popup(cx, |changes: &mut Self| &mut changes.ref_menu);
         }
+    }
+
+    /// Handle Escape before focused descendants such as a terminal receive it.
+    /// A popup in its exit animation remains a blocker until it unmounts.
+    pub(crate) fn handle_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.ref_menu.is_open() {
+            self.close_ref_menu(cx);
+            return true;
+        }
+        if self.scope_menu.is_open() {
+            self.close_scope_menu(cx);
+            return true;
+        }
+        self.scope_menu.get().is_some() || self.ref_menu.get().is_some()
     }
 
     fn open_ref_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1781,7 +3025,10 @@ impl Changes {
             event.keystroke.modifiers.control,
         );
         match key {
-            popover::MenuKey::Escape => self.close_ref_menu(cx),
+            popover::MenuKey::Escape => {
+                self.close_ref_menu(cx);
+                cx.stop_propagation();
+            }
             popover::MenuKey::Up | popover::MenuKey::Down => {
                 let count = self.ref_menu_rows(cx).len();
                 let delta = if key == popover::MenuKey::Up { -1 } else { 1 };
@@ -1942,12 +3189,7 @@ impl Changes {
 
     // ---- rendering ----
 
-    fn render_row(
-        &mut self,
-        ix: usize,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(parsed) = &self.parsed else {
             return gpui::Empty.into_any_element();
         };
@@ -1957,13 +3199,38 @@ impl Changes {
             return gpui::Empty.into_any_element();
         };
         let theme = Theme::of(cx).clone();
+        let highlight = files
+            .get(row.file())
+            .and_then(|file| self.request_highlight(file, &parsed_key, cx));
+        let horizontal = &self.parsed.as_ref().unwrap().horizontal[row.file()];
+        let code_width = match files.get(row.file()) {
+            Some(file) if !self.wrap_lines => DiffCodeWidth::Scrollable(horizontal.metrics(
+                file,
+                highlight.as_ref(),
+                &theme,
+                window.text_system(),
+                crate::typography::generation(cx),
+            )),
+            _ => DiffCodeWidth::Wrapped,
+        };
+        let code_scroll = DiffCodeScrollContext {
+            handle: horizontal.scroll.clone(),
+            prefix: SharedString::from(format!("changes-code-row-{ix}")),
+        };
         match row {
             DiffRow::FileHeader { file } => {
                 let Some(file_diff) = files.get(file as usize) else {
                     return gpui::Empty.into_any_element();
                 };
                 let fold = self.folds.get(&file_diff.path).copied().unwrap_or_default();
-                self.render_file_header(file as usize, file_diff, &fold, &theme, cx)
+                self.render_file_header(
+                    file as usize,
+                    file_diff,
+                    &fold,
+                    FileHeaderPresentation::Row,
+                    &theme,
+                    cx,
+                )
             }
             DiffRow::Notice { file, notice } => files
                 .get(file as usize)
@@ -1984,7 +3251,6 @@ impl Changes {
                 let Some(file_diff) = files.get(file as usize) else {
                     return gpui::Empty.into_any_element();
                 };
-                let highlight = self.request_highlight(file_diff, &parsed_key, cx);
                 let Some(line) = file_diff
                     .hunks
                     .get(hunk as usize)
@@ -1996,7 +3262,176 @@ impl Changes {
                     .as_deref()
                     .map(|highlights| highlights.spans(line))
                     .unwrap_or(&[]);
-                diff_line_row(line, spans, &theme, gutter_width(file_diff))
+                let gutter_px = gutter_width(file_diff);
+                let row = diff_line_row(
+                    line,
+                    spans,
+                    &theme,
+                    gutter_px,
+                    code_width,
+                    Some(code_scroll.slot("unified")),
+                );
+                let Some((side, line_no)) = line_anchor(line) else {
+                    return row;
+                };
+                let path = file_diff.path.clone();
+                let hovered = self.hovering(&path, (side, line_no));
+                let move_path = path.clone();
+                let leave_path = path.clone();
+                div()
+                    .id(("diff-line", ix))
+                    .w_full()
+                    .relative()
+                    .child(row)
+                    .when(hovered, |el| {
+                        el.child(positioned_adder(
+                            comment_adder_left(side, gutter_px),
+                            render_comment_adder(&path, side, line_no, &theme, cx),
+                        ))
+                    })
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        this.set_hover(&move_path, Some((side, line_no)), cx);
+                    }))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if !*hovered {
+                            this.clear_hover_at(&leave_path, (side, line_no), cx);
+                        }
+                    }))
+                    .into_any_element()
+            }
+            DiffRow::SplitLine {
+                file,
+                hunk,
+                left,
+                right,
+            } => {
+                let Some(file_diff) = files.get(file as usize) else {
+                    return gpui::Empty.into_any_element();
+                };
+                let Some(lines) = file_diff.hunks.get(hunk as usize).map(|h| &h.lines) else {
+                    return gpui::Empty.into_any_element();
+                };
+                let gutter_px = gutter_width(file_diff);
+                // Same slot on both sides = a context row: one line, drawn in
+                // both columns.
+                let mirrored = left.is_some() && left == right;
+                let left = left.and_then(|slot| lines.get(slot as usize));
+                let right = right.and_then(|slot| lines.get(slot as usize));
+                // `\ No newline at end of file` is not code on one side — it
+                // is a note about the row, so it spans both columns. Pairing
+                // never puts a marker opposite code, so either side having one
+                // means the whole row is the marker.
+                if let Some(line) = [left, right]
+                    .into_iter()
+                    .flatten()
+                    .find(|line| line.kind == LineKind::Meta)
+                {
+                    return meta_line_row(&line.text, &theme, 2.0 * (ACCENT_BAR_WIDTH + gutter_px));
+                }
+                // Refcounted, not cloned per listener: a split row wires up to
+                // four of them, and this runs for every row in the viewport
+                // plus the list's overdraw, every frame.
+                let path: SharedString = file_diff.path.clone().into();
+                // A mirrored row's columns carry the same text and the same
+                // spans, so the runs are built once and shared — context is
+                // most of a diff, so this is most of the rows.
+                let shared_runs = mirrored
+                    .then(|| left.map(|line| line_runs(line, highlight.as_deref(), &theme)))
+                    .flatten();
+                let cell = |line: Option<&DiffLine>, old: bool| {
+                    line.map(|line| {
+                        let runs = shared_runs
+                            .clone()
+                            .unwrap_or_else(|| line_runs(line, highlight.as_deref(), &theme));
+                        let number = if old { line.old_no } else { line.new_no };
+                        split_line_cell(
+                            line,
+                            number,
+                            runs,
+                            &theme,
+                            gutter_px,
+                            code_width,
+                            Some(code_scroll.slot(if old { "old" } else { "new" })),
+                        )
+                    })
+                };
+                // The left column is inert. It shows the pre-change file, and
+                // a deleted line is not there to be changed — a note on it
+                // would cite a line the agent cannot edit. Everything is cited
+                // against the new file, so only the right column takes a `+`.
+                // Cards for old-side notes still render (they are pushed by
+                // the row, not the column), so switching layouts never hides
+                // one that is already staged.
+                let left = cell(left, true)
+                    .map(IntoElement::into_any_element)
+                    .unwrap_or_else(|| split_filler().into_any_element());
+                let right = match (cell(right, false), right.and_then(line_anchor)) {
+                    (Some(cell), Some(anchor)) => {
+                        let (side, line_no) = anchor;
+                        let (move_path, leave_path) = (path.clone(), path.clone());
+                        cell.id(("split-new", ix))
+                            .when(self.hovering(&path, anchor), |el| {
+                                el.relative().child(positioned_adder(
+                                    split_adder_left(gutter_px),
+                                    render_comment_adder(&path, side, line_no, &theme, cx),
+                                ))
+                            })
+                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                this.set_hover(&move_path, Some(anchor), cx);
+                            }))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if !*hovered {
+                                    this.clear_hover_at(&leave_path, anchor, cx);
+                                }
+                            }))
+                            .into_any_element()
+                    }
+                    (Some(cell), None) => cell.into_any_element(),
+                    (None, _) => split_filler().into_any_element(),
+                };
+                split_row(left, right, self.wrap_lines, &theme).into_any_element()
+            }
+            DiffRow::CommentCard { file, card } => {
+                let Some(file_diff) = files.get(file as usize) else {
+                    return gpui::Empty.into_any_element();
+                };
+                let comments = self.comments_for(&file_diff.path, cx);
+                match comments.get(card as usize) {
+                    Some(comment) => crate::comment_ui::render_comment_card(
+                        comment,
+                        &theme,
+                        cx,
+                        Self::edit_comment,
+                        Self::remove_comment,
+                        None,
+                    ),
+                    None => gpui::Empty.into_any_element(),
+                }
+            }
+            DiffRow::CommentDraft { file } => {
+                let Some(file_diff) = files.get(file as usize) else {
+                    return gpui::Empty.into_any_element();
+                };
+                match self
+                    .draft
+                    .as_ref()
+                    .filter(|draft| draft.path == file_diff.path)
+                {
+                    // Header cites the same path the staged card and the
+                    // prompt bullet will.
+                    Some(draft) => crate::comment_ui::render_comment_draft(
+                        draft_cite_path(draft),
+                        draft.line,
+                        draft.input.clone(),
+                        draft.editing_id.is_some(),
+                        &theme,
+                        cx,
+                        Self::cancel_draft,
+                        Self::commit_draft,
+                        None,
+                    ),
+                    None => gpui::Empty.into_any_element(),
+                }
             }
             DiffRow::BodyPad { .. } => div().w_full().h(px(BODY_BOTTOM_PAD)).into_any_element(),
             DiffRow::FoldingBody { file } => {
@@ -2004,12 +3439,25 @@ impl Changes {
                     return gpui::Empty.into_any_element();
                 };
                 let fold = self.folds.get(&file_diff.path).copied().unwrap_or_default();
-                let highlight = self.request_highlight(file_diff, &parsed_key, cx);
                 let (from, to) = (fold.from, fold.to);
                 // Only the revealable slice is built — the tween never pays
                 // for lines it cannot show.
                 let cap = from.max(to).min(FOLD_TWEEN_MAX_PX);
-                let body = render_file_body_upto(file_diff, highlight, &theme, cap);
+                let body = render_file_body_upto(
+                    file_diff,
+                    highlight,
+                    &theme,
+                    cap,
+                    self.mode,
+                    code_width,
+                    Some(DiffCodeScrollContext {
+                        handle: code_scroll.handle.clone(),
+                        prefix: SharedString::from(format!(
+                            "changes-fold-code-{file}-{}",
+                            fold.epoch
+                        )),
+                    }),
+                );
                 let clipped = div().w_full().overflow_hidden().child(body);
                 if fold.animating() {
                     clipped
@@ -2035,6 +3483,7 @@ impl Changes {
         ix: usize,
         file: &FileDiff,
         fold: &FileFold,
+        presentation: FileHeaderPresentation,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2042,6 +3491,18 @@ impl Changes {
         let path = file.path.clone();
         let adds = file.additions;
         let dels = file.deletions;
+        let sticky = presentation == FileHeaderPresentation::Sticky;
+        let sticky_paint = sticky.then(|| sticky_file_header_paint(theme));
+        let rest_bg = if let Some(paint) = sticky_paint {
+            paint.rest_bg
+        } else {
+            theme.ink(0.025)
+        };
+        let hover_bg = if let Some(paint) = sticky_paint {
+            paint.hover_bg
+        } else {
+            theme.ink(0.05)
+        };
 
         // Chevron (zeron checkout-diff-sidebar): chevron-right closed,
         // chevron-down open; gpui divs have no rotation transform at the
@@ -2059,7 +3520,11 @@ impl Changes {
         let chevron: AnyElement = if fold.animating() {
             chevron
                 .with_animation(
-                    SharedString::from(format!("chev-{path}-{}", fold.epoch)),
+                    SharedString::from(format!(
+                        "chev-{}-{path}-{}",
+                        presentation.key_prefix(),
+                        fold.epoch
+                    )),
                     CHEVRON.animation(),
                     |el, t| el.opacity(0.25 + 0.75 * t),
                 )
@@ -2073,11 +3538,17 @@ impl Changes {
         // section separator (the per-file wrapper it used to hang on is
         // gone — rows are flat now).
         div()
-            .id(SharedString::from(format!("file-hdr-{ix}")))
+            .id(presentation.element_id(ix))
             .w_full()
             .h(px(FILE_HEADER_HEIGHT))
-            .when(ix > 0, |el| {
-                el.border_t_1().border_color(crate::theme::hairline(0.04))
+            .when(
+                presentation == FileHeaderPresentation::Row && ix > 0,
+                |el| el.border_t_1().border_color(crate::theme::hairline(0.04)),
+            )
+            .when(sticky, |el| {
+                el.border_b_1()
+                    .border_color(sticky_paint.expect("sticky paint").border)
+                    .block_mouse_except_scroll()
             })
             .flex_none()
             .flex()
@@ -2085,20 +3556,28 @@ impl Changes {
             .items_center()
             .gap(px(8.0))
             .px(px(Theme::SPACE_MD))
-            .bg(crate::theme::ink(0.025))
+            .bg(rest_bg)
             .cursor_pointer()
-            .hover(|s| s.bg(crate::theme::ink(0.05)))
+            .hover(move |s| s.bg(hover_bg))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_fold(ix, cx);
                 cx.notify();
             }))
             .child(chevron)
             .child(
+                crate::file_icons::icon(
+                    crate::file_icons::FileIconIdentity::file(&file.path),
+                    theme.appearance,
+                )
+                .size(px(14.0))
+                .flex_none(),
+            )
+            .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .font_family(theme.font_diff.clone())
+                    .font_family(theme.font_mono.clone())
                     .text_size(px(12.0))
                     .text_color(theme.text_dim)
                     .child(SharedString::from(file.path.clone())),
@@ -2116,7 +3595,7 @@ impl Changes {
                 el.child(
                     div()
                         .flex_none()
-                        .font_family(theme.font_diff.clone())
+                        .font_family(theme.font_mono.clone())
                         .text_size(px(11.0))
                         .text_color(add_color(theme))
                         .child(SharedString::from(format!("+{adds}"))),
@@ -2126,13 +3605,96 @@ impl Changes {
                 el.child(
                     div()
                         .flex_none()
-                        .font_family(theme.font_diff.clone())
+                        .font_family(theme.font_mono.clone())
                         .text_size(px(11.0))
                         .text_color(del_color(theme))
                         .child(SharedString::from(format!("−{dels}"))),
                 )
             })
+            .child(
+                div()
+                    .id(("diff-open-file", ix))
+                    .flex_none()
+                    .size(px(crate::surface_chrome::CONTROL_SIZE))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(crate::surface_chrome::CONTROL_RADIUS))
+                    .hover(|s| s.bg(theme.ink(0.08)))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(ChangesEvent::OpenFile(path.clone()));
+                    }))
+                    .tooltip(|_, cx| cx.new(|_| DiffHeaderTooltip("Open in file browser")).into())
+                    .tooltip_show_delay(Duration::from_millis(350))
+                    .child(
+                        crate::icons::icon(crate::icons::DOCUMENT)
+                            .size(px(crate::surface_chrome::ICON_SIZE))
+                            .text_color(theme.text_muted),
+                    ),
+            )
             .into_any_element()
+    }
+
+    fn render_sticky_file_header(
+        &mut self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let scroll_top = self.list.logical_scroll_top();
+        let sticky = sticky_file_header(
+            &self.row_ranges,
+            scroll_top.item_ix,
+            scroll_top.offset_in_item.as_f32(),
+        )?;
+        debug_assert_eq!(
+            self.rows.get(sticky.header_row),
+            Some(&DiffRow::FileHeader {
+                file: sticky.file_ix as u32,
+            })
+        );
+        let files = self.parsed.as_ref()?.files.clone();
+        let file = files.get(sticky.file_ix)?;
+        let fold = self.folds.get(&file.path).copied().unwrap_or_default();
+        let next_header_y = sticky.next_header_row.and_then(|row| {
+            let bounds = self.list.bounds_for_item(row)?;
+            let viewport = self.list.viewport_bounds();
+            Some((bounds.origin.y - viewport.origin.y).as_f32())
+        });
+        let top_offset = sticky_header_push_offset(next_header_y);
+        let header = self.render_file_header(
+            sticky.file_ix,
+            file,
+            &fold,
+            FileHeaderPresentation::Sticky,
+            theme,
+            cx,
+        );
+        let paint = sticky_file_header_paint(theme);
+        // The sticky floats over diff rows, but it belongs to the same content
+        // plane. Tint the blur with `theme.bg`; `glass_overlay` is deliberately
+        // reserved for elevated menus/cards and produced the wrong hue here.
+        let header = if let Some(tint) = paint.frost_tint {
+            div().w_full().bg(tint).child(header).into_any_element()
+        } else {
+            header
+        };
+        // Frosted is a pass-through when the resolved surface is opaque.
+        let header = crate::frost::frosted(0.0, STICKY_FILE_HEADER_BLUR, header);
+
+        Some(
+            div()
+                .absolute()
+                .top(px(top_offset))
+                .left_0()
+                .w_full()
+                .child(header)
+                .into_any_element(),
+        )
     }
 
     /// A small hover-washed icon button for the pane header. The header lives
@@ -2141,32 +3703,92 @@ impl Changes {
     fn header_button(
         id: &'static str,
         icon_path: &'static str,
+        label: &'static str,
+        theme: &Theme,
+    ) -> gpui::Stateful<gpui::Div> {
+        Self::header_toggle(id, icon_path, label, false, theme)
+    }
+
+    /// [`Self::header_button`] with a latched look: an `active` toggle holds
+    /// the hover wash and the full text tone, so the pane says which layout
+    /// it is in without a label.
+    fn header_toggle(
+        id: &'static str,
+        icon_path: &'static str,
+        label: &'static str,
+        active: bool,
         theme: &Theme,
     ) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
-            .size(px(24.0))
+            .size(px(crate::surface_chrome::CONTROL_SIZE))
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(6.0))
+            .rounded(px(crate::surface_chrome::CONTROL_RADIUS))
             .cursor_pointer()
-            .bg(motion::hover_blend(
-                id,
-                crate::theme::wash(0.0),
-                crate::theme::wash(0.14),
-            ))
-            .on_hover(motion::hover_listener(id))
+            // Latched: the blend is neither read nor driven, and its listener
+            // would dirty the whole window on every enter/leave for nothing.
+            .map(|el| {
+                if active {
+                    el.bg(crate::theme::wash(0.14))
+                } else {
+                    el.bg(motion::hover_blend(
+                        id,
+                        crate::theme::wash(0.0),
+                        crate::theme::wash(0.14),
+                    ))
+                    .on_hover(motion::hover_listener(id))
+                }
+            })
             .occlude()
             .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
                 window.prevent_default()
             })
+            .tooltip(move |_, cx| cx.new(|_| DiffHeaderTooltip(label)).into())
+            .tooltip_show_delay(Duration::from_millis(350))
             .child(
                 crate::icons::icon(icon_path)
-                    .size(px(14.0))
-                    .text_color(theme.text_muted.opacity(0.7)),
+                    .size(px(crate::surface_chrome::ICON_SIZE))
+                    .text_color(if active {
+                        theme.text
+                    } else {
+                        theme.text_muted.opacity(0.7)
+                    }),
             )
+    }
+
+    /// The unified ⇄ split layout toggle (both the scoped and the
+    /// commit-pinned toolbars carry it).
+    fn split_toggle(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        Self::header_toggle(
+            "changes-split",
+            crate::icons::SPLIT_COLUMNS,
+            "Split view",
+            self.mode.is_split(),
+            theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.toggle_mode(cx);
+        }))
+        .into_any_element()
+    }
+
+    fn wrap_toggle(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        Self::header_toggle(
+            "changes-wrap",
+            crate::icons::WRAP_TEXT,
+            "Wrap long lines",
+            self.wrap_lines,
+            theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.toggle_wrap(cx);
+        }))
+        .into_any_element()
     }
 
     /// The pane-header controls: scope dropdown, `{branch} → {base ⌄}` ref
@@ -2187,17 +3809,17 @@ impl Changes {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(crate::surface_chrome::CONTROL_GAP))
                 .child(
                     div()
                         .flex_none()
-                        .h(px(22.0))
+                        .h(px(crate::surface_chrome::CONTROL_SIZE))
                         .px(px(6.0))
-                        .rounded(px(5.0))
+                        .rounded(px(crate::surface_chrome::CONTROL_RADIUS))
                         .flex()
                         .items_center()
                         .bg(crate::theme::ink(0.05))
-                        .font_family(theme.font_diff.clone())
+                        .font_family(theme.font_mono.clone())
                         .text_size(px(10.5))
                         .text_color(theme.text_muted)
                         .child(SharedString::from(short)),
@@ -2211,29 +3833,47 @@ impl Changes {
                         .text_color(theme.text)
                         .child(SharedString::from(commit.subject.clone())),
                 )
+                .child(self.split_toggle(&theme, cx))
+                .child(self.wrap_toggle(&theme, cx))
                 .child(
-                    Self::header_button("changes-fold-all", crate::icons::FOLD_VERTICAL, &theme)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle_collapse_all(cx);
-                        })),
+                    Self::header_button(
+                        "changes-fold-all",
+                        crate::icons::FOLD_VERTICAL,
+                        self.fold_all_label(),
+                        &theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_collapse_all(cx);
+                    })),
                 )
                 .into_any_element();
         }
         let scope = self.scope;
+        let history_branch = (scope == DiffScope::History).then(|| {
+            self.state
+                .read(cx)
+                .selected_chat_row()
+                .and_then(|chat| chat.branch.clone())
+                .unwrap_or_else(|| "HEAD".to_string())
+        });
         let history_count = (scope == DiffScope::History).then(|| self.history_count(cx));
+        let history_search_control =
+            (scope == DiffScope::History).then(|| self.history_search_control(cx));
         let history_fetch_button =
             (scope == DiffScope::History).then(|| self.history_fetch_button(cx));
-        let trigger = div()
+        let history_view_button =
+            (scope == DiffScope::History).then(|| self.history_view_button(cx));
+        let scope_trigger = div()
             .id("changes-scope-trigger")
-            .h(px(24.0))
+            .h(px(crate::surface_chrome::CONTROL_SIZE))
             .px(px(8.0))
             .flex_none()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .rounded(px(6.0))
+            .rounded(px(crate::surface_chrome::CONTROL_RADIUS))
             .cursor_pointer()
             .bg(motion::hover_blend(
                 "changes-scope-trigger",
@@ -2261,6 +3901,7 @@ impl Changes {
             .child(
                 div()
                     .text_size(px(12.0))
+                    .line_height(px(14.0))
                     .text_color(theme.text)
                     .child(SharedString::from(scope.label())),
             )
@@ -2269,42 +3910,103 @@ impl Changes {
                     .size(px(12.0))
                     .text_color(theme.text_muted.opacity(0.7)),
             );
-        let trigger = if self.scope_menu.get().is_some() {
+        let trigger = if scope == DiffScope::History {
+            // The tab already identifies this as History; use the fixed title
+            // slot for the current branch instead of repeating the surface name.
+            div()
+                .id("history-surface-title")
+                .min_w_0()
+                .max_w(px(160.0))
+                .truncate()
+                .h(px(crate::surface_chrome::CONTROL_SIZE))
+                .px(px(8.0))
+                .flex_shrink(1.0)
+                .flex()
+                .items_center()
+                .font_family(theme.font_mono.clone())
+                .text_size(px(11.5))
+                .line_height(px(14.0))
+                .text_color(theme.text_dim)
+                .child(SharedString::from(history_branch.unwrap_or_default()))
+                .into_any_element()
+        } else if self.scope_menu.get().is_some() {
             let closing = self.scope_menu.closing_since();
             let menu = self.render_scope_menu(&theme, cx);
-            trigger.relative().child(popover::anchored_menu_below_gap(
-                "changes-scope-menu",
-                menu,
-                closing,
-                10.0,
-            ))
+            scope_trigger
+                .relative()
+                .child(popover::anchored_menu_below_gap(
+                    "changes-scope-menu",
+                    menu,
+                    closing,
+                    10.0,
+                ))
+                .into_any_element()
         } else {
-            trigger
+            scope_trigger.into_any_element()
         };
 
         let trailing: AnyElement = if scope == DiffScope::History {
             div()
-                .flex_none()
+                .min_w_0()
+                .flex_shrink(1.0)
                 .flex()
                 .items_center()
-                .gap(px(2.0))
+                .gap(px(crate::surface_chrome::CONTROL_GAP))
+                .children(history_search_control)
                 .children(history_fetch_button)
+                .children(history_view_button)
                 .child(
-                    Self::header_button("history-refresh", crate::icons::REFRESH, &theme).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.history_pane(cx)
-                                .update(cx, |history, cx| history.refresh(cx));
-                        }),
-                    ),
+                    Self::header_button(
+                        "history-refresh",
+                        crate::icons::REFRESH,
+                        "Refresh",
+                        &theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.history_pane(cx)
+                            .update(cx, |history, cx| history.refresh(cx));
+                    })),
                 )
                 .into_any_element()
         } else {
-            Self::header_button("changes-fold-all", crate::icons::FOLD_VERTICAL, &theme)
-                .on_click(cx.listener(|this, _, _, cx| {
+            let discard = self.discard_request(cx);
+            let discard_enabled = discard.is_some();
+            let discard_button = Self::header_button(
+                "changes-discard-working-tree",
+                crate::icons::TRASH_BIN_MINIMALISTIC,
+                "Discard changes",
+                &theme,
+            )
+            .when(!discard_enabled, |button| button.opacity(0.35))
+            .when_some(discard, |button, request| {
+                button.on_click(cx.listener(move |_, _, _, cx| {
                     cx.stop_propagation();
-                    this.toggle_collapse_all(cx);
+                    cx.emit(ChangesEvent::DiscardWorkingTree(request.clone()));
                 }))
+            });
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(crate::surface_chrome::CONTROL_GAP))
+                .when(scope == DiffScope::WorkingTree, |element| {
+                    element.child(discard_button)
+                })
+                .child(self.split_toggle(&theme, cx))
+                .child(self.wrap_toggle(&theme, cx))
+                .child(
+                    Self::header_button(
+                        "changes-fold-all",
+                        crate::icons::FOLD_VERTICAL,
+                        self.fold_all_label(),
+                        &theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_collapse_all(cx);
+                    })),
+                )
                 .into_any_element()
         };
 
@@ -2313,10 +4015,19 @@ impl Changes {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(crate::surface_chrome::CONTROL_GAP))
             .child(trigger)
             .when_some(history_count, |element, count| {
-                element.child(div().flex_1().min_w_0().h_full().child(count))
+                element.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .h(px(crate::surface_chrome::CONTROL_SIZE))
+                        .flex()
+                        .items_center()
+                        .child(count),
+                )
             })
             .children(self.render_ref_selector(&theme, cx))
             .when(scope != DiffScope::History, |element| {
@@ -2327,6 +4038,7 @@ impl Changes {
     }
 
     fn render_scope_menu(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let theme = &theme.for_popup();
         let current = self.scope;
         popover::popover_card(theme)
             .w(px(180.0))
@@ -2379,7 +4091,7 @@ impl Changes {
         let base_weight = (base.chars().count().max(1) as f32).powi(2);
         let trigger = div()
             .id("changes-ref-trigger")
-            .h(px(22.0))
+            .h(px(crate::surface_chrome::CONTROL_SIZE))
             .px(px(6.0))
             // Shrinkable, like the branch label beside it — a flex_none
             // trigger with a long base name plowed over the header buttons
@@ -2419,7 +4131,7 @@ impl Changes {
                 div()
                     .min_w_0()
                     .truncate()
-                    .font_family(theme.font_diff.clone())
+                    .font_family(theme.font_mono.clone())
                     .text_size(px(11.5))
                     .text_color(theme.text)
                     .child(SharedString::from(base)),
@@ -2451,13 +4163,13 @@ impl Changes {
                 .gap(px(6.0))
                 // Extra room off the scope dropdown (row gap alone read
                 // cramped — user report).
-                .ml(px(6.0))
+                .ml(px(crate::surface_chrome::CONTROL_GAP))
                 .child(
                     div()
                         .min_w_0()
                         .flex_shrink(branch_weight)
                         .truncate()
-                        .font_family(theme.font_diff.clone())
+                        .font_family(theme.font_mono.clone())
                         .text_size(px(11.5))
                         .text_color(theme.text_dim)
                         .child(SharedString::from(branch)),
@@ -2474,6 +4186,7 @@ impl Changes {
     }
 
     fn render_ref_menu(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let theme = &theme.for_popup();
         let (search, active, focus, list_scroll) = {
             let Some(menu) = self.ref_menu.get() else {
                 return div().into_any_element();
@@ -2530,7 +4243,7 @@ impl Changes {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .font_family(theme.font_diff.clone())
+                            .font_family(theme.font_mono.clone())
                             .text_size(px(12.0))
                             .child(SharedString::from(label)),
                     )
@@ -2560,7 +4273,7 @@ impl Changes {
         Some(
             div()
                 .flex_none()
-                .h(px(36.0))
+                .h(px(crate::surface_chrome::HEADER_HEIGHT))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -2582,14 +4295,14 @@ impl Changes {
                 )
                 .child(
                     div()
-                        .font_family(theme.font_diff.clone())
+                        .font_family(theme.font_mono.clone())
                         .text_size(px(11.0))
                         .text_color(add_color(theme))
                         .child(SharedString::from(format!("+{}", parsed.additions))),
                 )
                 .child(
                     div()
-                        .font_family(theme.font_diff.clone())
+                        .font_family(theme.font_mono.clone())
                         .text_size(px(11.0))
                         .text_color(del_color(theme))
                         .child(SharedString::from(format!("−{}", parsed.deletions))),
@@ -2648,11 +4361,67 @@ fn hunk_header_row(header: &str, theme: &Theme) -> AnyElement {
         .items_center()
         .px(px(Theme::SPACE_LG))
         .bg(theme.diff_hunk_bg)
-        .font_family(theme.font_diff.clone())
+        .font_family(theme.font_mono.clone())
         .text_size(px(11.0))
         .text_color(theme.text_faint)
         .child(SharedString::from(header.to_string()))
         .into_any_element()
+}
+
+/// The only part of a diff row allowed to exceed its viewport. The outer
+/// element keeps row chrome fixed; the inner element owns the intrinsic code
+/// width and is the only plane moved by the file's horizontal scroll handle.
+fn code_text_viewport(
+    text: String,
+    runs: Vec<gpui::TextRun>,
+    theme: &Theme,
+    padding_left: f32,
+    content_width: Option<f32>,
+    wrapped: bool,
+    scroll: Option<DiffCodeScroll>,
+) -> AnyElement {
+    let content = div()
+        .when(wrapped, |el| el.w_full().min_w_0())
+        .when_some(content_width, |el, width| {
+            // Keep every tracked row's scroll extent identical. The width
+            // already includes shaping slack on the right, so clipping here
+            // only prevents a child from redefining the shared maximum.
+            el.w(px(width)).flex_none().overflow_hidden()
+        })
+        .pl(px(padding_left))
+        .font_family(theme.font_mono.clone())
+        .text_size(px(diff_text_size(theme)))
+        .line_height(px(diff_line_height(theme)))
+        .map(|el| {
+            if wrapped {
+                el.whitespace_normal()
+            } else {
+                el.whitespace_nowrap()
+            }
+        })
+        .child(gpui::StyledText::new(text).with_runs(runs));
+    let viewport = div()
+        .flex_1()
+        .min_w_0()
+        .min_h(px(diff_line_height(theme)))
+        .overflow_hidden()
+        .child(content);
+    if wrapped {
+        return viewport.into_any_element();
+    }
+    match scroll {
+        Some(scroll) => {
+            let mut viewport = viewport
+                .id(scroll.id)
+                .overflow_x_scroll()
+                .track_scroll(&scroll.handle);
+            // Without this GPUI maps a vertical-only wheel delta onto x for
+            // an x-only scroller, starving the virtualized list underneath.
+            viewport.style().restrict_scroll_to_axis = Some(true);
+            viewport.into_any_element()
+        }
+        None => viewport.into_any_element(),
+    }
 }
 
 /// One +/−/context/meta diff line: coloured accent bar, dual line-number
@@ -2663,20 +4432,15 @@ fn diff_line_row(
     spans: &[zeron_syntax::HighlightSpan],
     theme: &Theme,
     gutter_px: f32,
+    code_width: DiffCodeWidth,
+    scroll: Option<DiffCodeScroll>,
 ) -> AnyElement {
     if line.kind == LineKind::Meta {
-        return div()
-            .h(px(DIFF_LINE_HEIGHT))
-            .w_full()
-            .flex_none()
-            .flex()
-            .items_center()
-            .pl(px(ACCENT_BAR_WIDTH + 2.0 * gutter_px + MARKER_WIDTH + 12.0))
-            .text_size(px(10.5))
-            .text_color(theme.text_faint)
-            .italic()
-            .child(SharedString::from(line.text.clone()))
-            .into_any_element();
+        return meta_line_row(
+            &line.text,
+            theme,
+            ACCENT_BAR_WIDTH + 2.0 * gutter_px + MARKER_WIDTH + 12.0,
+        );
     }
 
     // Row tints sampled from the reference: ~5–6% washes over the pane tone.
@@ -2712,8 +4476,9 @@ fn diff_line_row(
         div()
             .w(px(gutter_px))
             .flex_none()
-            .font_family(theme.font_diff.clone())
+            .font_family(theme.font_mono.clone())
             .text_size(px(11.0))
+            .line_height(px(diff_line_height(theme)))
             .text_color(color)
             .flex()
             .justify_end()
@@ -2722,7 +4487,7 @@ fn diff_line_row(
                 no.map(|n| n.to_string()).unwrap_or_default(),
             ))
     };
-    let mono = font(theme.font_diff.clone());
+    let mono = font(theme.font_mono.clone());
     let runs = render::runs_for_syntax_line_with_plain(
         &line.text,
         spans,
@@ -2730,20 +4495,32 @@ fn diff_line_row(
         theme.text.opacity(0.92),
         theme,
     );
+    let content_width = match code_width {
+        DiffCodeWidth::Clipped => None,
+        DiffCodeWidth::Scrollable(metrics) => Some(metrics.unified_content_width(gutter_px)),
+        DiffCodeWidth::Wrapped => None,
+    };
+    let wrapped = matches!(code_width, DiffCodeWidth::Wrapped);
     div()
-        .h(px(DIFF_LINE_HEIGHT))
+        .map(|el| {
+            if wrapped {
+                el.min_h(px(diff_line_height(theme)))
+            } else {
+                el.h(px(diff_line_height(theme)))
+            }
+        })
         .w_full()
         .flex_none()
         .flex()
         .flex_row()
-        .items_center()
+        .items_start()
         .when_some(row_bg, |el, bg| el.bg(bg))
         // Accent bar: solid colour on +/− rows, invisible spacer on
         // context rows so columns always align.
         .child(
             div()
                 .w(px(ACCENT_BAR_WIDTH))
-                .h_full()
+                .self_stretch()
                 .flex_none()
                 .when_some(accent, |el, color| el.bg(color)),
         )
@@ -2769,23 +4546,252 @@ fn diff_line_row(
                 .flex_none()
                 .flex()
                 .justify_center()
-                .text_size(px(DIFF_TEXT_SIZE))
+                .text_size(px(diff_text_size(theme)))
+                .line_height(px(diff_line_height(theme)))
                 .text_color(marker_color)
-                .font_family(theme.font_diff.clone())
+                .font_family(theme.font_mono.clone())
                 .child(SharedString::from(marker)),
+        )
+        .child(code_text_viewport(
+            line.text.clone(),
+            runs,
+            theme,
+            UNIFIED_CODE_PADDING_LEFT,
+            content_width,
+            wrapped,
+            scroll,
+        ))
+        .into_any_element()
+}
+
+/// `\ No newline at end of file` and friends: a note about the row rather
+/// than code, so it is indented past the columns and never tinted. In split
+/// mode it spans both halves.
+fn meta_line_row(text: &str, theme: &Theme, pad_left: f32) -> AnyElement {
+    div()
+        .h(px(diff_line_height(theme)))
+        .w_full()
+        .flex_none()
+        .flex()
+        .items_center()
+        .pl(px(pad_left))
+        .text_size(px(10.5))
+        .text_color(theme.text_faint)
+        .italic()
+        .child(SharedString::from(text.to_string()))
+        .into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Split (side-by-side) rendering
+// ---------------------------------------------------------------------------
+
+/// The paint-only syntax runs for one diff line.
+fn line_runs(
+    line: &DiffLine,
+    highlights: Option<&DiffHighlights>,
+    theme: &Theme,
+) -> Vec<gpui::TextRun> {
+    let spans = highlights.map(|h| h.spans(line)).unwrap_or(&[]);
+    render::runs_for_syntax_line_with_plain(
+        &line.text,
+        spans,
+        &font(theme.font_mono.clone()),
+        theme.text.opacity(0.92),
+        theme,
+    )
+}
+
+/// One half of a split row: the same accent bar / gutter / marker / code
+/// columns a unified row uses, minus the second gutter — each half numbers
+/// only its own side. Takes prebuilt `runs` so a mirrored row can share one
+/// set across both columns.
+fn split_line_cell(
+    line: &DiffLine,
+    number: Option<u32>,
+    runs: Vec<gpui::TextRun>,
+    theme: &Theme,
+    gutter_px: f32,
+    code_width: DiffCodeWidth,
+    scroll: Option<DiffCodeScroll>,
+) -> gpui::Div {
+    let mut add_bg = add_color(theme);
+    add_bg.a = 0.055;
+    let mut del_bg = del_color(theme);
+    del_bg.a = 0.055;
+    let (marker, marker_color, row_bg, accent, number_color) = match line.kind {
+        LineKind::Add => (
+            "+",
+            add_color(theme),
+            Some(add_bg),
+            Some(add_color(theme).opacity(0.55)),
+            add_color(theme).opacity(0.9),
+        ),
+        LineKind::Del => (
+            "−",
+            del_color(theme),
+            Some(del_bg),
+            Some(del_color(theme).opacity(0.55)),
+            del_color(theme).opacity(0.9),
+        ),
+        _ => (
+            "·",
+            theme.text_faint.opacity(0.5),
+            None,
+            None,
+            theme.text_faint.opacity(0.8),
+        ),
+    };
+    let content_width = match code_width {
+        DiffCodeWidth::Clipped => None,
+        DiffCodeWidth::Scrollable(metrics) => Some(metrics.split_content_width(gutter_px)),
+        DiffCodeWidth::Wrapped => None,
+    };
+    let wrapped = matches!(code_width, DiffCodeWidth::Wrapped);
+    div()
+        .flex_1()
+        .min_w_0()
+        .self_stretch()
+        .overflow_hidden()
+        .flex()
+        .flex_row()
+        .items_start()
+        .when_some(row_bg, |el, bg| el.bg(bg))
+        .child(
+            div()
+                .w(px(ACCENT_BAR_WIDTH))
+                .self_stretch()
+                .flex_none()
+                .when_some(accent, |el, color| el.bg(color)),
         )
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .pl(px(12.0))
-                .font_family(theme.font_diff.clone())
-                .text_size(px(DIFF_TEXT_SIZE))
-                .whitespace_nowrap()
-                .child(gpui::StyledText::new(line.text.clone()).with_runs(runs)),
+                .w(px(gutter_px))
+                .flex_none()
+                .font_family(theme.font_mono.clone())
+                .text_size(px(11.0))
+                .line_height(px(diff_line_height(theme)))
+                .text_color(number_color)
+                .flex()
+                .justify_end()
+                .pr(px(8.0))
+                .child(SharedString::from(
+                    number.map(|n| n.to_string()).unwrap_or_default(),
+                )),
         )
-        .into_any_element()
+        .child(
+            div()
+                .w(px(SPLIT_MARKER_WIDTH))
+                .flex_none()
+                .flex()
+                .justify_center()
+                .text_size(px(diff_text_size(theme)))
+                .line_height(px(diff_line_height(theme)))
+                .text_color(marker_color)
+                .font_family(theme.font_mono.clone())
+                .child(SharedString::from(marker)),
+        )
+        .child(code_text_viewport(
+            line.text.clone(),
+            runs,
+            theme,
+            SPLIT_CODE_PADDING_LEFT,
+            content_width,
+            wrapped,
+            scroll,
+        ))
+}
+
+/// The empty half of a one-sided split row — a pure-insert row has no old
+/// line, and vice versa. A flat wash, quieter than either tint, reads as
+/// "nothing here" without competing with the code beside it.
+fn split_filler() -> gpui::Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .self_stretch()
+        .bg(crate::theme::ink(0.03))
+}
+
+/// Compose the two halves with the centre hairline.
+fn split_row(left: AnyElement, right: AnyElement, wrapped: bool, theme: &Theme) -> gpui::Div {
+    div()
+        .map(|el| {
+            if wrapped {
+                el.min_h(px(diff_line_height(theme)))
+            } else {
+                el.h(px(diff_line_height(theme)))
+            }
+        })
+        .w_full()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_stretch()
+        .child(left)
+        .child(
+            div()
+                .w(px(SPLIT_DIVIDER_WIDTH))
+                .self_stretch()
+                .flex_none()
+                .bg(crate::theme::hairline(0.06)),
+        )
+        .child(right)
+}
+
+pub const COMMENT_ADDER_SIZE: f32 = 16.0;
+
+/// A split row's `+` only ever appears in the right column, which carries one
+/// gutter — so the offset is the same for every line. It is measured from the
+/// column, not the row: the halves are fluid, so the right one has no
+/// absolute left edge to measure from.
+pub fn split_adder_left(gutter_px: f32) -> f32 {
+    ACCENT_BAR_WIDTH + (gutter_px - COMMENT_ADDER_SIZE) / 2.0
+}
+
+/// A unified row carries both gutters side by side, and a deletion numbers in
+/// the first.
+pub fn comment_adder_left(side: CommentSide, gutter_px: f32) -> f32 {
+    let column = match side {
+        CommentSide::Old => 0.0,
+        CommentSide::New => gutter_px,
+    };
+    ACCENT_BAR_WIDTH + column + (gutter_px - COMMENT_ADDER_SIZE) / 2.0
+}
+
+fn positioned_adder(left: f32, adder: AnyElement) -> gpui::Div {
+    div()
+        .absolute()
+        .left(px(left))
+        .top(px(0.0))
+        .h_full()
+        .flex()
+        .items_center()
+        .child(adder)
+}
+
+fn render_comment_adder(
+    path: &str,
+    side: CommentSide,
+    line: u32,
+    theme: &Theme,
+    cx: &Context<Changes>,
+) -> AnyElement {
+    let target = path.to_string();
+    crate::comment_ui::render_comment_adder(
+        format!("cmt-add-{path}-{}-{line}", side.tag()).into(),
+        theme,
+        cx,
+        move |this, window, cx| this.open_draft(target.clone(), side, line, window, cx),
+    )
+}
+
+/// Mirrors [`ReviewComment::cite_path`] for the not-yet-staged note.
+fn draft_cite_path(draft: &CommentDraft) -> &str {
+    match draft.side {
+        CommentSide::Old => draft.old_path.as_deref().unwrap_or(&draft.path),
+        CommentSide::New => &draft.path,
+    }
 }
 
 /// The expanded body of one file section: notices, hunk headers, +/-/context
@@ -2813,7 +4819,14 @@ pub(crate) fn render_file_body_with_syntax(
                 .as_deref()
                 .map(|highlights| highlights.spans(line))
                 .unwrap_or(&[]);
-            children.push(diff_line_row(line, spans, theme, gutter_px));
+            children.push(diff_line_row(
+                line,
+                spans,
+                theme,
+                gutter_px,
+                DiffCodeWidth::Clipped,
+                None,
+            ));
         }
     }
     div()
@@ -2831,10 +4844,20 @@ fn render_file_body_upto(
     highlight: Option<Arc<DiffHighlights>>,
     theme: &Theme,
     max_px: f32,
+    mode: DiffMode,
+    code_width: DiffCodeWidth,
+    scroll: Option<DiffCodeScrollContext>,
 ) -> AnyElement {
     let mut children: Vec<AnyElement> = Vec::new();
     let mut y = 0.0f32;
     let gutter_px = gutter_width(file);
+    let wrapped = matches!(code_width, DiffCodeWidth::Wrapped);
+    let spans_for = |line: &DiffLine| {
+        highlight
+            .as_deref()
+            .map(|highlights| highlights.spans(line))
+            .unwrap_or(&[])
+    };
 
     'build: {
         for notice in file_notices(file) {
@@ -2844,22 +4867,80 @@ fn render_file_body_upto(
             children.push(notice_row(notice, theme));
             y += NOTICE_HEIGHT;
         }
-        for hunk in &file.hunks {
+        for (hunk_ix, hunk) in file.hunks.iter().enumerate() {
             if y >= max_px {
                 break 'build;
             }
             children.push(hunk_header_row(&hunk.header, theme));
             y += HUNK_HEADER_HEIGHT;
-            for line in &hunk.lines {
-                if y >= max_px {
-                    break 'build;
+            match mode {
+                DiffMode::Unified => {
+                    for (line_ix, line) in hunk.lines.iter().enumerate() {
+                        if y >= max_px {
+                            break 'build;
+                        }
+                        children.push(diff_line_row(
+                            line,
+                            spans_for(line),
+                            theme,
+                            gutter_px,
+                            code_width,
+                            scroll
+                                .as_ref()
+                                .map(|scroll| scroll.slot(format_args!("{hunk_ix}-{line_ix}"))),
+                        ));
+                        y += diff_line_height(theme);
+                    }
                 }
-                let spans = highlight
-                    .as_deref()
-                    .map(|highlights| highlights.spans(line))
-                    .unwrap_or(&[]);
-                children.push(diff_line_row(line, spans, theme, gutter_px));
-                y += DIFF_LINE_HEIGHT;
+                DiffMode::Split => {
+                    // Pair only what the clip can still reveal: the unified
+                    // arm breaks out of a lazy walk, so the split arm must not
+                    // materialize the whole hunk first.
+                    let budget = ((max_px - y) / diff_line_height(theme)).ceil().max(0.0) as usize;
+                    for (pair_ix, (left, right)) in split_pairs_upto(&hunk.lines, budget)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if y >= max_px {
+                            break 'build;
+                        }
+                        let line_at =
+                            |slot: Option<u32>| slot.and_then(|slot| hunk.lines.get(slot as usize));
+                        let cell = |line: Option<&DiffLine>, old: bool| match line {
+                            Some(line) => split_line_cell(
+                                line,
+                                if old { line.old_no } else { line.new_no },
+                                line_runs(line, highlight.as_deref(), theme),
+                                theme,
+                                gutter_px,
+                                code_width,
+                                scroll.as_ref().map(|scroll| {
+                                    scroll.slot(format_args!(
+                                        "{hunk_ix}-{pair_ix}-{}",
+                                        if old { "old" } else { "new" }
+                                    ))
+                                }),
+                            )
+                            .into_any_element(),
+                            None => split_filler().into_any_element(),
+                        };
+                        let (left, right) = (line_at(left), line_at(right));
+                        let marker = [left, right]
+                            .into_iter()
+                            .flatten()
+                            .find(|line| line.kind == LineKind::Meta);
+                        children.push(match marker {
+                            Some(line) => meta_line_row(
+                                &line.text,
+                                theme,
+                                2.0 * (ACCENT_BAR_WIDTH + gutter_px),
+                            ),
+                            None => split_row(cell(left, true), cell(right, false), wrapped, theme)
+                                .into_any_element(),
+                        });
+                        y += diff_line_height(theme);
+                    }
+                }
             }
         }
     }
@@ -2969,6 +5050,7 @@ impl Render for Changes {
                     .into_any_element(),
                 DiffPhase::List => {
                     if self.parsed.is_some() {
+                        let sticky_header = self.render_sticky_file_header(&theme, cx);
                         div()
                             .flex_1()
                             .min_h_0()
@@ -2976,9 +5058,17 @@ impl Render for Changes {
                             .flex_col()
                             .children(self.render_header_strip(&theme))
                             .child(
-                                list(self.list.clone(), cx.processor(Self::render_row))
+                                div()
+                                    .relative()
                                     .flex_1()
-                                    .with_sizing_behavior(gpui::ListSizingBehavior::Auto),
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .child(
+                                        list(self.list.clone(), cx.processor(Self::render_row))
+                                            .size_full()
+                                            .with_sizing_behavior(gpui::ListSizingBehavior::Auto),
+                                    )
+                                    .when_some(sticky_header, |el, header| el.child(header)),
                             )
                             .into_any_element()
                     } else {
@@ -3005,6 +5095,9 @@ impl Render for Changes {
             .size_full()
             .flex()
             .flex_col()
+            // Changes is a code-adjacent surface: chrome stays Geist while
+            // paths, hunks, gutters, and source runs keep their mono overrides.
+            .font_family(theme.font_sans_fixed.clone())
             .when_some(error, |el, message| {
                 el.child(
                     div()
@@ -3027,6 +5120,74 @@ impl Render for Changes {
 mod tests {
     use super::*;
     use chrono::Utc;
+
+    #[gpui::test]
+    fn editing_staged_diff_comments_preserves_identity_and_cancellation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(Theme::dark());
+        });
+        let window = cx.add_window(|_, cx| {
+            let state = cx.new(|_| AppState::new());
+            Changes::new(state, cx)
+        });
+        window
+            .update(cx, |changes, window, cx| {
+                for side in [CommentSide::Old, CommentSide::New] {
+                    let original =
+                        ReviewComment::new("new.rs", side, 7, "Original 🦀\nSecond line")
+                            .renamed_from(Some("old.rs"));
+                    changes.state.update(cx, |state, _| {
+                        state.add_review_comment("", original.clone())
+                    });
+                    changes.edit_comment(&original.id, window, cx);
+                    let draft = changes.draft.as_ref().unwrap();
+                    assert_eq!(draft.input.read(cx).text(), original.body);
+                    assert_eq!(draft_cite_path(draft), original.cite_path());
+                    assert!(draft.input.read(cx).focus_handle(cx).is_focused(window));
+                    let input = draft.input.clone();
+                    input.update(cx, |input, cx| input.set_text("Cancelled", cx));
+                    assert_eq!(changes.state.read(cx).review_comments("")[0], original);
+                    changes.cancel_draft(cx);
+                    assert_eq!(
+                        changes.state.read(cx).review_comments(""),
+                        &[original.clone()]
+                    );
+
+                    changes.edit_comment(&original.id, window, cx);
+                    changes
+                        .draft
+                        .as_ref()
+                        .unwrap()
+                        .input
+                        .clone()
+                        .update(cx, |input, cx| {
+                            input.set_text("  Revised\nMore detail  ", cx)
+                        });
+                    changes.commit_draft(cx);
+                    let mut expected = original.clone();
+                    expected.body = "Revised\nMore detail".into();
+                    assert_eq!(
+                        changes.state.read(cx).review_comments(""),
+                        &[expected.clone()]
+                    );
+                    assert_ne!(
+                        comment_state_key(&[original], None),
+                        comment_state_key(&[expected.clone()], None)
+                    );
+                    changes.edit_comment(&expected.id, window, cx);
+                    let sent = changes
+                        .state
+                        .update(cx, |state, _| state.take_review_comments(""));
+                    assert!(comments::with_comments("", &sent).contains("Revised\n  More detail"));
+                    changes.commit_draft(cx);
+                    assert!(changes.state.read(cx).review_comments("").is_empty());
+                }
+            })
+            .unwrap();
+    }
 
     const PATCH: &str = "\
 diff --git a/src/main.rs b/src/main.rs
@@ -3162,7 +5323,7 @@ rename to new_name.rs
     #[test]
     fn rows_flatten_to_line_granularity() {
         let files = parse_patch(PATCH);
-        let (rows, ranges) = flatten_rows(&files, |_| false);
+        let (rows, ranges) = flatten_rows(&files, &[], None, DiffMode::Unified, |_| false);
         assert_eq!(ranges.len(), files.len());
         // Every file's span starts with its header…
         for (ix, range) in ranges.iter().enumerate() {
@@ -3189,13 +5350,370 @@ rename to new_name.rs
         assert_eq!(*main_rows.last().unwrap(), DiffRow::BodyPad { file: 0 });
 
         // A collapsed file contributes its header row only.
-        let (rows, ranges) = flatten_rows(&files, |ix| ix == 0);
+        let (rows, ranges) = flatten_rows(&files, &[], None, DiffMode::Unified, |ix| ix == 0);
         assert_eq!(ranges[0].len(), 1);
         assert_eq!(rows[ranges[1].start], DiffRow::FileHeader { file: 1 });
 
         // Notices lead the body: the added file carries "New file".
         let added_rows = &rows[ranges[1].clone()];
         assert_eq!(added_rows[1], DiffRow::Notice { file: 1, notice: 0 });
+    }
+
+    #[test]
+    fn sticky_header_tracks_the_logical_top_row() {
+        let ranges = vec![0..4, 4..5, 5..10];
+
+        assert_eq!(sticky_file_header(&[], 0, 0.0), None);
+        assert_eq!(sticky_file_header(&ranges, 0, 0.0), None);
+        assert_eq!(
+            sticky_file_header(&ranges, 0, 0.5),
+            Some(StickyFileHeader {
+                file_ix: 0,
+                header_row: 0,
+                next_header_row: Some(4),
+            })
+        );
+        assert_eq!(
+            sticky_file_header(&ranges, 2, 0.0),
+            Some(StickyFileHeader {
+                file_ix: 0,
+                header_row: 0,
+                next_header_row: Some(4),
+            })
+        );
+
+        // Landing exactly on a new header hands ownership to that file; its
+        // real row remains visible until it starts crossing the viewport.
+        assert_eq!(sticky_file_header(&ranges, 4, 0.0), None);
+        assert_eq!(
+            sticky_file_header(&ranges, 4, 1.0),
+            Some(StickyFileHeader {
+                file_ix: 1,
+                header_row: 4,
+                next_header_row: Some(5),
+            })
+        );
+        assert_eq!(sticky_file_header(&ranges, 5, 0.0), None);
+        assert_eq!(
+            sticky_file_header(&ranges, 8, 0.0),
+            Some(StickyFileHeader {
+                file_ix: 2,
+                header_row: 5,
+                next_header_row: None,
+            })
+        );
+        assert_eq!(sticky_file_header(&ranges, 10, 0.0), None);
+    }
+
+    #[test]
+    fn sticky_header_is_pushed_by_the_next_file() {
+        assert_eq!(sticky_header_push_offset(None), 0.0);
+        assert_eq!(sticky_header_push_offset(Some(80.0)), 0.0);
+        assert_eq!(sticky_header_push_offset(Some(FILE_HEADER_HEIGHT)), 0.0);
+        assert_eq!(
+            sticky_header_push_offset(Some(FILE_HEADER_HEIGHT - 12.0)),
+            -12.0
+        );
+        assert_eq!(sticky_header_push_offset(Some(0.0)), -FILE_HEADER_HEIGHT);
+    }
+
+    #[test]
+    fn sticky_header_uses_the_content_theme_in_dark_and_light() {
+        use zeron_theme::{AccentSelection, SurfacePreference};
+
+        for (appearance, variant_id) in [
+            (crate::theme::Appearance::Dark, "gruvbox-dark"),
+            (crate::theme::Appearance::Light, "gruvbox-light"),
+        ] {
+            let opaque = Theme::for_selection(
+                appearance,
+                variant_id,
+                AccentSelection::ThemeDefault,
+                SurfacePreference::Opaque,
+            );
+            let opaque_paint = sticky_file_header_paint(&opaque);
+            assert_eq!(opaque_paint.frost_tint, None, "{variant_id}");
+            assert_eq!(
+                opaque_paint.rest_bg,
+                crate::theme::flatten(opaque.ink(0.025), opaque.bg),
+                "{variant_id} opaque background"
+            );
+            assert_eq!(
+                opaque_paint.hover_bg,
+                crate::theme::flatten(opaque.element_hover, opaque.bg),
+                "{variant_id} opaque hover"
+            );
+            assert_eq!(opaque_paint.border, opaque.border, "{variant_id} border");
+
+            let frosted = Theme::for_selection(
+                appearance,
+                variant_id,
+                AccentSelection::ThemeDefault,
+                SurfacePreference::Frosted,
+            );
+            let frosted_paint = sticky_file_header_paint(&frosted);
+            if frosted.is_frost() {
+                let expected_alpha = match appearance {
+                    crate::theme::Appearance::Dark => STICKY_FILE_HEADER_TINT_ALPHA_DARK,
+                    crate::theme::Appearance::Light => STICKY_FILE_HEADER_TINT_ALPHA_LIGHT,
+                };
+                let tint = frosted.bg.opacity(expected_alpha);
+                assert_eq!(
+                    frosted_paint.frost_tint,
+                    Some(tint),
+                    "{variant_id} content-plane tint"
+                );
+                assert_ne!(
+                    tint,
+                    frosted.glass_overlay(),
+                    "{variant_id} must not borrow the elevated overlay plane"
+                );
+                assert_eq!(tint.a, expected_alpha, "{variant_id} tint coverage");
+                assert_eq!(
+                    frosted_paint.hover_bg,
+                    frosted.glass_hover(),
+                    "{variant_id} themed hover"
+                );
+            } else {
+                assert_eq!(frosted_paint.frost_tint, None, "{variant_id}");
+            }
+            assert_eq!(
+                frosted_paint.border, frosted.border,
+                "{variant_id} frosted border"
+            );
+        }
+    }
+
+    #[test]
+    fn split_pairs_align_edits_and_strand_the_rest() {
+        let files = parse_patch(PATCH);
+        // src/main.rs hunk 0: context, −1, +1, +1, context. The edited line
+        // pairs across; the extra addition is stranded on the right.
+        assert_eq!(
+            split_pairs(&files[0].hunks[0].lines),
+            vec![
+                (Some(0), Some(0)),
+                (Some(1), Some(2)),
+                (None, Some(3)),
+                (Some(4), Some(4)),
+            ]
+        );
+        // A pure add: every row is right-only, including the trailing
+        // no-newline Meta line — it belongs to the side it follows, and its
+        // row spans both columns at render.
+        assert_eq!(
+            split_pairs(&files[1].hunks[0].lines),
+            vec![(None, Some(0)), (None, Some(1)), (None, Some(2))]
+        );
+        // A pure delete strands the left.
+        assert_eq!(split_pairs(&files[2].hunks[0].lines), vec![(Some(0), None)]);
+        assert!(split_pairs(&[]).is_empty());
+
+        // `-a +b -c +d` is two one-line edits, not one four-line one: a
+        // deletion arriving after additions opens a new block.
+        let line = |kind| DiffLine {
+            kind,
+            old_no: Some(1),
+            new_no: Some(1),
+            text: String::new(),
+        };
+        let lines = [
+            line(LineKind::Del),
+            line(LineKind::Add),
+            line(LineKind::Del),
+            line(LineKind::Add),
+        ];
+        assert_eq!(
+            split_pairs(&lines),
+            vec![(Some(0), Some(1)), (Some(2), Some(3))]
+        );
+    }
+
+    #[test]
+    fn no_newline_markers_keep_their_edit_paired() {
+        // Both files lost their final newline: git writes the marker twice,
+        // once per side. Neither may split the edit into one-sided rows.
+        let both = "diff --git a/a.txt b/a.txt\n\
+             --- a/a.txt\n\
+             +++ b/a.txt\n\
+             @@ -1 +1 @@\n\
+             -old\n\
+             \\ No newline at end of file\n\
+             +new\n\
+             \\ No newline at end of file\n";
+        let files = parse_patch(both);
+        let lines = &files[0].hunks[0].lines;
+        assert_eq!(
+            lines.iter().map(|line| line.kind).collect::<Vec<_>>(),
+            vec![LineKind::Del, LineKind::Meta, LineKind::Add, LineKind::Meta]
+        );
+        // One aligned old/new row, then the two markers on one row of their
+        // own — four lines read as two rows, not four.
+        assert_eq!(
+            split_pairs(lines),
+            vec![(Some(0), Some(2)), (Some(1), Some(3))]
+        );
+        let full = split_pairs(lines);
+        for cap in 0..=full.len() + 2 {
+            assert_eq!(split_pairs_upto(lines, cap), full[..cap.min(full.len())]);
+        }
+
+        // Only the old file lacked one: the edit still pairs, and the lone
+        // marker takes a row on its own side.
+        let old_only = "diff --git a/a.txt b/a.txt\n\
+             --- a/a.txt\n\
+             +++ b/a.txt\n\
+             @@ -1 +1 @@\n\
+             -old\n\
+             \\ No newline at end of file\n\
+             +new\n";
+        let files = parse_patch(old_only);
+        assert_eq!(
+            split_pairs(&files[0].hunks[0].lines),
+            vec![(Some(0), Some(2)), (Some(1), None)]
+        );
+    }
+
+    #[test]
+    fn split_flattening_pairs_rows_and_keeps_heights_analytic() {
+        let files = parse_patch(PATCH);
+        let (rows, ranges) = flatten_rows(&files, &[], None, DiffMode::Split, |_| false);
+        assert_eq!(ranges.len(), files.len());
+        assert_eq!(ranges.last().unwrap().end, rows.len());
+
+        // src/main.rs: header, 2 hunk headers, 4 + 2 paired rows, pad — the
+        // same 8 lines, two columns.
+        let main_rows = &rows[ranges[0].clone()];
+        assert_eq!(main_rows.len(), 1 + 2 + (4 + 2) + 1);
+        assert_eq!(
+            main_rows[2],
+            DiffRow::SplitLine {
+                file: 0,
+                hunk: 0,
+                left: Some(0),
+                right: Some(0),
+            }
+        );
+        assert_eq!(
+            main_rows[4],
+            DiffRow::SplitLine {
+                file: 0,
+                hunk: 0,
+                left: None,
+                right: Some(3),
+            }
+        );
+        assert_eq!(*main_rows.last().unwrap(), DiffRow::BodyPad { file: 0 });
+        // Pairing only ever merges rows, so split is never the taller layout.
+        assert!(main_rows.len() < 1 + body_row_count(&files[0]));
+
+        // Heights stay analytic — the fold tween needs no measurement.
+        assert_eq!(
+            body_height_with(&files[0], &[], None, DiffMode::Split, DIFF_LINE_HEIGHT),
+            2.0 * HUNK_HEADER_HEIGHT + 6.0 * DIFF_LINE_HEIGHT + BODY_BOTTOM_PAD
+        );
+    }
+
+    #[test]
+    fn capped_pairing_agrees_with_the_full_pairing_and_stays_bounded() {
+        // The fold tween re-renders its stand-in every frame, so the capped
+        // walk must be a true prefix of the full one — not an approximation.
+        let lines = &parse_patch(PATCH)[0].hunks[0].lines;
+        let full = split_pairs(lines);
+        for cap in 0..=full.len() + 2 {
+            assert_eq!(split_pairs_upto(lines, cap), full[..cap.min(full.len())]);
+        }
+
+        // A huge single-sided run must not be materialized to yield a few
+        // rows: 20k deletions, 5 rows asked for, 5 rows built.
+        let many: Vec<DiffLine> = (0..20_000u32)
+            .map(|n| DiffLine {
+                kind: LineKind::Del,
+                old_no: Some(n + 1),
+                new_no: None,
+                text: String::new(),
+            })
+            .collect();
+        let capped = split_pairs_upto(&many, 5);
+        assert_eq!(capped.len(), 5);
+        assert!(
+            capped.capacity() < 100,
+            "capacity tracks the cap, not the hunk"
+        );
+        assert_eq!(capped[4], (Some(4), None));
+    }
+
+    #[test]
+    fn a_split_row_offers_each_column_its_own_anchor() {
+        let files = parse_patch(PATCH);
+        let lines = &files[0].hunks[0].lines;
+        // The paired edit cites the old line on the left, the new on the right.
+        assert_eq!(
+            pair_anchors(lines, (Some(1), Some(2))),
+            [Some((CommentSide::Old, 2)), Some((CommentSide::New, 2))]
+        );
+        // A context row names one anchor, not the same one twice — otherwise
+        // its card would be pushed into the body in duplicate. The caller
+        // flattens, so the dropped duplicate reads as an empty slot.
+        assert_eq!(
+            pair_anchors(lines, (Some(0), Some(0))),
+            [Some((CommentSide::New, 1)), None]
+        );
+        // A stranded side contributes nothing.
+        assert_eq!(
+            pair_anchors(lines, (None, Some(3))),
+            [None, Some((CommentSide::New, 3))]
+        );
+    }
+
+    #[test]
+    fn split_rows_carry_the_comments_of_both_columns() {
+        let files = parse_patch(PATCH);
+        // A context row must not stack the same card twice.
+        let comment = ReviewComment::new("src/main.rs", CommentSide::New, 1, "why");
+        let rows = body_rows(0, &files[0], &[comment], None, DiffMode::Split);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| matches!(row, DiffRow::CommentCard { .. }))
+                .count(),
+            1
+        );
+
+        // Both sides of one paired row hang off that row, in column order.
+        let staged = vec![
+            ReviewComment::new("src/main.rs", CommentSide::Old, 2, "left"),
+            ReviewComment::new("src/main.rs", CommentSide::New, 2, "right"),
+        ];
+        let rows = body_rows(0, &files[0], &staged, None, DiffMode::Split);
+        let edit = rows
+            .iter()
+            .position(|row| matches!(row, DiffRow::SplitLine { left: Some(1), .. }))
+            .unwrap();
+        assert_eq!(rows[edit + 1], DiffRow::CommentCard { file: 0, card: 0 });
+        assert_eq!(rows[edit + 2], DiffRow::CommentCard { file: 0, card: 1 });
+    }
+
+    #[test]
+    fn a_split_rows_right_column_is_never_a_deletion() {
+        // The invariant the `+` placement rests on: only the right column is
+        // hoverable, so every note a split row can start must cite the
+        // post-change file. Were a deletion ever to land on the right, that
+        // rule would quietly start filing notes against lines the agent
+        // cannot edit.
+        for file in parse_patch(PATCH) {
+            for hunk in &file.hunks {
+                for (_, right) in split_pairs(&hunk.lines) {
+                    let Some(line) = right.and_then(|ix| hunk.lines.get(ix as usize)) else {
+                        continue;
+                    };
+                    assert_ne!(line.kind, LineKind::Del, "{:?}", line);
+                    assert!(matches!(
+                        line_anchor(line),
+                        None | Some((CommentSide::New, _))
+                    ));
+                }
+            }
+        }
     }
 
     #[test]
@@ -3270,6 +5788,205 @@ rename to new_name.rs
     }
 
     #[test]
+    fn horizontal_geometry_counts_tabs_and_unicode_columns() {
+        assert_eq!(visual_columns("ab\tc"), 5);
+        assert_eq!(visual_columns("界"), 2);
+        assert_eq!(visual_columns("e\u{301}"), 1);
+
+        let files = parse_patch("diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+ab\t界\n");
+        let geometry = DiffHorizontalGeometry::from_file(&files[0]);
+        assert_eq!(geometry.max_code_columns, 6);
+        assert_eq!(geometry.max_gutter_width, GUTTER_WIDTH);
+    }
+
+    #[test]
+    fn horizontal_content_width_compensates_for_local_gutters() {
+        let metrics = DiffHorizontalMetrics {
+            max_text_width: 240.0,
+            max_gutter_width: 52.0,
+        };
+        let narrow = 36.0;
+        let wide = 52.0;
+
+        let unified_total = |gutter| {
+            ACCENT_BAR_WIDTH + 2.0 * gutter + MARKER_WIDTH + metrics.unified_content_width(gutter)
+        };
+        assert_eq!(unified_total(narrow), unified_total(wide));
+
+        let split_total = |gutter| {
+            ACCENT_BAR_WIDTH + gutter + SPLIT_MARKER_WIDTH + metrics.split_content_width(gutter)
+        };
+        assert_eq!(split_total(narrow), split_total(wide));
+    }
+
+    /// Uses the native font backend, not TestAppContext's simulated metrics.
+    #[test]
+    fn native_diff_font_geometry() {
+        // Windows headless mode uses NoopTextSystem. This regression needs
+        // actual DirectWrite metrics, as it does CoreText/fontconfig elsewhere.
+        let platform = gpui_platform::current_platform(!cfg!(windows));
+        let text_system =
+            gpui::WindowTextSystem::new(Arc::new(gpui::TextSystem::new(platform.text_system())));
+        text_system
+            .add_fonts(
+                crate::typography::bundled_font_faces()
+                    .map(std::borrow::Cow::Borrowed)
+                    .collect(),
+            )
+            .unwrap();
+        let mut theme = Theme::dark();
+        theme.font_mono = "Geist".into();
+        let wide = "W".repeat(100);
+        let source = format!("{wide}\n{}\n\t漢字🙂e\u{301}\n", "WWW(WWW);".repeat(200));
+        let patch = format!(
+            "diff --git a/x.ts b/x.ts\n@@ -0,0 +1,3 @@\n+{}",
+            source.trim_end_matches('\n').replace('\n', "\n+")
+        );
+        let files = parse_patch(&patch);
+        let file = &files[0];
+        let state = FileHorizontalState::new(file);
+        let highlight = Arc::new(DiffHighlights {
+            old: None,
+            new: Some(Arc::new(
+                zeron_syntax::highlight(zeron_syntax::HighlightRequest {
+                    source: &source,
+                    path: Some("x.ts"),
+                    fence_tag: None,
+                })
+                .unwrap(),
+            )),
+        });
+        let mono = font(theme.font_mono.clone());
+        let column = text_system
+            .ch_advance(text_system.resolve_font(&mono), px(12.))
+            .unwrap()
+            .as_f32();
+        let line = &file.hunks[0].lines[0];
+        let width = text_system
+            .shape_line(wide.into(), px(12.), &line_runs(line, None, &theme), None)
+            .width()
+            .as_f32();
+        assert!(
+            width > 100. * column * 1.1,
+            "requires a real proportional font: {width} vs {}",
+            100. * column
+        );
+
+        // Simulate plain -> excerpt -> full highlighting, including replacement
+        // while an old cached Arc is still alive. Every paint must be reachable.
+        for size in [12.5, 32., 8.] {
+            theme.code_font_size = size;
+            for highlights in [
+                None,
+                Some(highlight.clone()),
+                Some(Arc::new(DiffHighlights {
+                    old: None,
+                    new: highlight.new.clone(),
+                })),
+            ] {
+                let metrics = state.metrics(file, highlights.as_ref(), &theme, &text_system, 0);
+                for line in &file.hunks[0].lines {
+                    let runs = line_runs(line, highlights.as_deref(), &theme);
+                    let painted = text_system
+                        .shape_line(
+                            line.text.clone().into(),
+                            px(diff_text_size(&theme)),
+                            &runs,
+                            None,
+                        )
+                        .width()
+                        .as_f32();
+                    assert!(metrics.max_text_width >= painted);
+                    assert!(
+                        metrics.unified_content_width(gutter_width(file))
+                            >= UNIFIED_CODE_PADDING_LEFT + painted
+                    );
+                    assert!(
+                        metrics.split_content_width(gutter_width(file))
+                            >= SPLIT_CODE_PADDING_LEFT + painted
+                    );
+                }
+                assert_eq!(
+                    state.metrics(file, highlights.as_ref(), &theme, &text_system, 0),
+                    metrics
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn horizontal_scroll_and_width_are_independent_per_file() {
+        let files = parse_patch(
+            "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+short\n\
+             diff --git a/b b/b\n@@ -1 +1 @@\n-old\n+a much longer source line\n",
+        );
+        let states: Vec<_> = files.iter().map(FileHorizontalState::new).collect();
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0].geometry.max_code_columns, 5);
+        assert_eq!(states[1].geometry.max_code_columns, 25);
+
+        let row = DiffRow::Line {
+            file: 0,
+            hunk: 0,
+            line: 0,
+            flat: 0,
+        };
+        let folding = DiffRow::FoldingBody { file: 0 };
+        let split = DiffRow::SplitLine {
+            file: 1,
+            hunk: 0,
+            left: Some(0),
+            right: Some(1),
+        };
+        let first = DiffCodeScrollContext {
+            handle: states[row.file()].scroll.clone(),
+            prefix: "first".into(),
+        };
+        let second = DiffCodeScrollContext {
+            handle: states[split.file()].scroll.clone(),
+            prefix: "second".into(),
+        };
+        first
+            .slot("unified")
+            .handle
+            .set_offset(gpui::Point::new(px(-96.0), px(0.0)));
+        assert_eq!(states[folding.file()].scroll.offset().x, px(-96.0));
+        assert_eq!(second.slot("old").handle.offset(), gpui::Point::default());
+
+        second
+            .slot("old")
+            .handle
+            .set_offset(gpui::Point::new(px(-48.0), px(0.0)));
+        assert_eq!(second.slot("new").handle.offset().x, px(-48.0));
+        assert_eq!(first.slot("unified").handle.offset().x, px(-96.0));
+    }
+
+    #[test]
+    fn horizontal_scroll_reset_returns_to_origin() {
+        let handle = gpui::ScrollHandle::new();
+        handle.set_offset(gpui::Point::new(px(-120.0), px(-18.0)));
+
+        reset_horizontal_scroll(&handle);
+
+        assert_eq!(handle.offset(), gpui::Point::default());
+    }
+
+    #[test]
+    fn horizontal_scroll_slots_share_offset_but_keep_unique_ids() {
+        let context = DiffCodeScrollContext {
+            handle: gpui::ScrollHandle::new(),
+            prefix: "row-7".into(),
+        };
+        let old = context.slot("old");
+        let new = context.slot("new");
+
+        old.handle.set_offset(gpui::Point::new(px(-96.0), px(0.0)));
+
+        assert_eq!(new.handle.offset(), old.handle.offset());
+        assert_ne!(old.id, new.id);
+    }
+
+    #[test]
     fn body_height_is_analytic() {
         let files = parse_patch(PATCH);
         let main = &files[0];
@@ -3310,12 +6027,14 @@ rename to new_name.rs
             cwd: cwd.map(Into::into),
             branch: None,
             checkout_id: checkout.map(Into::into),
+            source_context: None,
             config: None,
             last_message_preview: None,
             last_message_at: None,
             created_at: Utc::now(),
             harness_session_id: None,
             harness_session_cwd: None,
+            parent_chat_id: None,
             space_id: None,
             last_seen_at: None,
             room_gen: None,
@@ -3449,6 +6168,19 @@ rename to new_name.rs
     }
 
     #[test]
+    fn diff_scope_menu_keeps_history_as_a_separate_surface() {
+        assert_eq!(
+            DiffScope::ALL,
+            [
+                DiffScope::WorkingTree,
+                DiffScope::Branch,
+                DiffScope::LatestTurn,
+            ]
+        );
+        assert!(!DiffScope::ALL.contains(&DiffScope::History));
+    }
+
+    #[test]
     fn diff_frames_replace_lists_and_upsert_singles() {
         let mut diffs = Vec::new();
         let one = diff("co-1", "d", "/w", "p1");
@@ -3490,13 +6222,13 @@ rename to new_name.rs
 
     #[test]
     fn full_diff_highlights_map_old_new_and_context_by_source_line() {
-        let old_source = "fn old() {\n    let value = 1;\n}\n";
-        let new_source = "fn new() {\n    let value = 2;\n}\n";
+        let old_source = "export function old(value: string) {\n    return value.trim();\n}\n";
+        let new_source = "export function new(value: string) {\n    return value.trim();\n}\n";
         let parse = |source| {
             Arc::new(
                 zeron_syntax::highlight(zeron_syntax::HighlightRequest {
                     source,
-                    path: Some("src/lib.rs"),
+                    path: Some("src/derive.ts"),
                     fence_tag: None,
                 })
                 .unwrap(),
@@ -3510,19 +6242,19 @@ rename to new_name.rs
             kind: LineKind::Del,
             old_no: Some(1),
             new_no: None,
-            text: "fn old() {".into(),
+            text: "export function old(value: string) {".into(),
         };
         let added = DiffLine {
             kind: LineKind::Add,
             old_no: None,
             new_no: Some(1),
-            text: "fn new() {".into(),
+            text: "export function new(value: string) {".into(),
         };
         let context = DiffLine {
             kind: LineKind::Context,
             old_no: Some(2),
             new_no: Some(2),
-            text: "    let value = 2;".into(),
+            text: "    return value.trim();".into(),
         };
         assert_eq!(
             highlights.source_ref(&deleted),
@@ -3557,6 +6289,97 @@ rename to new_name.rs
                 .iter()
                 .any(|span| span.kind == zeron_syntax::HighlightKind::Function)
         );
+    }
+
+    /// The regression this guards: rendering the diff at the raw shared
+    /// setting silently enlarged it from 12.0 to 12.5 on a fresh install.
+    #[test]
+    fn the_default_code_font_size_reproduces_the_historical_diff_size() {
+        let theme = Theme::dark();
+        assert_eq!(
+            theme.code_font_size,
+            crate::typography::CODE_FONT_SIZE_DEFAULT
+        );
+        assert_eq!(diff_text_size(&theme), DIFF_TEXT_SIZE);
+        assert_eq!(diff_line_height(&theme), DIFF_LINE_HEIGHT);
+    }
+
+    #[test]
+    fn scaled_diff_sizes_keep_their_proportions_and_stay_clamped() {
+        let mut theme = Theme::dark();
+        theme.code_font_size = 2.0 * crate::typography::CODE_FONT_SIZE_DEFAULT;
+        assert_eq!(diff_text_size(&theme), 2.0 * DIFF_TEXT_SIZE);
+        assert_eq!(diff_line_height(&theme), 2.0 * DIFF_LINE_HEIGHT);
+
+        theme.code_font_size = crate::typography::FONT_SIZE_MAX;
+        assert!(diff_text_size(&theme) <= crate::typography::FONT_SIZE_MAX);
+        assert!(diff_text_size(&theme) >= crate::typography::FONT_SIZE_MIN);
+    }
+
+    #[test]
+    fn split_line_runs_use_affected_old_and_new_documents() {
+        let theme = Theme::dark();
+        for (path, source, required) in [
+            (
+                "src/card.tsx",
+                "const view: JSX.Element = <main id=\"app\" />;",
+                zeron_syntax::HighlightKind::Tag,
+            ),
+            (
+                "src/Greeter.kt",
+                "fun greet(name: String) = println(name)",
+                zeron_syntax::HighlightKind::Function,
+            ),
+            (
+                "Dockerfile",
+                "RUN echo \"hello\"",
+                zeron_syntax::HighlightKind::Function,
+            ),
+        ] {
+            let document = Arc::new(
+                zeron_syntax::highlight(zeron_syntax::HighlightRequest {
+                    source,
+                    path: Some(path),
+                    fence_tag: None,
+                })
+                .unwrap(),
+            );
+            let highlights = DiffHighlights {
+                old: Some(document.clone()),
+                new: Some(document),
+            };
+            for line in [
+                DiffLine {
+                    kind: LineKind::Del,
+                    old_no: Some(1),
+                    new_no: None,
+                    text: source.into(),
+                },
+                DiffLine {
+                    kind: LineKind::Add,
+                    old_no: None,
+                    new_no: Some(1),
+                    text: source.into(),
+                },
+            ] {
+                assert!(
+                    highlights
+                        .spans(&line)
+                        .iter()
+                        .any(|span| span.kind == required),
+                    "missing {required:?} for {path} on {:?}",
+                    line.kind
+                );
+                let runs = line_runs(&line, Some(&highlights), &theme);
+                assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), source.len());
+                assert!(
+                    runs.iter()
+                        .any(|run| run.color == render::token_color(required, &theme)),
+                    "split runs dropped {required:?} for {path} on {:?}",
+                    line.kind
+                );
+            }
+        }
     }
 
     #[test]

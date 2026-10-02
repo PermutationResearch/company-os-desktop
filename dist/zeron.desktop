@@ -7,6 +7,7 @@ Exec=company-os-desktop
 TryExec=company-os-desktop
 Icon=company-os-desktop
 Terminal=false
+StartupNotify=true
 Categories=Development;Utility;
 Keywords=company;agent;governance;approvals;evidence;tasks;
 StartupWMClass=company-os-desktop

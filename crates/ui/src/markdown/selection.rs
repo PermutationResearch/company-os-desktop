@@ -35,6 +35,10 @@ struct MdSelection {
     /// Byte offset of the anchor within its element.
     anchor_ix: usize,
     dragging: bool,
+    /// Document direction established while the anchor is still painted.
+    /// Once virtualization moves it out of the registry, this tells us which
+    /// side of the accumulated spans to preserve while extending the head.
+    forward: Option<bool>,
     /// Resolved spans, document order. Empty while a click hasn't moved.
     spans: Vec<Span>,
     /// Document elements encountered during this drag. Unlike the paint-frame
@@ -46,6 +50,15 @@ struct MdSelection {
 fn state() -> &'static Mutex<Option<MdSelection>> {
     static STATE: OnceLock<Mutex<Option<MdSelection>>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(None))
+}
+
+/// Selection state is process-global; tests that exercise its lifecycle must
+/// not race each other.
+#[cfg(test)]
+pub(crate) fn test_state_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Resolve the spans for a selection between `a` and `b`, each an
@@ -62,7 +75,10 @@ pub fn resolve_spans(elements: &[(&str, &str)], a: (usize, usize), b: (usize, us
         let from = if ei == start.0 { start.1 } else { 0 };
         let to = if ei == end.0 { end.1 } else { text.len() };
         let (from, to) = (from.min(text.len()), to.min(text.len()));
-        if from < to {
+        // Keep empty elements strictly between the endpoints. Rendered code
+        // fences register one element per source line, so a blank line must
+        // contribute its newline when a selection crosses it.
+        if from < to || (ei > start.0 && ei < end.0) {
             spans.push(Span {
                 key: (*key).to_string(),
                 range: from..to,
@@ -79,6 +95,7 @@ pub fn begin(key: &str, ix: usize) {
         anchor_key: key.to_string(),
         anchor_ix: ix,
         dragging: true,
+        forward: None,
         spans: Vec::new(),
         document: Vec::new(),
     });
@@ -90,6 +107,7 @@ pub fn begin_with_span(key: &str, text: &str, range: Range<usize>) {
         anchor_key: key.to_string(),
         anchor_ix: range.start,
         dragging: true,
+        forward: None,
         spans: vec![Span {
             key: key.to_string(),
             range,
@@ -106,7 +124,15 @@ pub fn drag_anchor(key: &str) -> Option<usize> {
     (sel.dragging && sel.anchor_key == key).then_some(sel.anchor_ix)
 }
 
-/// Whether a transcript text drag currently owns the pointer.
+pub(crate) fn anchor_key() -> Option<String> {
+    state()
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|s| s.anchor_key.clone())
+}
+
+/// Whether a markdown selection drag is currently in flight.
 pub fn is_dragging() -> bool {
     state()
         .lock()
@@ -115,6 +141,80 @@ pub fn is_dragging() -> bool {
         .is_some_and(|selection| selection.dragging)
 }
 
+/// Resolve a drag head against this frame's visible elements.
+///
+/// While the anchor is visible this is a normal replacement, which lets the
+/// user contract or reverse the selection. Once a virtualized list scrolls the
+/// anchor away, merge through an overlapping selected element instead. The
+/// overlap preserves text that is no longer painted while allowing newly
+/// visible elements at the drag edge to join the selection.
+pub fn update_drag(elements: &[(&str, &str)], head: (usize, usize)) -> bool {
+    let mut guard = state().lock().unwrap();
+    let Some(selection) = guard.as_mut().filter(|selection| selection.dragging) else {
+        return false;
+    };
+    let spans = if let Some(anchor_ei) = elements
+        .iter()
+        .position(|(key, _)| *key == selection.anchor_key)
+    {
+        let anchor = (anchor_ei, selection.anchor_ix);
+        selection.forward = Some(anchor <= head);
+        resolve_spans(elements, anchor, head)
+    } else {
+        let Some(forward) = selection.forward else {
+            return false;
+        };
+        let Some(spans) = extend_virtualized_drag(&selection.spans, elements, head, forward) else {
+            return false;
+        };
+        spans
+    };
+    if selection.spans == spans {
+        return false;
+    }
+    selection.spans = spans;
+    true
+}
+
+fn extend_virtualized_drag(
+    existing: &[Span],
+    elements: &[(&str, &str)],
+    head: (usize, usize),
+    forward: bool,
+) -> Option<Vec<Span>> {
+    if forward {
+        let (element_ix, span_ix) =
+            elements
+                .iter()
+                .enumerate()
+                .find_map(|(element_ix, (key, _))| {
+                    existing
+                        .iter()
+                        .position(|span| span.key == *key)
+                        .map(|span_ix| (element_ix, span_ix))
+                })?;
+        let start = existing[span_ix].range.start;
+        let mut merged = existing[..span_ix].to_vec();
+        merged.extend(resolve_spans(elements, (element_ix, start), head));
+        Some(merged)
+    } else {
+        let (element_ix, span_ix) =
+            elements
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(element_ix, (key, _))| {
+                    existing
+                        .iter()
+                        .position(|span| span.key == *key)
+                        .map(|span_ix| (element_ix, span_ix))
+                })?;
+        let end = existing[span_ix].range.end;
+        let mut merged = resolve_spans(elements, head, (element_ix, end));
+        merged.extend_from_slice(&existing[span_ix + 1..]);
+        Some(merged)
+    }
+}
 /// Replace the resolved spans (drag update). Returns true if they changed.
 pub fn update_spans(spans: Vec<Span>) -> bool {
     let mut guard = state().lock().unwrap();
@@ -217,6 +317,22 @@ pub fn end_drag(key: &str) -> Option<String> {
     Some(join_spans(&sel.spans))
 }
 
+/// End whichever drag is active, even when virtualization has removed the
+/// anchor element (and therefore its frame-scoped mouse-up listener).
+pub fn end_active_drag() -> Option<String> {
+    let mut guard = state().lock().unwrap();
+    let sel = guard.as_mut()?;
+    if !sel.dragging {
+        return None;
+    }
+    sel.dragging = false;
+    if sel.spans.iter().all(|span| span.range.is_empty()) {
+        *guard = None;
+        return None;
+    }
+    Some(join_spans(&sel.spans))
+}
+
 /// Clear if `key` owns a settled selection (a mouse-down landed outside the
 /// owner; the element the down landed IN claims right after). True if cleared.
 pub fn clear_if_owner(key: &str) -> bool {
@@ -254,7 +370,6 @@ pub fn selected_text() -> Option<String> {
 fn join_spans(spans: &[Span]) -> String {
     spans
         .iter()
-        .filter(|s| !s.range.is_empty())
         .map(|s| &s.text[s.range.clone()])
         .collect::<Vec<_>>()
         .join("\n")
@@ -328,18 +443,17 @@ mod tests {
         assert_eq!(resolve_spans(&elems(), (2, 5), (0, 6)), spans);
     }
 
-    /// The drag tests below mutate the process-global selection state —
-    /// serialize them, or the parallel test runner interleaves their
-    /// begin/end_drag calls (long-standing flake).
-    fn state_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    #[test]
+    fn spans_across_empty_elements_preserve_blank_lines() {
+        let elements = [("line-1", "first"), ("line-2", ""), ("line-3", "third")];
+        let spans = resolve_spans(&elements, (0, 0), (2, 5));
+        assert_eq!(spans.len(), 3);
+        assert_eq!(join_spans(&spans), "first\n\nthird");
     }
 
     #[test]
     fn drag_lifecycle_and_copy_joins() {
-        let _state = state_lock();
+        let _state = test_state_lock();
         begin("p1", 6);
         assert!(is_dragging());
         assert_eq!(drag_anchor("p1"), Some(6));
@@ -360,26 +474,38 @@ mod tests {
     }
 
     #[test]
-    fn drag_keeps_its_anchor_when_virtualized_rows_scroll_out() {
-        let _state = state_lock();
+    fn drag_survives_forward_virtualization() {
+        let _state = test_state_lock();
         begin("p1", 6);
-        assert!(update_from_visible(
-            &[("p1", "first paragraph"), ("p2", "second")],
-            ("p2", 6),
-        ));
-        // The anchor row is no longer painted, but the next frame overlaps at
-        // p2. Extending to p3 must retain the earlier selected text and anchor.
-        assert!(update_from_visible(
-            &[("p2", "second"), ("p3", "third one")],
-            ("p3", 5),
-        ));
-        assert_eq!(selected_text().as_deref(), Some("paragraph\nsecond\nthird"));
-        assert_eq!(end_drag("p1").as_deref(), Some("paragraph\nsecond\nthird"));
+        assert!(update_drag(&elems(), (2, 5)));
+        let shifted = [("p2", "second"), ("p3", "third one"), ("p4", "fourth")];
+        assert!(update_drag(&shifted, (2, 4)));
+        assert_eq!(
+            selected_text().as_deref(),
+            Some("paragraph\nsecond\nthird one\nfour")
+        );
+        assert_eq!(
+            end_active_drag().as_deref(),
+            Some("paragraph\nsecond\nthird one\nfour")
+        );
+        assert_eq!(drag_anchor("p1"), None);
+    }
+
+    #[test]
+    fn drag_survives_backward_virtualization() {
+        let _state = test_state_lock();
+        begin("p5", 4);
+        let first = [("p3", "third"), ("p4", "fourth"), ("p5", "fifth")];
+        assert!(update_drag(&first, (0, 2)));
+        let shifted = [("p2", "second"), ("p3", "third"), ("p4", "fourth")];
+        assert!(update_drag(&shifted, (0, 3)));
+        assert_eq!(selected_text().as_deref(), Some("ond\nthird\nfourth\nfift"));
+        assert_eq!(end_drag("p5").as_deref(), Some("ond\nthird\nfourth\nfift"));
     }
 
     #[test]
     fn empty_click_clears_on_release() {
-        let _state = state_lock();
+        let _state = test_state_lock();
         begin("p1", 3);
         assert_eq!(end_drag("p1"), None);
         assert_eq!(selected_text(), None);
@@ -387,7 +513,7 @@ mod tests {
 
     #[test]
     fn double_click_span() {
-        let _state = state_lock();
+        let _state = test_state_lock();
         begin_with_span("p1", "hello world", 6..11);
         assert_eq!(wash_range("p1"), Some(6..11));
         assert_eq!(end_drag("p1").as_deref(), Some("world"));

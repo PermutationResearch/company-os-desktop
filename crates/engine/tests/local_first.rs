@@ -1,7 +1,7 @@
 //! Local-first startup boundaries and captured synced-session behavior.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
@@ -60,6 +60,7 @@ async fn rejecting_edge() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<
 
 struct DaemonEdge {
     url: String,
+    offline: Arc<AtomicBool>,
     active: Arc<Mutex<HashMap<String, usize>>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -69,6 +70,8 @@ impl DaemonEdge {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let active = Arc::new(Mutex::new(HashMap::new()));
+        let offline = Arc::new(AtomicBool::new(false));
+        let offline_for_task = offline.clone();
         let active_for_task = active.clone();
         let task = tokio::spawn(async move {
             loop {
@@ -76,10 +79,20 @@ impl DaemonEdge {
                     return;
                 };
                 let active = active_for_task.clone();
-                tokio::spawn(async move { serve_daemon_edge(stream, active).await });
+                let offline = offline_for_task.clone();
+                tokio::spawn(async move {
+                    if !offline.load(Ordering::SeqCst) {
+                        serve_daemon_edge(stream, active).await;
+                    }
+                });
             }
         });
-        Self { url, active, task }
+        Self {
+            url,
+            offline,
+            active,
+            task,
+        }
     }
 
     fn active_matching(&self, prefix: &str) -> usize {
@@ -301,7 +314,7 @@ async fn clean_local_auth_construction_does_not_probe_edge_health() {
 }
 
 #[tokio::test]
-async fn local_runtime_does_not_start_the_edge_updater() {
+async fn local_runtime_checks_public_releases_without_starting_edge_links() {
     let dir = tempfile::tempdir().unwrap();
     let (edge_url, requests, edge_task) = rejecting_edge().await;
     let config = config(dir.path(), edge_url, Some("client_test"), None);
@@ -317,13 +330,27 @@ async fn local_runtime_does_not_start_the_edge_updater() {
 
     assert_eq!(scope, WorkspaceScope::Local);
     assert!(runtime.core().links().is_none());
-    assert!(
-        runtime.core().updater().is_none(),
-        "local runtime must not start an Edge updater"
-    );
+    let updater = runtime
+        .core()
+        .updater()
+        .expect("local runtime starts the public release checker");
     assert_eq!(requests.load(Ordering::SeqCst), 0);
 
+    updater.check_now();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while requests.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("release checker requested manifest.json and latest.txt");
+    assert!(runtime.core().links().is_none());
+
     runtime.shutdown().await;
+    let stopped_at = requests.load(Ordering::SeqCst);
+    updater.check_now();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(requests.load(Ordering::SeqCst), stopped_at);
     edge_task.abort();
 }
 
@@ -349,6 +376,15 @@ async fn revoked_captured_session_stays_on_its_synced_cache() {
         .await
         .unwrap();
 
+    // Revocation is detected by the background session probe — assembly no
+    // longer blocks on the network round trip — so the SignedOut transition
+    // lands shortly after assembly, not during it.
+    for _ in 0..200 {
+        if auth.state() == AuthState::SignedOut {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     assert_eq!(auth.state(), AuthState::SignedOut);
     assert!(auth.loaded_workos_session());
     assert_eq!(runtime.workspace_scope(), WorkspaceScope::Synced);
@@ -400,6 +436,55 @@ async fn transient_refresh_failure_keeps_synced_recovery_supervisors_alive() {
 }
 
 #[tokio::test]
+async fn workspace_recovers_from_an_unreachable_edge_without_restarting() {
+    let edge = DaemonEdge::start().await;
+    edge.offline.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("session.json"),
+        r#"{"refreshToken":"still-valid","user":{"id":"user_1","email":"u@example.com"},"orgId":"org_1"}"#,
+    ).unwrap();
+    let config = config(dir.path(), edge.url.clone(), Some("client_test"), None);
+    let auth = Engine::build_auth(&config).await;
+    let scope = Engine::initial_workspace_scope(&auth);
+    let profile = Engine::resolve_profile(&config, &auth, scope)
+        .unwrap()
+        .unwrap();
+    let runtime = Engine::assemble_runtime(&config, auth.clone(), profile)
+        .await
+        .unwrap();
+    let refresh_loop = auth.spawn_refresh_loop();
+    assert!(matches!(
+        auth.access_token().await,
+        Err(zeron_rpc::TokenError::TemporarilyUnavailable(_))
+    ));
+    wait_until(
+        || runtime.core().workspace.sync_status().is_some(),
+        "temporary token failure must not retire the registry supervisor",
+    )
+    .await;
+
+    // The same engine must recover through its timers; no Retry or path event.
+    edge.offline.store(false, Ordering::SeqCst);
+    wait_until(
+        || {
+            runtime
+                .core()
+                .workspace
+                .sync_status()
+                .is_some_and(|s| s.connected)
+        },
+        "workspace must reconnect after the edge becomes reachable",
+    )
+    .await;
+    assert!(auth.state().is_signed_in());
+    assert!(dir.path().join("session.json").exists());
+    assert_eq!(scope, WorkspaceScope::Synced);
+    refresh_loop.abort();
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
 async fn development_without_an_explicit_bearer_stays_offline() {
     let dir = tempfile::tempdir().unwrap();
     let (edge_url, requests, edge_task) = rejecting_edge().await;
@@ -411,7 +496,7 @@ async fn development_without_an_explicit_bearer_stays_offline() {
         .expect("development profile is ready");
 
     assert_eq!(scope, WorkspaceScope::Development);
-    assert_eq!(auth.access_token().await.as_deref(), Some("dev-user"));
+    assert_eq!(auth.access_token().await.as_deref(), Ok("dev-user"));
     let runtime = Engine::assemble_runtime(&config, auth, profile)
         .await
         .unwrap();

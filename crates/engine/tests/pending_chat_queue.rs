@@ -29,6 +29,8 @@ fn run(prompt: &str, message_id: &str) -> SessionCommandPayload {
             auto_approve: false,
             attachments: Vec::new(),
             resume: None,
+            worktree: None,
+            mcp: None,
         },
         message_id: message_id.into(),
     }

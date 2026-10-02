@@ -39,6 +39,7 @@
     "bindings": [
       { "name": "SESSION_ROOMS", "class_name": "SessionRoom" },
       { "name": "DEVICE_ROOMS", "class_name": "DeviceRoom" },
+      { "name": "PREVIEW_ROOMS", "class_name": "PreviewRoom" },
       { "name": "REGISTRY_ROOMS", "class_name": "RegistryRoom" },
       { "name": "CHAT_ROOMS", "class_name": "ChatRoom" }
     ]
@@ -59,7 +60,8 @@
       // replace SessionRoom's loro-aware s2 rooms.
       "tag": "v3",
       "new_sqlite_classes": ["ChatRoom"]
-    }
+    },
+    { "tag": "v4", "new_sqlite_classes": ["PreviewRoom"] }
   ],
   "r2_buckets": [
     {
@@ -77,6 +79,10 @@
     // set the real client id before deploying. Set AUTH_MODE=dev locally to
     // accept bearer==userId. WORKOS_API_KEY is a wrangler secret
     // (`wrangler secret put WORKOS_API_KEY`) powering the /auth/* routes.
+    // Session push notifications (registry-room.ts) need two more secrets:
+    // `wrangler secret put APNS_KEY_P8` (the AuthKey_XXXX.p8 file's contents)
+    // and `wrangler secret put APNS_KEY_ID`. Unset ⇒ decided and logged on
+    // /registry/:org/stats, not sent.
     "WORKOS_CLIENT_ID": "client_01KWD0EAKZKD50YCQJNYSRE4BY",
     "AUTH_MODE": "workos"
   },

@@ -245,6 +245,8 @@ fn device(id: &str, name: &str) -> Device {
         last_seen_at: Some(ts(1_000)),
         created_at: Some(ts(500)),
         version: Some("0.1.0".into()),
+        cursor_sdk_version: Some("1.0.31".into()),
+        capabilities: Vec::new(),
     }
 }
 
@@ -257,6 +259,7 @@ fn chat(id: &str, device_id: &str) -> Chat {
         cwd: Some("/tmp/repo".into()),
         branch: Some("main".into()),
         checkout_id: None,
+        source_context: None,
         config: Some(ChatConfig {
             harness: HarnessId::Mock,
             model: Some("mock-1".into()),
@@ -269,6 +272,7 @@ fn chat(id: &str, device_id: &str) -> Chat {
         created_at: ts(2_000),
         harness_session_id: None,
         harness_session_cwd: None,
+        parent_chat_id: Some("parent-chat".into()),
         space_id: None,
         last_seen_at: None,
         room_gen: None,
@@ -290,6 +294,7 @@ fn space(id: &str, device_id: &str, path: &str) -> Space {
 
 fn session(chat_id: &str, device_id: &str, status: SessionStatus) -> Session {
     Session {
+        last_completed_turn: None,
         chat_id: chat_id.into(),
         device_id: device_id.into(),
         status,
@@ -335,7 +340,7 @@ fn server_round(
         touched_all.extend(touched);
     }
     for doc in docs.iter_mut() {
-        doc.apply_rows(*seq, touched_all.clone());
+        let _ = doc.apply_rows(*seq, touched_all.clone());
     }
     for (i, batch) in acks {
         docs[i].ack_batch(&batch, *seq);
@@ -345,13 +350,15 @@ fn server_round(
 #[test]
 fn rows_round_trip_and_upsert_refreshes() {
     let mut doc = RegistryDoc::new("dev-a");
-    doc.upsert_device(&device("dev-a", "laptop")).unwrap();
+    let mut device = device("dev-a", "laptop");
+    device.capabilities = vec![zeron_proto::capabilities::MESSAGE_QUEUE_V1.into()];
+    doc.upsert_device(&device).unwrap();
     doc.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
     doc.upsert_session(&session("chat-1", "dev-a", SessionStatus::Working))
         .unwrap();
 
     let state = doc.read_all().unwrap();
-    assert_eq!(state.devices, vec![device("dev-a", "laptop")]);
+    assert_eq!(state.devices, vec![device]);
     assert_eq!(state.chats, vec![chat("chat-1", "dev-a")]);
     assert_eq!(
         state.sessions,
@@ -367,6 +374,139 @@ fn rows_round_trip_and_upsert_refreshes() {
     assert_eq!(chats.len(), 1);
     assert_eq!(chats[0].title, None);
     assert_eq!(chats[0].last_message_preview.as_deref(), Some("hello"));
+}
+
+#[test]
+fn own_push_ack_never_advances_the_cursor() {
+    // Field incident: on the HTTPS transport, push ran before pull in one
+    // cycle — the ack jumped the cursor to OUR batch's seq, and the pull
+    // then fetched "since" that jumped cursor, permanently skipping every
+    // batch other devices wrote in between (new sessions never appeared in
+    // a laptop's sidebar while updates to known rows kept flowing).
+    let mut ws = RegistryDoc::new("dev-a");
+    ws.apply_state(10, true, 0, Vec::new());
+    assert_eq!(ws.cursor(), 10);
+    ws.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+    let batch = ws.take_pushable().pop().expect("pending batch");
+    // The server assigns our batch seq 15 — batches 11..=14 belong to peers
+    // and have not reached us yet.
+    assert!(ws.ack_batch(&batch.batch, 15));
+    assert_eq!(
+        ws.cursor(),
+        10,
+        "the next pull must still fetch the peers' batches 11..=14"
+    );
+    assert_eq!(ws.pending_len(), 0, "the ack still retires the batch");
+}
+
+#[test]
+fn broadcast_seq_gap_applies_rows_but_holds_the_cursor() {
+    let mut ws = RegistryDoc::new("dev-a");
+    ws.apply_state(10, true, 0, Vec::new());
+    let row = |id: &str, seq: u64| RegistryRow {
+        kind: "chats".into(),
+        id: id.into(),
+        seq,
+        deleted: false,
+        del_hlc: None,
+        fields: [
+            ("id".to_owned(), json!(id)),
+            ("deviceId".to_owned(), json!("dev-b")),
+            ("createdAt".to_owned(), json!(1_000)),
+        ]
+        .into_iter()
+        .collect(),
+        clocks: Default::default(),
+    };
+    // Contiguous broadcast advances.
+    assert!(ws.apply_rows(11, vec![row("chat-a", 11)]));
+    assert_eq!(ws.cursor(), 11);
+    // A GAPPED broadcast (12..=14 were missed) applies its rows but must
+    // not advance — the caller resyncs and the reconnect hello backfills.
+    assert!(!ws.apply_rows(15, vec![row("chat-b", 15)]));
+    assert_eq!(ws.cursor(), 11, "cursor holds across the gap");
+    assert_eq!(ws.read_chats().unwrap().len(), 2, "fresh rows still apply");
+    // Idempotent replay of an already-seen batch is not a gap.
+    assert!(ws.apply_rows(11, vec![row("chat-a", 11)]));
+}
+
+#[test]
+fn pre_epoch_snapshots_resync_in_full_once() {
+    let mut ws = RegistryDoc::new("dev-a");
+    ws.apply_state(42, true, 0, Vec::new());
+    ws.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+    let bytes = ws.to_bytes().unwrap();
+
+    // A current-epoch snapshot keeps its cursor.
+    let restored = RegistryDoc::from_bytes(&bytes, "dev-a").unwrap();
+    assert_eq!(restored.cursor(), 42);
+    assert_eq!(restored.read_chats().unwrap().len(), 1);
+
+    // A snapshot from BEFORE the cursor-integrity fixes (no epoch field)
+    // may hide a jumped cursor: it zeroes on load so the next hello/pull is
+    // a full state, healing any invisible-row window. Rows are kept.
+    let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    v.as_object_mut().unwrap().remove("resyncEpoch");
+    let old = serde_json::to_vec(&v).unwrap();
+    let healed = RegistryDoc::from_bytes(&old, "dev-a").unwrap();
+    assert_eq!(
+        healed.cursor(),
+        0,
+        "pre-epoch snapshot forces a full resync"
+    );
+    assert_eq!(
+        healed.read_chats().unwrap().len(),
+        1,
+        "rows survive the reset"
+    );
+}
+
+#[test]
+fn future_harness_chat_rows_stay_visible_without_their_config() {
+    // Field incident: a pre-v0.2.10 client received rows whose
+    // config.harness said "opencode" — a variant it didn't have — and
+    // dropped the WHOLE row ("skipping malformed registry row"), so new
+    // sessions silently never appeared in that device's sidebar. Unknown
+    // config values must cost the config, not the row.
+    let mut ws = RegistryDoc::new("dev-a");
+    ws.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+    let fields: std::collections::BTreeMap<String, serde_json::Value> = [
+        ("id".to_owned(), json!("chat-2")),
+        ("deviceId".to_owned(), json!("dev-b")),
+        ("createdAt".to_owned(), json!(1_000)),
+        (
+            "config".to_owned(),
+            json!({
+                "harness": "harness-from-the-future",
+                "model": "novel/model",
+                "sandbox": "workspace-write",
+            }),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let _ = ws.apply_rows(
+        7,
+        vec![RegistryRow {
+            kind: "chats".into(),
+            id: "chat-2".into(),
+            seq: 7,
+            deleted: false,
+            del_hlc: None,
+            fields,
+            clocks: Default::default(),
+        }],
+    );
+
+    let chats = ws.read_chats().unwrap();
+    assert_eq!(chats.len(), 2, "the future-harness row must not vanish");
+    let newcomer = chats.iter().find(|c| c.id == "chat-2").expect("visible");
+    assert_eq!(
+        newcomer.config, None,
+        "unknown config degrades, row survives"
+    );
+    // The well-formed sibling keeps its config untouched.
+    assert!(chats.iter().any(|c| c.id == "chat-1" && c.config.is_some()));
 }
 
 #[test]
@@ -393,6 +533,7 @@ fn field_mutators_round_trip() {
     assert_eq!(chat.last_message_preview.as_deref(), Some("preview text"));
     assert_eq!(chat.last_message_at, Some(ts(5_000)));
     let dev = &ws.read_devices().unwrap()[0];
+    assert_eq!(dev.cursor_sdk_version.as_deref(), Some("1.0.31"));
     assert_eq!(dev.name, "workstation");
     assert_eq!(dev.last_seen_at, Some(ts(6_000)));
 }
@@ -721,6 +862,338 @@ fn reconnect_replay_is_idempotent() {
     }
 }
 
+fn pin_sessions(doc: &mut RegistryDoc, ids: &[&str]) {
+    for id in ids {
+        if doc.chat(id).unwrap().is_none() {
+            doc.upsert_chat(&chat(id, "desktop")).unwrap();
+        }
+        doc.change_sidebar_pin(&zeron_proto::SidebarPinChange::Pin {
+            session_id: (*id).into(),
+            after: None,
+            before: None,
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn sidebar_preferences_preserve_unknown_empty_and_ordered_states() {
+    let mut doc = RegistryDoc::new("dev-a");
+    assert_eq!(doc.sidebar_preferences(), None);
+    assert!(!doc.reconcile_sidebar_pins(false).unwrap());
+    assert!(doc.reconcile_sidebar_pins(true).unwrap());
+    assert!(
+        doc.sidebar_preferences()
+            .unwrap()
+            .pinned_session_ids
+            .is_empty()
+    );
+    pin_sessions(&mut doc, &["chat-b", "chat-a"]);
+    assert_eq!(
+        doc.sidebar_preferences().unwrap().pinned_session_ids,
+        ["chat-b", "chat-a"]
+    );
+}
+
+#[test]
+fn sidebar_cleanup_waits_for_authority_and_keeps_archived_pins() {
+    let mut doc = RegistryDoc::new("desktop");
+    pin_sessions(&mut doc, &["live", "archived", "deleted"]);
+    let mut archived = chat("archived", "desktop");
+    archived.archived = true;
+    doc.upsert_chat(&archived).unwrap();
+    doc.delete_chat("deleted").unwrap();
+    assert!(!doc.reconcile_sidebar_pins(false).unwrap());
+    assert_eq!(
+        doc.sidebar_preferences().unwrap().pinned_session_ids.len(),
+        3
+    );
+    assert!(doc.reconcile_sidebar_pins(true).unwrap());
+    assert_eq!(
+        doc.sidebar_preferences().unwrap().pinned_session_ids,
+        ["live", "archived"]
+    );
+    assert!(!doc.reconcile_sidebar_pins(true).unwrap());
+}
+
+#[test]
+fn sidebar_ignores_old_whole_list_preferences() {
+    let mut doc = RegistryDoc::new("desktop");
+    doc.upsert_chat(&chat("old", "desktop")).unwrap();
+    doc.write(
+        KIND_PREFERENCES,
+        "sidebar-v1",
+        OpKind::Upsert,
+        fields([("pinnedSessionIds", json!(["old"]))]),
+    );
+    assert!(doc.sidebar_preferences().is_none());
+    doc.reconcile_sidebar_pins(true).unwrap();
+    assert!(
+        doc.sidebar_preferences()
+            .unwrap()
+            .pinned_session_ids
+            .is_empty()
+    );
+    pin_sessions(&mut doc, &["new"]);
+    assert_eq!(
+        doc.sidebar_preferences().unwrap().pinned_session_ids,
+        ["new"]
+    );
+}
+
+#[test]
+fn sidebar_rejects_invalid_or_missing_sessions_before_writing() {
+    use zeron_proto::SidebarPinChange;
+    let mut doc = RegistryDoc::new("dev-a");
+    for id in ["", "invalid id", "missing"] {
+        assert!(
+            doc.change_sidebar_pin(&SidebarPinChange::Pin {
+                session_id: id.into(),
+                after: None,
+                before: None
+            })
+            .is_err()
+        );
+        assert!(doc.sidebar_preferences().is_none());
+    }
+}
+
+#[test]
+fn sidebar_independent_moves_merge_and_only_write_the_moved_pin() {
+    use zeron_proto::SidebarPinChange;
+    let mut desktop = RegistryDoc::new("desktop");
+    let mut phone = RegistryDoc::new("phone");
+    let mut server = HashMap::new();
+    let mut seq = 0;
+    for id in ["a", "b", "c", "d"] {
+        desktop.upsert_chat(&chat(id, "desktop")).unwrap();
+    }
+    pin_sessions(&mut desktop, &["a", "b", "c", "d"]);
+    server_round(&mut server, &mut seq, &mut [&mut desktop, &mut phone]);
+    desktop
+        .change_sidebar_pin(&SidebarPinChange::Move {
+            session_id: "d".into(),
+            after: None,
+            before: Some("a".into()),
+        })
+        .unwrap();
+    phone
+        .change_sidebar_pin(&SidebarPinChange::Move {
+            session_id: "b".into(),
+            after: Some("d".into()),
+            before: None,
+        })
+        .unwrap();
+    for doc in [&desktop, &phone] {
+        assert_eq!(doc.pending.len(), 1);
+        let ops = &doc.pending[0].ops;
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].kind, KIND_SIDEBAR_PINS);
+        assert_eq!(
+            ops[0].set.as_ref().unwrap().keys().collect::<Vec<_>>(),
+            vec!["orderKey"]
+        );
+    }
+    server_round(&mut server, &mut seq, &mut [&mut desktop, &mut phone]);
+    assert_eq!(desktop.sidebar_preferences(), phone.sidebar_preferences());
+    assert_eq!(
+        desktop.sidebar_preferences().unwrap().pinned_session_ids,
+        ["d", "a", "c", "b"]
+    );
+}
+
+#[test]
+fn sidebar_unpin_survives_concurrent_move_and_replayed_pin() {
+    use zeron_proto::SidebarPinChange;
+    for reverse in [false, true] {
+        let mut a = RegistryDoc::new("a");
+        let mut b = RegistryDoc::new("b");
+        let mut server = HashMap::new();
+        let mut seq = 0;
+        a.upsert_chat(&chat("pin", "a")).unwrap();
+        pin_sessions(&mut a, &["pin"]);
+        let seed = a.pending.last().unwrap().clone();
+        server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+        a.change_sidebar_pin(&SidebarPinChange::Unpin {
+            session_id: "pin".into(),
+        })
+        .unwrap();
+        b.change_sidebar_pin(&SidebarPinChange::Move {
+            session_id: "pin".into(),
+            after: None,
+            before: None,
+        })
+        .unwrap();
+        if reverse {
+            server_round(&mut server, &mut seq, &mut [&mut b, &mut a]);
+        } else {
+            server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+        }
+        b.enqueue_ops(seed.ops);
+        server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+        assert_eq!(a.sidebar_preferences(), b.sidebar_preferences());
+        assert!(
+            a.sidebar_preferences()
+                .unwrap()
+                .pinned_session_ids
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn sidebar_concurrent_additions_keep_overflow_and_allow_removal_and_moves() {
+    use zeron_proto::SidebarPinChange;
+    let mut a = RegistryDoc::new("a");
+    let mut b = RegistryDoc::new("b");
+    let mut server = HashMap::new();
+    let mut seq = 0;
+    let ids: Vec<_> = (0..199).map(|i| format!("pin-{i}")).collect();
+    for id in ids
+        .iter()
+        .map(String::as_str)
+        .chain(["extra-a", "extra-b", "extra-c"])
+    {
+        a.upsert_chat(&chat(id, "a")).unwrap();
+    }
+    pin_sessions(&mut a, &ids.iter().map(String::as_str).collect::<Vec<_>>());
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    for (doc, id) in [(&mut a, "extra-a"), (&mut b, "extra-b")] {
+        doc.change_sidebar_pin(&SidebarPinChange::Pin {
+            session_id: id.into(),
+            after: None,
+            before: None,
+        })
+        .unwrap();
+    }
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    assert_eq!(
+        a.sidebar_preferences().unwrap().pinned_session_ids.len(),
+        201
+    );
+    assert!(!a.reconcile_sidebar_pins(true).unwrap());
+    assert!(
+        a.change_sidebar_pin(&SidebarPinChange::Pin {
+            session_id: "extra-c".into(),
+            after: None,
+            before: None
+        })
+        .is_err()
+    );
+    a.change_sidebar_pin(&SidebarPinChange::Move {
+        session_id: "extra-a".into(),
+        after: None,
+        before: Some("pin-0".into()),
+    })
+    .unwrap();
+    a.change_sidebar_pin(&SidebarPinChange::Unpin {
+        session_id: "extra-b".into(),
+    })
+    .unwrap();
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    assert_eq!(
+        a.sidebar_preferences().unwrap().pinned_session_ids.len(),
+        200
+    );
+    assert_eq!(a.sidebar_preferences(), b.sidebar_preferences());
+}
+
+#[test]
+fn sidebar_keys_and_pending_membership_survive_restart() {
+    use zeron_proto::SidebarPinChange;
+    let mut a = RegistryDoc::new("a");
+    a.upsert_chat(&chat("pin", "a")).unwrap();
+    a.change_sidebar_pin(&SidebarPinChange::Pin {
+        session_id: "pin".into(),
+        after: None,
+        before: None,
+    })
+    .unwrap();
+    let reopened = RegistryDoc::from_bytes(&a.to_bytes().unwrap(), "a").unwrap();
+    assert_eq!(a.sidebar_preferences(), reopened.sidebar_preferences());
+    assert_eq!(a.ordered_sidebar_pins(), reopened.ordered_sidebar_pins());
+}
+
+#[test]
+fn sidebar_local_edits_follow_an_observed_future_clock() {
+    use zeron_proto::SidebarPinChange;
+    let mut doc = RegistryDoc::new("local");
+    pin_sessions(&mut doc, &["pin"]);
+    let remote = RowOp {
+        kind: KIND_SIDEBAR_PINS.into(),
+        id: "pin".into(),
+        op: OpKind::Upsert,
+        set: Some(fields([("pinned", json!(true)), ("orderKey", json!("8"))])),
+        hlc: "9999999999999-000001-remote".into(),
+        clocks: None,
+    };
+    let mut row = apply_op(None, &remote).0.unwrap();
+    row.seq = 1;
+    let _ = doc.apply_rows(1, vec![row]);
+    doc.change_sidebar_pin(&SidebarPinChange::Unpin {
+        session_id: "pin".into(),
+    })
+    .unwrap();
+    assert!(
+        doc.sidebar_preferences()
+            .unwrap()
+            .pinned_session_ids
+            .is_empty()
+    );
+    doc.change_sidebar_pin(&SidebarPinChange::Pin {
+        session_id: "pin".into(),
+        after: None,
+        before: None,
+    })
+    .unwrap();
+    assert_eq!(
+        doc.sidebar_preferences().unwrap().pinned_session_ids,
+        ["pin"]
+    );
+    assert!(doc.pending.last().unwrap().ops[0].hlc > remote.hlc);
+}
+
+#[test]
+fn sidebar_concurrent_moves_of_one_pin_converge_by_clock_in_either_order() {
+    use zeron_proto::SidebarPinChange;
+    for reverse in [false, true] {
+        let mut a = RegistryDoc::new("a");
+        let mut b = RegistryDoc::new("b");
+        let mut server = HashMap::new();
+        let mut seq = 0;
+        pin_sessions(&mut a, &["first", "moved", "last"]);
+        server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+        a.change_sidebar_pin(&SidebarPinChange::Move {
+            session_id: "moved".into(),
+            after: None,
+            before: Some("first".into()),
+        })
+        .unwrap();
+        b.change_sidebar_pin(&SidebarPinChange::Move {
+            session_id: "moved".into(),
+            after: Some("last".into()),
+            before: None,
+        })
+        .unwrap();
+        let a_wins = a.pending[0].ops[0].hlc > b.pending[0].ops[0].hlc;
+        let expected = if a_wins {
+            ["moved", "first", "last"]
+        } else {
+            ["first", "last", "moved"]
+        };
+        if reverse {
+            server_round(&mut server, &mut seq, &mut [&mut b, &mut a]);
+        } else {
+            server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+        }
+        assert_eq!(a.sidebar_preferences(), b.sidebar_preferences());
+        assert_eq!(
+            a.sidebar_preferences().unwrap().pinned_session_ids,
+            expected
+        );
+    }
+}
+
 #[test]
 fn migration_seeds_pending_upserts_that_lose_to_live_writes() {
     // Build a legacy loro workspace doc, materialize, seed.
@@ -764,5 +1237,304 @@ fn migration_seeds_pending_upserts_that_lose_to_live_writes() {
     assert_eq!(
         doc.chat("chat-1").unwrap().unwrap().title.as_deref(),
         Some("live rename")
+    );
+}
+
+#[test]
+fn completion_marker_replicates_and_survives_next_turn() {
+    let mut source = RegistryDoc::new("dev-a");
+    let mut viewer = RegistryDoc::new("dev-b");
+    let mut server = HashMap::new();
+    let mut seq = 0;
+    let mut row = session("chat-1", "dev-a", SessionStatus::Idle);
+    row.last_completed_turn = Some("turn-one".into());
+    source.upsert_session(&row).unwrap();
+    server_round(&mut server, &mut seq, &mut [&mut source, &mut viewer]);
+    assert_eq!(viewer.read_sessions().unwrap(), vec![row.clone()]);
+    row.status = SessionStatus::Working;
+    source.upsert_session(&row).unwrap();
+    server_round(&mut server, &mut seq, &mut [&mut source, &mut viewer]);
+    assert_eq!(viewer.read_sessions().unwrap(), vec![row]);
+}
+
+fn section_change(doc: &mut RegistryDoc, change: zeron_proto::SidebarSectionChange) {
+    doc.change_sidebar_pin(&zeron_proto::SidebarPinChange::Section { change })
+        .unwrap();
+}
+
+#[test]
+fn sidebar_sections_sync_metadata_membership_and_delete_without_deleting_sessions() {
+    use zeron_proto::SidebarSectionChange::*;
+    let mut a = RegistryDoc::new("a");
+    let mut b = RegistryDoc::new("b");
+    let mut server = HashMap::new();
+    let mut seq = 0;
+    pin_sessions(&mut a, &["session"]);
+    section_change(
+        &mut a,
+        Create {
+            id: "focus".into(),
+            name: "Focus".into(),
+        },
+    );
+    section_change(
+        &mut a,
+        Assign {
+            session_id: "session".into(),
+            section_id: Some("focus".into()),
+        },
+    );
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    let prefs = b.sidebar_preferences().unwrap();
+    assert!(prefs.pinned_session_ids.is_empty());
+    assert_eq!(prefs.sections[0].session_ids, ["session"]);
+    section_change(
+        &mut b,
+        Rename {
+            id: "focus".into(),
+            name: "Today".into(),
+        },
+    );
+    section_change(
+        &mut a,
+        Collapse {
+            id: "focus".into(),
+            collapsed: true,
+        },
+    );
+    server_round(&mut server, &mut seq, &mut [&mut b, &mut a]);
+    let prefs = a.sidebar_preferences().unwrap();
+    assert_eq!(prefs, b.sidebar_preferences().unwrap());
+    assert_eq!(prefs.sections[0].name, "Today");
+    assert!(prefs.sections[0].collapsed);
+    let mut archived = a.chat("session").unwrap().unwrap();
+    archived.archived = true;
+    a.upsert_chat(&archived).unwrap();
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    assert_eq!(
+        b.sidebar_preferences().unwrap().sections[0].session_ids,
+        ["session"]
+    );
+    section_change(&mut b, Delete { id: "focus".into() });
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    assert!(a.sidebar_preferences().unwrap().sections.is_empty());
+    assert!(a.chat("session").unwrap().is_some());
+}
+
+#[test]
+fn sidebar_sections_concurrent_pin_and_section_moves_converge() {
+    use zeron_proto::{SidebarPinChange, SidebarSectionChange::*};
+    for reverse in [false, true] {
+        let mut a = RegistryDoc::new("a");
+        let mut b = RegistryDoc::new("b");
+        let mut server = HashMap::new();
+        let mut seq = 0;
+        pin_sessions(&mut a, &["session"]);
+        for id in ["focus", "later"] {
+            section_change(
+                &mut a,
+                Create {
+                    id: id.into(),
+                    name: id.into(),
+                },
+            );
+        }
+        server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+        section_change(
+            &mut a,
+            Assign {
+                session_id: "session".into(),
+                section_id: Some("focus".into()),
+            },
+        );
+        section_change(
+            &mut b,
+            Assign {
+                session_id: "session".into(),
+                section_id: Some("later".into()),
+            },
+        );
+        if reverse {
+            server_round(&mut server, &mut seq, &mut [&mut b, &mut a]);
+        } else {
+            server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+        }
+        let prefs = a.sidebar_preferences().unwrap();
+        assert_eq!(prefs, b.sidebar_preferences().unwrap());
+        assert_eq!(
+            prefs
+                .sections
+                .iter()
+                .map(|s| s.session_ids.len())
+                .sum::<usize>(),
+            1
+        );
+        a.change_sidebar_pin(&SidebarPinChange::Pin {
+            session_id: "session".into(),
+            after: None,
+            before: None,
+        })
+        .unwrap();
+        section_change(
+            &mut b,
+            Assign {
+                session_id: "session".into(),
+                section_id: Some("focus".into()),
+            },
+        );
+        if reverse {
+            server_round(&mut server, &mut seq, &mut [&mut b, &mut a]);
+        } else {
+            server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+        }
+        let prefs = a.sidebar_preferences().unwrap();
+        assert_eq!(prefs, b.sidebar_preferences().unwrap());
+        assert_eq!(
+            prefs.pinned_session_ids.len()
+                + prefs
+                    .sections
+                    .iter()
+                    .map(|s| s.session_ids.len())
+                    .sum::<usize>(),
+            1
+        );
+    }
+}
+
+#[test]
+fn sidebar_sections_migration_is_replay_safe_and_preserves_newer_remote_intent() {
+    use zeron_proto::SidebarSectionChange::*;
+    let mut a = RegistryDoc::new("a");
+    let mut b = RegistryDoc::new("b");
+    let mut server = HashMap::new();
+    let mut seq = 0;
+    a.upsert_chat(&chat("session", "a")).unwrap();
+    let import = Import {
+        sections: vec![zeron_proto::SidebarSection {
+            id: "focus".into(),
+            name: "Focus".into(),
+            collapsed: true,
+            session_ids: vec!["session".into()],
+        }],
+    };
+    section_change(&mut a, import.clone());
+    // Offline outbox survives restart before it reaches the other device.
+    let mut a = RegistryDoc::from_bytes(&a.to_bytes().unwrap(), "a").unwrap();
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    assert!(b.sidebar_preferences().unwrap().sections[0].collapsed);
+    section_change(
+        &mut b,
+        Assign {
+            session_id: "session".into(),
+            section_id: None,
+        },
+    );
+    section_change(
+        &mut b,
+        Rename {
+            id: "focus".into(),
+            name: "Renamed".into(),
+        },
+    );
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    section_change(&mut a, import.clone());
+    assert_eq!(a.sidebar_preferences().unwrap().sections[0].name, "Renamed");
+    assert!(
+        a.sidebar_preferences().unwrap().sections[0]
+            .session_ids
+            .is_empty()
+    );
+    section_change(&mut b, Delete { id: "focus".into() });
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    section_change(&mut a, import);
+    assert!(a.sidebar_preferences().unwrap().sections.is_empty());
+    assert!(a.chat("session").unwrap().is_some());
+}
+
+#[test]
+fn sidebar_sections_honor_pin_toggles_from_older_clients() {
+    use zeron_proto::SidebarSectionChange::*;
+    let mut doc = RegistryDoc::new("a");
+    pin_sessions(&mut doc, &["session"]);
+    section_change(
+        &mut doc,
+        Create {
+            id: "focus".into(),
+            name: "Focus".into(),
+        },
+    );
+    section_change(
+        &mut doc,
+        Assign {
+            session_id: "session".into(),
+            section_id: Some("focus".into()),
+        },
+    );
+    assert!(
+        doc.sidebar_preferences()
+            .unwrap()
+            .pinned_session_ids
+            .is_empty()
+    );
+    // An older client still only writes the existing per-pin fields.
+    doc.write(
+        KIND_SIDEBAR_PINS,
+        "session",
+        OpKind::Upsert,
+        fields([("pinned", json!(true))]),
+    );
+    let prefs = doc.sidebar_preferences().unwrap();
+    assert_eq!(prefs.pinned_session_ids, ["session"]);
+    assert!(prefs.sections[0].session_ids.is_empty());
+    doc.write(
+        KIND_SIDEBAR_PINS,
+        "session",
+        OpKind::Upsert,
+        fields([("pinned", json!(false))]),
+    );
+    let prefs = doc.sidebar_preferences().unwrap();
+    assert!(prefs.pinned_session_ids.is_empty());
+    assert!(prefs.sections[0].session_ids.is_empty());
+    section_change(
+        &mut doc,
+        Assign {
+            session_id: "session".into(),
+            section_id: Some("focus".into()),
+        },
+    );
+    assert_eq!(
+        doc.sidebar_preferences().unwrap().sections[0].session_ids,
+        ["session"]
+    );
+}
+
+#[test]
+fn side_chat_origin_syncs_and_survives_updates_and_restart() {
+    let mut a = RegistryDoc::new("dev-a");
+    let mut b = RegistryDoc::new("dev-b");
+    let mut side = chat("side", "dev-a");
+    side.parent_chat_id = Some("main".into());
+    side.room_gen = Some(2);
+    a.upsert_chat(&side).unwrap();
+    let mut server = HashMap::new();
+    let mut seq = 0;
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    assert_eq!(b.chat("side").unwrap(), Some(side.clone()));
+    b.rename_chat("side", "Investigate caching").unwrap();
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    assert_eq!(
+        a.chat("side").unwrap().unwrap().parent_chat_id.as_deref(),
+        Some("main")
+    );
+    let persisted = a.to_bytes().unwrap();
+    let restored = RegistryDoc::from_bytes(&persisted, "dev-a").unwrap();
+    assert_eq!(
+        restored
+            .chat("side")
+            .unwrap()
+            .unwrap()
+            .parent_chat_id
+            .as_deref(),
+        Some("main")
     );
 }

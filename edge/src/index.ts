@@ -40,12 +40,14 @@ import { authenticate } from "./auth";
 import { handleAuthRoute } from "./auth-routes";
 import { AUTH_USER_HEADER, ROOM_KIND_HEADER, type Env } from "./env";
 import { SessionRoom } from "./session-room";
+import { previewRoute } from "./preview-route";
+import { PreviewRoom } from "./preview-room";
 import { DeviceRoom } from "./device-room";
 import { RegistryRoom } from "./registry-room";
 import { ChatRoom } from "./chat-room";
 import installSh from "./install.sh";
 
-export { SessionRoom, DeviceRoom, RegistryRoom, ChatRoom };
+export { SessionRoom, DeviceRoom, RegistryRoom, ChatRoom, PreviewRoom };
 
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -164,6 +166,9 @@ export default {
     const auth = await authenticate(env, request);
     if (!auth) return json({ error: "unauthenticated" }, 401);
 
+    const preview = previewRoute(request, env, auth);
+    if (preview) return preview;
+
     // ── session rooms ───────────────────────────────────────────────────────
     if (parts[0] === "session" && parts[1] && ID_RE.test(parts[1]) && parts[2] === "ws") {
       if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
@@ -221,6 +226,10 @@ export default {
       }
       const routes: Record<string, string[]> = {
         checkpoint: ["GET", "POST"],
+        // Pull/push over plain HTTPS (the airplane-wifi transport): GET
+        // /rows?after= collapses connect→hello→state→rowsReq→backfill into
+        // one round trip; POST /rows is the batchId-deduped push twin.
+        rows: ["GET", "POST"],
         tail: ["GET", "PUT"],
         diff: ["GET", "PUT"],
         stats: ["GET"],
@@ -320,9 +329,22 @@ export default {
       if (parts[2] === "stats" && request.method === "GET") {
         return forward(env.REGISTRY_ROOMS, room, request, auth.userId, "/stats", "");
       }
-      // Repair/inspection read: the full current row table.
+      // Pull over plain HTTPS: `?since=` returns the same delta the WS
+      // hello would (full table without it — the original repair read).
+      // One round trip on any network that passes HTTPS at all, where the
+      // WS upgrade needs 4 and a cooperative middlebox.
       if (parts[2] === "rows" && request.method === "GET") {
-        return forward(env.REGISTRY_ROOMS, room, request, auth.userId, "/rows", "");
+        return forward(env.REGISTRY_ROOMS, room, request, auth.userId, "/rows", url.search);
+      }
+      // Push over plain HTTPS — the WS push's fallback twin (LWW clocks
+      // make replays no-ops, so at-least-once delivery is safe).
+      if (parts[2] === "push" && request.method === "POST") {
+        return forward(env.REGISTRY_ROOMS, room, request, auth.userId, "/push", url.search);
+      }
+      // A phone's APNs token + notification choices (POST), or removal on
+      // sign-out / turning notifications off (DELETE). `?device=` required.
+      if (parts[2] === "push-target" && (request.method === "POST" || request.method === "DELETE")) {
+        return forward(env.REGISTRY_ROOMS, room, request, auth.userId, "/push-target", url.search);
       }
       // Operator wipe. Unlike the CRDT rooms this needs no recipe: clients
       // detect the seq regression on their next hello and re-seed the table

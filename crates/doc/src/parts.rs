@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use zeron_proto::{AgentEvent, ToolCall, ToolDiff, UserInputQuestion};
+use zeron_proto::{AgentEvent, SUBAGENT_INPUT_KEEP, ToolCall, ToolDiff, UserInputQuestion};
 
 use crate::constants::MSG_INLINE_MAX;
 
@@ -110,11 +110,36 @@ pub enum MessageStatus {
     Aborted,
 }
 
+/// Lifecycle of a spawned subagent, carried on its spawn chip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SubagentStatus {
+    Running,
+    Done,
+    Failed,
+}
+
 /// One rendered part of an assistant message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum MessagePart {
     Text {
+        id: String,
+        text: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Image {
+        id: String,
+        path: String,
+        name: String,
+        mime_type: String,
+    },
+    /// Model thinking. Carries its body in a dedicated doc field (`reasoning`,
+    /// never `text`) so pre-reasoning desktop builds — whose unknown-kind
+    /// fallback renders `text` as prose — degrade to an invisible empty text
+    /// part instead of leaking raw thinking into the transcript. iOS drops
+    /// unknown kinds entirely.
+    Reasoning {
         id: String,
         text: String,
     },
@@ -150,6 +175,22 @@ pub enum MessagePart {
         /// Per-file diff stats (additive replacement for inline `diff`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff_stats: Option<Vec<ToolDiffStat>>,
+        /// The SUBAGENT doc id this spawn chip indexes (additive; stamped by
+        /// the engine like the sidecar refs — the fold is chat-agnostic).
+        /// The chip IS the index: the client learns the doc/blob id from it,
+        /// there is no listing endpoint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_ref: Option<String>,
+        /// Subagent lifecycle, DISTINCT from `resolved`: under the eager-done
+        /// policy the spawn tool's own result lands while the subagent still
+        /// runs. `running` → the ref is a live doc (watch it); `done`/
+        /// `failed` → frozen (blob first, doc as fallback).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_status: Option<SubagentStatus>,
+        /// One-line live tail of the subagent's latest output, folded from
+        /// its tagged text deltas (capped; display-only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_tail: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     Input {
@@ -163,21 +204,38 @@ pub enum MessagePart {
         id: String,
         message: String,
     },
+    /// The seam in a forked chat's transcript: everything above was copied
+    /// from `source_chat_id` when the fork was cut, everything below is this
+    /// chat's own. Written once by the fork RPC; renders as a labeled
+    /// divider. Old desktop builds' unknown-kind fallback yields an empty
+    /// text part (invisible); iOS drops unknown kinds.
+    #[serde(rename_all = "camelCase")]
+    Fork {
+        id: String,
+        source_chat_id: String,
+        /// The source's title as of the fork — the transcript reads it
+        /// without a registry lookup, and a later rename or delete of the
+        /// source does not rewrite history.
+        source_title: String,
+    },
 }
 
 impl MessagePart {
     pub fn id(&self) -> &str {
         match self {
             MessagePart::Text { id, .. }
+            | MessagePart::Image { id, .. }
+            | MessagePart::Reasoning { id, .. }
             | MessagePart::Tool { id, .. }
             | MessagePart::Input { id, .. }
-            | MessagePart::Error { id, .. } => id,
+            | MessagePart::Error { id, .. }
+            | MessagePart::Fork { id, .. } => id,
         }
     }
 
     pub fn byte_len(&self) -> usize {
         match self {
-            MessagePart::Text { text, .. } => text.len(),
+            MessagePart::Text { text, .. } | MessagePart::Reasoning { text, .. } => text.len(),
             MessagePart::Tool {
                 call,
                 output,
@@ -197,7 +255,18 @@ impl MessagePart {
             MessagePart::Input { questions, .. } => {
                 serde_json::to_vec(questions).map_or(0, |v| v.len())
             }
+            MessagePart::Image {
+                id,
+                path,
+                name,
+                mime_type,
+            } => id.len() + path.len() + name.len() + mime_type.len(),
             MessagePart::Error { message, .. } => message.len(),
+            MessagePart::Fork {
+                source_chat_id,
+                source_title,
+                ..
+            } => source_chat_id.len() + source_title.len(),
         }
     }
 }
@@ -231,8 +300,39 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                 });
             }
         }
-        AgentEvent::ReasoningDelta { .. } => {
-            // Reasoning is not rendered as a transcript part (matches zeron).
+        AgentEvent::GeneratedImage {
+            id,
+            path,
+            name,
+            mime_type,
+        } => {
+            let image = MessagePart::Image {
+                id: id.clone(),
+                path: path.clone(),
+                name: name.clone(),
+                mime_type: mime_type.clone(),
+            };
+            if let Some(existing) = out.iter_mut().find(|p| p.id() == id) {
+                *existing = image;
+            } else {
+                out.push(image);
+            }
+        }
+        AgentEvent::ReasoningDelta { text } => {
+            // Empty deltas are liveness heartbeats (redacted thinking) — the
+            // engine drops them before the fold, but stay tolerant here too.
+            if text.is_empty() {
+                return;
+            }
+            if let Some(MessagePart::Reasoning { text: tail, .. }) = out.last_mut() {
+                tail.push_str(text);
+            } else {
+                let id = format!("r{}", out.len());
+                out.push(MessagePart::Reasoning {
+                    id,
+                    text: text.clone(),
+                });
+            }
         }
         AgentEvent::ToolCall { id, call } => {
             if let Some(existing) = out.iter_mut().find_map(|p| match p {
@@ -254,6 +354,9 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                     output_bytes: None,
                     diff_ref: None,
                     diff_stats: None,
+                    subagent_ref: None,
+                    subagent_status: None,
+                    subagent_tail: None,
                 });
             }
         }
@@ -336,14 +439,71 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                 });
             }
         }
+        // Subagent-attributed CONTENT belongs to the subagent's own doc (the
+        // engine routes it there); the parent doc keeps only the spawn chip —
+        // which these events refresh in place: LIFECYCLE ONLY. A live tail
+        // was tried and rejected: rewriting the chip per delta batch grew
+        // the parent doc's oplog for the whole subagent run and rendered as
+        // distracting mid-stream fragments (user call, 2026-08-18). The
+        // `subagent_tail` field stays in the schema for docs that carry it.
+        AgentEvent::Subagent {
+            parent_tool_use_id,
+            event,
+        } => {
+            let status = match event.as_ref() {
+                AgentEvent::Done { status, .. } => Some(match status {
+                    zeron_proto::DoneStatus::Errored => SubagentStatus::Failed,
+                    _ => SubagentStatus::Done,
+                }),
+                // A new assignment reopens a settled chip. Providers may
+                // announce it with user text or a confirmed turn boundary.
+                AgentEvent::UserMessage { .. } | AgentEvent::Steered { .. } => {
+                    Some(SubagentStatus::Running)
+                }
+                _ => None,
+            };
+            for p in out.iter_mut() {
+                if let MessagePart::Tool {
+                    id,
+                    call,
+                    subagent_status,
+                    ..
+                } = p
+                    && id == parent_tool_use_id
+                    // Genus gate: only a SPAWN call ever carries subagent
+                    // lifecycle. A driver keying bug (claude's background
+                    // shells settled through the subagent subtype,
+                    // 2026-08-20) must not decorate an ordinary chip.
+                    && call.is_subagent_spawn()
+                {
+                    match status {
+                        Some(s) => *subagent_status = Some(s),
+                        // Any tagged traffic proves the subagent is live;
+                        // never regress a terminal state.
+                        None if !matches!(
+                            subagent_status,
+                            Some(SubagentStatus::Done) | Some(SubagentStatus::Failed)
+                        ) =>
+                        {
+                            *subagent_status = Some(SubagentStatus::Running);
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
         // AvailableCommands feeds the engine's per-harness command cache, not
-        // the transcript.
-        // ContextWindow rides the session row, not the transcript: it is a
-        // gauge of the live prompt, meaningless once the turn is history.
+        // the transcript. ContextWindow rides the session row, not the
+        // transcript: it is a gauge of the live prompt, meaningless once the
+        // turn is history. UserMessage becomes its own doc ENTRY (the
+        // engine's subagent sink writes it), never a part of the assistant
+        // message.
         AgentEvent::AssistantMessageCompleted { .. }
         | AgentEvent::Usage { .. }
         | AgentEvent::ContextWindow { .. }
-        | AgentEvent::AvailableCommands { .. } => {}
+        | AgentEvent::ContextUsage { .. }
+        | AgentEvent::AvailableCommands { .. }
+        | AgentEvent::UserMessage { .. } => {}
     }
 }
 
@@ -406,7 +566,9 @@ pub fn sidecar_payload(event: &AgentEvent) -> Option<SidecarPayload> {
 /// Render-only privacy policy — strip heavy/sensitive tool inputs before a call enters the doc.
 ///
 /// Keeps: command / path / pattern / url / query / todo items / server+tool
-/// names / subagent description + type.
+/// names / subagent description + type, and a subagent spawn's model/type
+/// (see [`spawn_badge`] — a couple of short identifiers the chip names the
+/// child by).
 /// Drops: WriteFile content, EditFile old/new strings, WebFetch prompt,
 /// Mcp/Unknown input, the subagent's delegated prompt.
 /// Full inputs remain only in the host's local run journal. Idempotent.
@@ -428,7 +590,7 @@ pub fn sanitize_tool_call(call: &ToolCall) -> ToolCall {
         ToolCall::Mcp { server, tool, .. } => ToolCall::Mcp {
             server: server.clone(),
             tool: tool.clone(),
-            input: None,
+            input: spawn_badge(call),
         },
         // A subagent's description and persona are labels — the transcript's
         // record of what was delegated, kept like every other tool's name.
@@ -444,10 +606,37 @@ pub fn sanitize_tool_call(call: &ToolCall) -> ToolCall {
         },
         ToolCall::Unknown { name, .. } => ToolCall::Unknown {
             name: name.clone(),
-            input: None,
+            input: spawn_badge(call),
         },
         other => other.clone(),
     }
+}
+
+/// The only slice of a tool input allowed into the doc: a subagent spawn's
+/// [`SUBAGENT_INPUT_KEEP`] keys, so the chip can say WHICH model the child
+/// runs on (`Agent · haiku`) without the reader opening the subagent tab.
+///
+/// Everything else — the prompt above all — stays in the host's run journal,
+/// so this stays a whitelist of short identifiers rather than a size cap.
+/// `None` for anything that is not a spawn, and for a spawn that named
+/// neither, which keeps it idempotent: re-sanitizing a sanitized call is a
+/// fixpoint (the kept keys are themselves kept).
+fn spawn_badge(call: &ToolCall) -> Option<serde_json::Value> {
+    if !call.is_subagent_spawn() {
+        return None;
+    }
+    let input = match call {
+        ToolCall::Unknown { input, .. } | ToolCall::Mcp { input, .. } => input.as_ref()?,
+        _ => return None,
+    };
+    let kept: serde_json::Map<String, serde_json::Value> = SUBAGENT_INPUT_KEEP
+        .iter()
+        .filter_map(|key| {
+            let value = input.get(key)?.as_str()?.trim();
+            (!value.is_empty()).then(|| ((*key).to_owned(), serde_json::Value::from(value)))
+        })
+        .collect();
+    (!kept.is_empty()).then(|| serde_json::Value::Object(kept))
 }
 
 /// Deterministic continuation id: `"{root}#c{n}"`.
@@ -475,34 +664,48 @@ pub fn split_parts(parts: &[MessagePart]) -> Vec<Vec<MessagePart>> {
     };
 
     for part in parts {
-        match part {
-            MessagePart::Text { id, text } if text.len() > MSG_INLINE_MAX => {
-                // Chunk oversized text at char boundaries.
-                let mut start = 0usize;
-                let mut piece = 0usize;
-                while start < text.len() {
-                    let mut end = (start + MSG_INLINE_MAX).min(text.len());
-                    while end < text.len() && !text.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    // Guard: ensure forward progress on pathological boundaries.
-                    if end <= start {
-                        end = text.len();
-                    }
-                    let sub = MessagePart::Text {
-                        id: if piece == 0 {
-                            id.clone()
-                        } else {
-                            format!("{id}~{piece}")
-                        },
-                        text: text[start..end].to_string(),
-                    };
-                    push_part(&mut chunks, &mut current_bytes, sub);
-                    start = end;
-                    piece += 1;
-                }
+        // Both text-bodied kinds chunk the same way; extended thinking can
+        // exceed the cap just as easily as a long reply.
+        let (id, text, reasoning) = match part {
+            MessagePart::Text { id, text } if text.len() > MSG_INLINE_MAX => (id, text, false),
+            MessagePart::Reasoning { id, text } if text.len() > MSG_INLINE_MAX => (id, text, true),
+            other => {
+                push_part(&mut chunks, &mut current_bytes, other.clone());
+                continue;
             }
-            other => push_part(&mut chunks, &mut current_bytes, other.clone()),
+        };
+        // Chunk oversized text at char boundaries.
+        let mut start = 0usize;
+        let mut piece = 0usize;
+        while start < text.len() {
+            let mut end = (start + MSG_INLINE_MAX).min(text.len());
+            while end < text.len() && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            // Guard: ensure forward progress on pathological boundaries.
+            if end <= start {
+                end = text.len();
+            }
+            let sub_id = if piece == 0 {
+                id.clone()
+            } else {
+                format!("{id}~{piece}")
+            };
+            let body = text[start..end].to_string();
+            let sub = if reasoning {
+                MessagePart::Reasoning {
+                    id: sub_id,
+                    text: body,
+                }
+            } else {
+                MessagePart::Text {
+                    id: sub_id,
+                    text: body,
+                }
+            };
+            push_part(&mut chunks, &mut current_bytes, sub);
+            start = end;
+            piece += 1;
         }
     }
     chunks
@@ -519,6 +722,92 @@ mod tests {
 
     fn text_delta(s: &str) -> AgentEvent {
         AgentEvent::TextDelta { text: s.into() }
+    }
+
+    #[test]
+    fn reasoning_deltas_fold_into_their_own_part() {
+        let mut parts = Vec::new();
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::ReasoningDelta {
+                text: "let me ".into(),
+            },
+        );
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::ReasoningDelta {
+                text: "think".into(),
+            },
+        );
+        // Empty deltas (redacted-thinking heartbeats) never mint a part.
+        fold_event_into_parts(&mut parts, &AgentEvent::ReasoningDelta { text: "".into() });
+        assert_eq!(parts.len(), 1);
+        assert_eq!(
+            parts[0],
+            MessagePart::Reasoning {
+                id: "r0".into(),
+                text: "let me think".into()
+            }
+        );
+        // Text breaks the reasoning block; a later thought starts a new part.
+        fold_event_into_parts(&mut parts, &text_delta("Answer"));
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::ReasoningDelta {
+                text: "more".into(),
+            },
+        );
+        assert_eq!(parts.len(), 3);
+        assert!(matches!(
+            &parts[2],
+            MessagePart::Reasoning { id, text } if id == "r2" && text == "more"
+        ));
+    }
+
+    #[test]
+    fn oversized_reasoning_splits_like_text() {
+        let big = "x".repeat(MSG_INLINE_MAX + 10);
+        let parts = vec![MessagePart::Reasoning {
+            id: "r0".into(),
+            text: big,
+        }];
+        let chunks = split_parts(&parts);
+        let flat = join_continuations(chunks);
+        assert!(flat.len() >= 2, "{}", flat.len());
+        assert!(
+            flat.iter()
+                .all(|p| matches!(p, MessagePart::Reasoning { .. }))
+        );
+        assert!(flat.iter().all(|p| p.byte_len() <= MSG_INLINE_MAX));
+        assert_eq!(flat[1].id(), "r0~1");
+    }
+
+    #[test]
+    fn generated_image_fold_is_ordered_atomic_and_idempotent() {
+        let mut parts = vec![];
+        fold_event_into_parts(&mut parts, &text_delta("before"));
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::ToolCall {
+                id: "i".into(),
+                call: ToolCall::Unknown {
+                    name: "Generate image".into(),
+                    input: None,
+                },
+            },
+        );
+        let event = AgentEvent::GeneratedImage {
+            id: "i:image".into(),
+            path: "/uploads/i.png".into(),
+            name: "generated.png".into(),
+            mime_type: "image/png".into(),
+        };
+        fold_event_into_parts(&mut parts, &event);
+        fold_event_into_parts(&mut parts, &text_delta("after"));
+        fold_event_into_parts(&mut parts, &event);
+        assert_eq!(parts.len(), 4);
+        assert!(matches!(&parts[2], MessagePart::Image { id, .. } if id == "i:image"));
+        assert_eq!(join_continuations(split_parts(&parts)), parts);
     }
 
     #[test]
@@ -626,6 +915,70 @@ mod tests {
         assert_eq!(sanitize_tool_call(&clean), clean);
     }
 
+    /// A spawn keeps the two short identifiers its chip names the child by and
+    /// drops the prompt — the whole point of the whitelist. Still a fixpoint.
+    #[test]
+    fn sanitize_keeps_a_spawns_model_and_drops_its_prompt() {
+        let call = ToolCall::Unknown {
+            name: "Agent: Explore theme system".into(),
+            input: Some(serde_json::json!({
+                "description": "Explore theme system",
+                "subagent_type": "Explore",
+                "model": "haiku",
+                "prompt": "a very long private prompt",
+            })),
+        };
+        let clean = sanitize_tool_call(&call);
+        assert_eq!(
+            clean,
+            ToolCall::Unknown {
+                name: "Agent: Explore theme system".into(),
+                input: Some(serde_json::json!({
+                    "model": "haiku",
+                    "subagent_type": "Explore",
+                })),
+            }
+        );
+        assert_eq!(clean.subagent_model(), Some("haiku"));
+        assert_eq!(sanitize_tool_call(&clean), clean);
+    }
+
+    /// An ordinary tool's input still goes, even when it happens to carry a
+    /// `model` argument — the badge is gated on the spawn genus, not the key.
+    #[test]
+    fn sanitize_still_strips_a_non_spawn_carrying_a_model_argument() {
+        let call = ToolCall::Unknown {
+            name: "SomeTool".into(),
+            input: Some(serde_json::json!({ "model": "haiku", "prompt": "secret" })),
+        };
+        assert_eq!(
+            sanitize_tool_call(&call),
+            ToolCall::Unknown {
+                name: "SomeTool".into(),
+                input: None,
+            }
+        );
+    }
+
+    /// A spawn that named no model keeps no input at all — `None`, not an
+    /// empty object, so the doc gains nothing and the fixpoint is exact.
+    #[test]
+    fn sanitize_drops_a_spawn_input_that_names_nothing_worth_keeping() {
+        let call = ToolCall::Unknown {
+            name: "Agent".into(),
+            input: Some(serde_json::json!({ "prompt": "secret", "model": "  " })),
+        };
+        let clean = sanitize_tool_call(&call);
+        assert_eq!(
+            clean,
+            ToolCall::Unknown {
+                name: "Agent".into(),
+                input: None,
+            }
+        );
+        assert_eq!(clean.subagent_model(), None);
+    }
+
     #[test]
     fn split_and_join_round_trip() {
         let big = "x".repeat(MSG_INLINE_MAX * 2 + 100);
@@ -647,6 +1000,9 @@ mod tests {
                 output_bytes: None,
                 diff_ref: None,
                 diff_stats: None,
+                subagent_ref: None,
+                subagent_status: None,
+                subagent_tail: None,
             },
         ];
         let chunks = split_parts(&parts);
@@ -848,6 +1204,130 @@ mod tests {
                 assert_eq!(diff_ref.as_deref(), Some("chat-9/t1.diff"));
             }
             other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn subagent_events_refresh_the_spawn_chip_in_place() {
+        use zeron_proto::DoneStatus;
+        let mut parts = Vec::new();
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::ToolCall {
+                id: "toolu_sub".into(),
+                call: ToolCall::Unknown {
+                    name: "Agent".into(),
+                    input: None,
+                },
+            },
+        );
+        // Tagged traffic marks the chip running — and ONLY that: the tail
+        // stays untouched (per-delta chip rewrites polluted the parent doc).
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::Subagent {
+                parent_tool_use_id: "toolu_sub".into(),
+                event: Box::new(AgentEvent::TextDelta {
+                    text: "scanning\nfound 3 issues".into(),
+                }),
+            },
+        );
+        match &parts[0] {
+            MessagePart::Tool {
+                subagent_status,
+                subagent_tail,
+                ..
+            } => {
+                assert_eq!(*subagent_status, Some(SubagentStatus::Running));
+                assert_eq!(*subagent_tail, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        // A tagged Done is terminal; later traffic must not regress it.
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::Subagent {
+                parent_tool_use_id: "toolu_sub".into(),
+                event: Box::new(AgentEvent::Done {
+                    status: DoneStatus::Completed,
+                    result: None,
+                    error: None,
+                    session_id: None,
+                    error_class: None,
+                }),
+            },
+        );
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::Subagent {
+                parent_tool_use_id: "toolu_sub".into(),
+                event: Box::new(AgentEvent::TextDelta {
+                    text: "late flush".into(),
+                }),
+            },
+        );
+        match &parts[0] {
+            MessagePart::Tool {
+                subagent_status, ..
+            } => assert_eq!(*subagent_status, Some(SubagentStatus::Done)),
+            other => panic!("{other:?}"),
+        }
+        // A confirmed follow-up can reopen the same chip without user text.
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::Subagent {
+                parent_tool_use_id: "toolu_sub".into(),
+                event: Box::new(AgentEvent::Steered {
+                    assistant_message_id: None,
+                    next_assistant_message_id: None,
+                }),
+            },
+        );
+        assert!(matches!(
+            &parts[0],
+            MessagePart::Tool {
+                subagent_status: Some(SubagentStatus::Running),
+                ..
+            }
+        ));
+        // Content never leaked into the parent parts.
+        assert_eq!(parts.len(), 1);
+    }
+
+    #[test]
+    fn subagent_events_never_decorate_a_non_spawn_chip() {
+        // Mis-keyed tagged traffic (claude's background shells settled
+        // through the subagent subtype, 2026-08-20) must not stamp lifecycle
+        // onto an ordinary tool chip — the genus gate is the CALL.
+        use zeron_proto::DoneStatus;
+        let mut parts = Vec::new();
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::ToolCall {
+                id: "toolu_bash".into(),
+                call: ToolCall::Exec {
+                    command: "git clone …".into(),
+                },
+            },
+        );
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::Subagent {
+                parent_tool_use_id: "toolu_bash".into(),
+                event: Box::new(AgentEvent::Done {
+                    status: DoneStatus::Completed,
+                    result: None,
+                    error: None,
+                    session_id: None,
+                    error_class: None,
+                }),
+            },
+        );
+        match &parts[0] {
+            MessagePart::Tool {
+                subagent_status, ..
+            } => assert_eq!(*subagent_status, None),
+            other => panic!("{other:?}"),
         }
     }
 

@@ -11,3 +11,6 @@ apps/gpuix/dist/
 .wrangler
 build/
 edge/dist/
+.agents
+.claude
+CLAUDE.md

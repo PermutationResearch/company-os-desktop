@@ -11,13 +11,14 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, BorderStyle, Bounds, FontStyle, FontWeight, Hsla, InteractiveText, SharedString,
-    StyledText, TextRun, UnderlineStyle, Window, canvas, div, font, point, prelude::*, px, quad,
-    size,
+    AnyElement, BorderStyle, Bounds, Context, CursorStyle, Div, FontStyle, FontWeight, Hsla,
+    Render, SharedString, StyledText, TextRun, UnderlineStyle, Window, canvas, div, font, point,
+    prelude::*, px, quad, size,
 };
 use zeron_syntax::{HighlightKind, HighlightSpan, HighlightedDocument};
 
@@ -34,11 +35,17 @@ pub const MD_BLOCK_GAP: f32 = 12.0;
 /// Body text size / line height (zeron: 14px / 22px).
 pub const MD_TEXT_SIZE: f32 = 14.0;
 pub const MD_LINE_HEIGHT: f32 = 22.0;
-/// Code block metrics — height is `lines × CODE_LINE_HEIGHT + padding + header`.
+/// Default code block metrics; the rendered size comes from the theme.
 pub const CODE_TEXT_SIZE: f32 = 12.5;
 pub const CODE_LINE_HEIGHT: f32 = 18.0;
+/// Line height as a multiple of the code size, so a user-chosen size keeps the
+/// default's row rhythm.
+const CODE_LINE_HEIGHT_RATIO: f32 = CODE_LINE_HEIGHT / CODE_TEXT_SIZE;
 pub const CODE_PADDING_X: f32 = 12.0;
 pub const CODE_PADDING_Y: f32 = 10.0;
+const CODE_HEADER_HEIGHT: f32 = 28.0;
+const CODE_ACTION_SIZE: f32 = 22.0;
+const CODE_SCROLLBAR_HIT_HEIGHT: f32 = 10.0;
 
 // Table metrics — a port of mugen-markdown 0.6.2's `TableBlock` under zeron's
 // resolved md theme. The design is frameless ("flat hairline"): 1px horizontal
@@ -65,7 +72,10 @@ pub fn table_hairline() -> Hsla {
 }
 
 /// Options for one rendered tree (a transcript row or a whole live message).
+#[derive(Clone)]
 pub struct RenderOptions {
+    pub tasks: Option<TaskUi>,
+    pub media: Option<MediaUi>,
     /// Stable row key — prefixes element ids (scroll state, animations).
     pub row_key: SharedString,
     /// Streaming veil state for a live row: newly appended text fades in via
@@ -90,12 +100,40 @@ pub struct RenderOptions {
     /// surfaces use this to keep workspace files inside the right pane;
     /// ordinary web links still fall back to the platform opener.
     pub link_handler: Option<Rc<dyn Fn(String, &mut gpui::App)>>,
+    /// Optional owner-provided routing for links that belong inside the app.
+    /// Routing is explicit: rejected links never reach the external opener.
+    pub link: Option<LinkUi>,
+    /// Root used to distinguish a direct workspace-file link from an ordinary
+    /// web link. Transcript surfaces provide it; generic Markdown previews do
+    /// not acquire workspace-specific decoration.
+    pub workspace_root: Option<SharedString>,
+    /// Agent-transcript-only fence layout controls and tracked horizontal
+    /// scroll state, keyed by the same element discriminator passed to
+    /// [`render_block`]. `None` keeps non-chat Markdown surfaces unchanged.
+    pub code: Option<HashMap<usize, CodeUi>>,
 }
 
 #[derive(Clone)]
 pub struct TaskListUi {
     pub collapsed: bool,
     pub toggle: Rc<dyn Fn(&mut gpui::App)>,
+}
+
+#[derive(Clone)]
+pub struct TaskUi {
+    pub toggle: Option<Rc<dyn Fn(&super::parser::TaskMarker, &mut Window, &mut gpui::App)>>,
+}
+
+#[derive(Clone)]
+pub struct MediaUi {
+    pub diagram: Option<Rc<dyn Fn(&str, SharedString, &Theme) -> DiagramUi>>,
+    pub image: Rc<dyn Fn(&super::parser::InlineImage, SharedString, &Theme) -> AnyElement>,
+}
+
+pub struct DiagramUi {
+    pub body: AnyElement,
+    pub show_source: bool,
+    pub toggle_source: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 }
 
 /// Copy-button wiring for one row's code blocks: the handler writes the code
@@ -107,17 +145,279 @@ pub struct CopyUi {
     pub copied_ix: Option<usize>,
 }
 
+pub use super::links::{LinkAction, LinkActivation, LinkOutcome, LinkTarget};
+
+#[derive(Clone)]
+pub struct LinkUi {
+    pub source_session: Option<String>,
+    /// The linking chat lives on this device — outside links get their
+    /// system-level menu rows (default app, file manager).
+    pub source_local: bool,
+    /// The ordered checkouts a file link may resolve against on this surface,
+    /// the linking chat's own first. `None` renders no trailing open glyph
+    /// and offers no file paths — previews and web-only surfaces.
+    pub(crate) file_roots: Option<Rc<Vec<crate::workspace_links::FileLinkRoot>>>,
+    pub handler: Rc<dyn Fn(&LinkActivation, &mut Window, &mut gpui::App) -> LinkOutcome>,
+}
+
+impl LinkUi {
+    /// The workspace file `target` resolves to under this surface's roots,
+    /// when the link is one at all. Drives the trailing open glyph and the
+    /// menu's file rows; the click path re-resolves with owners. Owned links
+    /// get their absolute path from the resolved root joined with the link's
+    /// workspace-relative path; an outside link's absolute path is the
+    /// decoded target itself.
+    pub(crate) fn file_link(&self, target: &str) -> Option<crate::workspace_links::FileLink> {
+        let roots = self.file_roots.as_deref()?;
+        match crate::workspace_links::first_root_owning(
+            target,
+            roots.iter().map(|root| root.root.as_str()),
+        )? {
+            crate::workspace_links::FileLinkResolution::Owned { root: ix, link } => {
+                let root = &roots[ix];
+                let absolute = root.absolute(&link);
+                // A project root past the linking chat's own opens by
+                // absolute path (see `Shell::open_workspace_file_link`), so
+                // its hover card shows that path too.
+                let path = if ix > 0 && root.chat.is_none() {
+                    absolute.to_string_lossy().into_owned()
+                } else {
+                    link.path
+                };
+                Some(crate::workspace_links::FileLink {
+                    absolute,
+                    path,
+                    local: root.local,
+                })
+            }
+            crate::workspace_links::FileLinkResolution::Outside(link) => {
+                Some(crate::workspace_links::FileLink {
+                    absolute: PathBuf::from(&link.path),
+                    path: link.path,
+                    local: self.source_local,
+                })
+            }
+        }
+    }
+}
+
+pub fn activate_link(
+    target: LinkTarget,
+    action: LinkAction,
+    ui: Option<&LinkUi>,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    if action == LinkAction::Copy {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(target.original.clone()));
+        return;
+    }
+    let activation = LinkActivation {
+        target,
+        action,
+        source_session: ui.and_then(|ui| ui.source_session.clone()),
+    };
+    let outcome = ui.map_or_else(
+        || activation.web_outcome(false),
+        |ui| (ui.handler)(&activation, window, cx),
+    );
+    if let LinkOutcome::External(url) = outcome {
+        cx.open_url(&url);
+    }
+}
+
+type HoverHandler = Rc<dyn Fn(bool, &mut Window, &mut gpui::App)>;
+type PointerHandler = Rc<dyn Fn(gpui::Pixels, &mut Window, &mut gpui::App)>;
+type ReleaseHandler = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
+
+/// Transcript-owned interaction for the one fenced block represented by a
+/// virtualized Markdown row. The renderer owns only layout/chrome; callbacks
+/// keep durable preference and mutable scroll state in [`crate::transcript`].
+#[derive(Clone)]
+pub struct CodeUi {
+    pub key: SharedString,
+    pub fit_content: bool,
+    pub scroll: gpui::ScrollHandle,
+    pub scrollbar: Option<CodeScrollbarUi>,
+    pub toggle_fit: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub viewport_hover: HoverHandler,
+    pub drag_move: PointerHandler,
+}
+
+#[derive(Clone)]
+pub struct CodeScrollbarUi {
+    pub metrics: crate::popover::HorizontalScrollbarMetrics,
+    pub active: bool,
+    pub hover: HoverHandler,
+    pub press: PointerHandler,
+    pub release: ReleaseHandler,
+}
+
+#[derive(Default)]
+pub struct CodeFenceRuntime {
+    pub scroll: gpui::ScrollHandle,
+    pub scrollbar: crate::popover::HorizontalScrollbarState,
+}
+
+/// Build the interaction state shared by chat and file-preview code fences.
+/// The durable Fit choice is global; scroll and drag state stay with one fence.
+pub fn code_ui_for<V, F>(
+    key: SharedString,
+    fit_content: bool,
+    runtime: &mut CodeFenceRuntime,
+    entity: gpui::WeakEntity<V>,
+    runtimes: F,
+) -> CodeUi
+where
+    V: 'static,
+    F: Fn(&mut V) -> &mut HashMap<SharedString, CodeFenceRuntime> + Clone + 'static,
+{
+    let scroll = runtime.scroll.clone();
+    let scrollbar = (!fit_content)
+        .then(|| runtime.scrollbar.metrics(&scroll))
+        .flatten()
+        .filter(|_| runtime.scrollbar.visible())
+        .map(|metrics| CodeScrollbarUi {
+            metrics,
+            active: runtime.scrollbar.active(),
+            hover: {
+                let entity = entity.clone();
+                let key = key.clone();
+                let runtimes = runtimes.clone();
+                Rc::new(move |hovered, _, cx| {
+                    let _ = entity.update(cx, |owner, cx| {
+                        if runtimes(owner)
+                            .get_mut(&key)
+                            .is_some_and(|runtime| runtime.scrollbar.set_bar_hovered(hovered))
+                        {
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+            press: {
+                let entity = entity.clone();
+                let key = key.clone();
+                let runtimes = runtimes.clone();
+                Rc::new(move |pointer_x, _, cx| {
+                    let _ = entity.update(cx, |owner, cx| {
+                        let Some(runtime) = runtimes(owner).get_mut(&key) else {
+                            return;
+                        };
+                        let scroll = runtime.scroll.clone();
+                        if runtime.scrollbar.begin_press(&scroll, pointer_x) {
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+            release: {
+                let entity = entity.clone();
+                let key = key.clone();
+                let runtimes = runtimes.clone();
+                Rc::new(move |_, cx| {
+                    let _ = entity.update(cx, |owner, cx| {
+                        if let Some(runtime) = runtimes(owner).get_mut(&key) {
+                            runtime.scrollbar.end_press();
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+        });
+
+    CodeUi {
+        key: key.clone(),
+        fit_content,
+        scroll,
+        scrollbar,
+        toggle_fit: Rc::new(move |_, cx| {
+            let fit = !crate::settings::current(cx).code_fences_fit_content;
+            crate::settings::update(crate::settings::SavePolicy::Immediate, cx, |settings| {
+                settings.code_fences_fit_content = fit
+            });
+            cx.refresh_windows();
+        }),
+        viewport_hover: {
+            let entity = entity.clone();
+            let key = key.clone();
+            let runtimes = runtimes.clone();
+            Rc::new(move |hovered, _, cx| {
+                let _ = entity.update(cx, |owner, cx| {
+                    if runtimes(owner)
+                        .get_mut(&key)
+                        .is_some_and(|runtime| runtime.scrollbar.set_viewport_hovered(hovered))
+                    {
+                        cx.notify();
+                    }
+                });
+            })
+        },
+        drag_move: {
+            Rc::new(move |pointer_x, _, cx| {
+                let _ = entity.update(cx, |owner, cx| {
+                    let Some(runtime) = runtimes(owner).get_mut(&key) else {
+                        return;
+                    };
+                    let scroll = runtime.scroll.clone();
+                    if runtime.scrollbar.drag_to(&scroll, pointer_x) {
+                        cx.notify();
+                    }
+                });
+            })
+        },
+    }
+}
+
+#[derive(Clone)]
+struct CodeScrollbarDrag {
+    key: SharedString,
+}
+
+struct CodeScrollbarDragGhost;
+
+impl Render for CodeScrollbarDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
+}
+
+struct CodeBlockTooltip(&'static str);
+
+impl Render for CodeBlockTooltip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx);
+        div()
+            .px(px(8.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(theme.border_strong)
+            .bg(theme.surface_raised)
+            .shadow_md()
+            .text_size(px(11.0))
+            .text_color(theme.text)
+            .child(self.0)
+    }
+}
+
 impl RenderOptions {
     /// Options for a completed (non-streaming) row — no veil, no cache.
     pub fn settled(row_key: SharedString) -> Self {
         Self {
             row_key,
+            media: None,
+            tasks: None,
             veil: None,
             cache: None,
             now: Instant::now(),
             copy: None,
             task_list: None,
             link_handler: None,
+            link: None,
+            workspace_root: None,
+            code: None,
         }
     }
 }
@@ -136,12 +436,12 @@ impl RenderOptions {
 /// Cached runs carry a resolved [`gpui::Hsla`] per span, so an entry is only
 /// valid for the palette that produced it — content-only keys silently serve
 /// dark-mode text onto a light background after an appearance switch.
-/// [`RenderCache::sync_palette`] drops everything when the palette moves.
+/// [`RenderCache::sync_style`] drops everything when color or typography moves.
 #[derive(Default)]
 pub struct RenderCache {
     flats: HashMap<(SharedString, usize, usize), Rc<FlatText>>,
     code: HashMap<(SharedString, usize, usize), Rc<CachedCode>>,
-    /// The [`crate::theme::theme_generation`] these entries were shaped under.
+    /// The [`crate::theme::style_generation`] these entries were shaped under.
     generation: u32,
 }
 
@@ -154,6 +454,13 @@ pub struct CachedCode {
 }
 
 impl RenderCache {
+    /// Keep rows laid out in the previous viewport, including GPUI overdraw.
+    /// Scrolling back regenerates these derived strings and code-line runs.
+    pub(crate) fn retain_rows(&mut self, rows: &std::collections::HashSet<SharedString>) {
+        self.flats.retain(|(row, _, _), _| rows.contains(row));
+        self.code.retain(|(row, _, _), _| rows.contains(row));
+    }
+
     /// Drop every cached entry for `row`.
     pub fn invalidate_row(&mut self, row: &str) {
         self.flats.retain(|(r, _, _), _| r.as_ref() != row);
@@ -165,10 +472,14 @@ impl RenderCache {
         self.code.clear();
     }
 
-    /// Drop every entry if the palette changed since they were shaped. Cheap
+    /// Drop every entry if the resolved text style changed since shaping. Cheap
     /// enough (one relaxed atomic load) to call on every cache access.
-    fn sync_palette(&mut self) {
-        let generation = crate::theme::theme_generation();
+    fn sync_style(&mut self) {
+        let generation = crate::theme::style_generation();
+        self.sync_generation(generation);
+    }
+
+    fn sync_generation(&mut self, generation: u32) {
         if self.generation != generation {
             self.clear();
             self.generation = generation;
@@ -207,6 +518,49 @@ pub fn render_tree(
             )
         }))
         .into_any_element()
+}
+
+fn quote_child_ix(ix: usize, child_ix: usize) -> usize {
+    ix * 100 + child_ix
+}
+
+fn list_child_ix(ix: usize, item_ix: usize, child_ix: usize) -> usize {
+    ix * 100 + item_ix * 10 + child_ix
+}
+
+/// Element discriminators for every code block below `block`. Transcript rows
+/// use this to provision one independent scroll handle per nested fence before
+/// the renderer recursively reaches it.
+pub(crate) fn code_block_indices(block: &Block, ix: usize) -> Vec<usize> {
+    fn collect(block: &Block, ix: usize, out: &mut Vec<usize>) {
+        match block {
+            Block::CodeBlock { .. } => out.push(ix),
+            Block::BlockQuote { children } => {
+                for (child_ix, child) in children.iter().enumerate() {
+                    collect(child, quote_child_ix(ix, child_ix), out);
+                }
+            }
+            Block::List { items, .. } => {
+                for (item_ix, item) in items.iter().enumerate() {
+                    for (child_ix, child) in item.iter().enumerate() {
+                        collect(child, list_child_ix(ix, item_ix, child_ix), out);
+                    }
+                }
+            }
+            Block::Paragraph { .. }
+            | Block::Heading { .. }
+            | Block::Table { .. }
+            | Block::Rule
+            | Block::TaskList { .. }
+            | Block::DataTable { .. }
+            | Block::InlineCitations { .. }
+            | Block::WebSearch { .. } => {}
+        }
+    }
+
+    let mut indices = Vec::new();
+    collect(block, ix, &mut indices);
+    indices
 }
 
 /// Render one block (top-level or nested). `top_ix` is the enclosing top-level
@@ -266,7 +620,15 @@ pub fn render_block(
             .gap(px(8.0))
             .text_color(theme.text_muted)
             .children(children.iter().enumerate().map(|(ci, child)| {
-                render_block(child, top_ix, ix * 100 + ci, opts, theme, window, None)
+                render_block(
+                    child,
+                    top_ix,
+                    quote_child_ix(ix, ci),
+                    opts,
+                    theme,
+                    window,
+                    None,
+                )
             }))
             .into_any_element(),
         Block::List {
@@ -280,31 +642,100 @@ pub fn render_block(
                 // Accent markers (the inline-code hue): ordered numbers as
                 // tinted text, unordered as a REAL 5px disc — the glyph "•"
                 // reads too small at 14px.
-                let marker: gpui::AnyElement = match ordered_start {
-                    Some(start) => div()
+                let task = item
+                    .first()
+                    .and_then(|block| match block {
+                        Block::Paragraph { runs } => runs.first()?.style.task.as_ref(),
+                        _ => None,
+                    })
+                    .filter(|_| opts.tasks.is_some());
+                let marker: gpui::AnyElement = if let Some(task) = task {
+                    let toggle = opts.tasks.as_ref().and_then(|ui| ui.toggle.clone());
+                    let marker = task.clone();
+                    let label: String = match &item[0] {
+                        Block::Paragraph { runs } => {
+                            runs.iter().skip(1).map(|r| r.text.as_str()).collect()
+                        }
+                        _ => String::new(),
+                    };
+                    div()
                         .flex_none()
                         .min_w(px(18.0))
-                        .text_size(px(MD_TEXT_SIZE))
-                        .line_height(px(MD_LINE_HEIGHT))
-                        .text_color(theme.accent.opacity(0.85))
-                        .child(SharedString::from(format!("{}.", start + item_ix as u64)))
-                        .into_any_element(),
-                    None => div()
-                        .flex_none()
-                        .min_w(px(18.0))
-                        // Center the disc on the first text line's cap band.
                         .h(px(MD_LINE_HEIGHT))
                         .flex()
                         .items_center()
                         .child(
-                            div()
-                                .ml(px(1.0))
-                                .w(px(5.0))
-                                .h(px(5.0))
-                                .rounded_full()
-                                .bg(theme.accent.opacity(0.85)),
+                            gpui_base::Checkbox::new(SharedString::from(format!(
+                                "{}-task-{}",
+                                opts.row_key, task.range.start
+                            )))
+                            .checked(task.checked)
+                            .disabled(toggle.is_none())
+                            .when(toggle.is_some(), |checkbox| checkbox.cursor_pointer())
+                            .focus_visible(|style| style.border_color(theme.text))
+                            .styles(|styles| styles.disabled(|style| style.opacity(0.5)))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .accessibility_label(label)
+                            .size(px(16.0))
+                            .border_1()
+                            .rounded(px(3.0))
+                            .border_color(if task.checked {
+                                theme.accent
+                            } else {
+                                theme.border
+                            })
+                            .bg(if task.checked {
+                                theme.accent
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(task.checked, |checkbox| {
+                                checkbox.child(
+                                    crate::icons::icon(crate::icons::CHECK)
+                                        .size(px(12.0))
+                                        .text_color(theme.bg),
+                                )
+                            })
+                            .on_change(move |_, _, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(toggle) = &toggle {
+                                    toggle(&marker, window, cx);
+                                }
+                            }),
                         )
-                        .into_any_element(),
+                        .into_any_element()
+                } else {
+                    match ordered_start {
+                        Some(start) => div()
+                            .flex_none()
+                            .min_w(px(18.0))
+                            .text_size(crate::typography::ui_rems(MD_TEXT_SIZE))
+                            .line_height(crate::typography::ui_rems(MD_LINE_HEIGHT))
+                            .text_color(theme.accent)
+                            .child(SharedString::from(format!("{}.", start + item_ix as u64)))
+                            .into_any_element(),
+                        None => div()
+                            .flex_none()
+                            .min_w(px(18.0))
+                            // Center the disc on the first text line's cap band.
+                            .h(px(MD_LINE_HEIGHT))
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .ml(px(1.0))
+                                    .w(px(5.0))
+                                    .h(px(5.0))
+                                    .rounded_full()
+                                    .bg(theme.accent),
+                            )
+                            .into_any_element(),
+                    }
                 };
                 div().flex().flex_row().gap(px(8.0)).child(marker).child(
                     div()
@@ -314,10 +745,22 @@ pub fn render_block(
                         .flex_col()
                         .gap(px(4.0))
                         .children(item.iter().enumerate().map(|(ci, child)| {
+                            let task_body;
+                            let child = if ci == 0 && task.is_some() {
+                                let Block::Paragraph { runs } = child else {
+                                    unreachable!()
+                                };
+                                task_body = Block::Paragraph {
+                                    runs: runs.iter().skip(1).cloned().collect(),
+                                };
+                                &task_body
+                            } else {
+                                child
+                            };
                             render_block(
                                 child,
                                 top_ix,
-                                ix * 100 + item_ix * 10 + ci,
+                                list_child_ix(ix, item_ix, ci),
                                 opts,
                                 theme,
                                 window,
@@ -789,6 +1232,22 @@ fn render_table(
             };
             let flat = flatten_cached(runs, weight, top_ix, table_cell_ix(ix, r, c), opts, theme);
             if !flat.text.is_empty() {
+                // Intrinsic table proportions use the same bounded link presentation;
+                // each cell then resolves its exact width during measured layout.
+                let measured = opts
+                    .link
+                    .as_ref()
+                    .filter(|ui| ui.source_session.is_some())
+                    .map(|_| {
+                        super::link_presentation::present(
+                            &flat,
+                            px(560.),
+                            px(MD_TEXT_SIZE),
+                            window,
+                            opts,
+                        )
+                    });
+                let flat = measured.as_ref().unwrap_or(&flat);
                 // Cell sources are single-line; guard anyway (same byte count,
                 // so the runs still cover the text exactly).
                 let line: SharedString = if flat.text.contains('\n') {
@@ -833,14 +1292,29 @@ fn render_table(
                 .flex_basis(px(0.0))
                 .min_w(px(geo.minimums[c]))
                 .p(px(TABLE_CELL_PADDING))
-                .text_size(px(MD_TEXT_SIZE))
-                .line_height(px(MD_LINE_HEIGHT));
+                .text_size(crate::typography::ui_rems(MD_TEXT_SIZE))
+                .line_height(crate::typography::ui_rems(MD_LINE_HEIGHT));
             cell = match align.get(c).copied().unwrap_or_default() {
                 TableAlign::Left => cell,
                 TableAlign::Center => cell.text_center(),
                 TableAlign::Right => cell.text_right(),
             };
-            if let Some(flat) = cell_flat {
+            if opts.media.is_some()
+                && all[r]
+                    .get(c)
+                    .is_some_and(|runs| runs.iter().any(|run| run.style.image.is_some()))
+            {
+                cell = cell.child(text_element(
+                    &all[r][c],
+                    MD_TEXT_SIZE,
+                    MD_LINE_HEIGHT,
+                    has_header && r == 0,
+                    top_ix,
+                    table_cell_ix(ix, r, c),
+                    opts,
+                    theme,
+                ));
+            } else if let Some(flat) = cell_flat {
                 cell = cell.child(flat_text_element(
                     flat,
                     table_cell_ix(ix, r, c),
@@ -868,21 +1342,24 @@ fn render_table(
 /// + inline-code ranges (their rounded washes are painted by a canvas UNDER
 /// the text — `TextRun::background_color` can only paint square boxes).
 /// `text` is a `SharedString` so cached reuse across frames is an Arc clone.
+#[derive(Clone)]
 pub struct FlatText {
+    pub original: Option<super::link_presentation::OriginalText>,
     pub text: SharedString,
     pub runs: Vec<TextRun>,
     pub links: Vec<(Range<usize>, String)>,
     pub code_ranges: Vec<Range<usize>>,
+    /// Reserved slots after resolved file links — displayed-text
+    /// coordinates. Each slot paints the trailing open glyph.
+    pub file_glyphs: Vec<Range<usize>>,
 }
 
-/// Inline-code tint (round 9): the original is neutral (chat-view.tsx mdTheme
-/// `inlineCode: #f0f0f0 on white/8%`), but the user asked for "a nice purple"
-/// — violet-300 text over a violet-400 wash, readable on the #060606 panel.
+/// Inline-code tint: a text-safe use of the selected accent identity.
 pub fn inline_code_text(theme: &Theme) -> Hsla {
-    theme.code_text // violet-300
+    theme.code_text
 }
 pub fn inline_code_wash(theme: &Theme) -> Hsla {
-    theme.code_wash // violet-400/12
+    theme.code_wash
 }
 /// Rounded-wash geometry: small radius on a slightly inset box (paint-only —
 /// x extends 2px past the glyphs, y insets 2px from the 22px line box).
@@ -910,14 +1387,27 @@ fn flatten_runs_weighted(runs: &[InlineRun], theme: &Theme, base_weight: FontWei
     let mut out: Vec<TextRun> = Vec::with_capacity(runs.len());
     let mut links: Vec<(Range<usize>, String)> = Vec::new();
     let mut code_ranges: Vec<Range<usize>> = Vec::new();
+    // A run may stand for a longer source text than it shows (a file link
+    // labeled by its file name). The source is only kept when some run does.
+    let relabeled = runs.iter().any(|run| run.style.file_label.is_some());
+    let mut source = String::new();
+    let mut omissions: Vec<(Range<usize>, Range<usize>)> = Vec::new();
     for run in runs {
         if run.text.is_empty() {
             continue;
         }
+        let shown = run.style.file_label.as_deref().unwrap_or(&run.text);
         let start = text.len();
-        text.push_str(&run.text);
+        text.push_str(shown);
+        if relabeled {
+            let source_start = source.len();
+            source.push_str(&run.text);
+            if shown != run.text.as_str() {
+                omissions.push((source_start..source.len(), start..text.len()));
+            }
+        }
         let mut f = if run.style.code {
-            font(theme.font_source.clone())
+            font(theme.font_mono.clone())
         } else {
             font(theme.font_sans.clone())
         };
@@ -937,7 +1427,7 @@ fn flatten_runs_weighted(runs: &[InlineRun], theme: &Theme, base_weight: FontWei
         // theme underlines in the text color; indigo is reserved for primary
         // actions).
         let is_link = run.style.link.is_some();
-        // Inline code reads violet (see `inline_code_text`); everything else
+        // Inline code uses the spectrum's code tone; everything else
         // stays the monochrome foreground.
         let color = if run.style.citation.is_some() {
             theme.accent
@@ -968,7 +1458,7 @@ fn flatten_runs_weighted(runs: &[InlineRun], theme: &Theme, base_weight: FontWei
             }
         }
         out.push(TextRun {
-            len: run.text.len(),
+            len: shown.len(),
             font: f,
             color,
             // Inline code's wash is painted as ROUNDED quads by the canvas
@@ -987,10 +1477,20 @@ fn flatten_runs_weighted(runs: &[InlineRun], theme: &Theme, base_weight: FontWei
         });
     }
     FlatText {
+        // The source survives for copy and selection only where a label
+        // actually replaced text.
+        original: (!omissions.is_empty()).then(|| super::link_presentation::OriginalText {
+            text: source.into(),
+            offsets: super::link_presentation::OffsetMap {
+                omissions,
+                prior: None,
+            },
+        }),
         text: text.into(),
         runs: out,
         links,
         code_ranges,
+        file_glyphs: Vec::new(),
     }
 }
 
@@ -1008,7 +1508,7 @@ fn flatten_cached(
     match &opts.cache {
         Some(cache) => {
             let mut cache = cache.borrow_mut();
-            cache.sync_palette();
+            cache.sync_style();
             cache
                 .flats
                 .entry((opts.row_key.clone(), top_ix, ix))
@@ -1021,6 +1521,29 @@ fn flatten_cached(
 
 /// Veiled, clickable text for a flattened block (no sizing wrapper).
 fn flat_text_element(
+    flat: &Rc<FlatText>,
+    ix: usize,
+    opts: &RenderOptions,
+    theme: &Theme,
+) -> AnyElement {
+    if opts
+        .link
+        .as_ref()
+        .is_some_and(|ui| ui.source_session.is_some())
+        && !flat.links.is_empty()
+    {
+        return super::link_presentation::ResponsiveText {
+            flat: flat.clone(),
+            ix,
+            opts: opts.clone(),
+            theme: theme.clone(),
+        }
+        .into_any_element();
+    }
+    flat_text_presented_element(flat, ix, opts, theme)
+}
+
+pub(super) fn flat_text_presented_element(
     flat: &FlatText,
     ix: usize,
     opts: &RenderOptions,
@@ -1031,31 +1554,31 @@ fn flat_text_element(
     // Settled elements return no spans and reuse the cached runs unsplit.
     let text_runs = match &opts.veil {
         Some(veil) => {
-            let spans = veil.borrow_mut().advance(ix, &flat.text, opts.now);
+            let original = flat
+                .original
+                .as_ref()
+                .map_or(&flat.text, |original| &original.text);
+            let spans = veil.borrow_mut().advance(ix, original, opts.now);
+            let spans = if let Some(original) = &flat.original {
+                spans
+                    .into_iter()
+                    .filter_map(|(range, opacity)| {
+                        let range = original.offsets.displayed(range.start)
+                            ..original.offsets.displayed(range.end);
+                        (!range.is_empty()).then_some((range, opacity))
+                    })
+                    .collect()
+            } else {
+                spans
+            };
             apply_veil(flat.runs.clone(), &spans)
         }
         None => flat.runs.clone(),
     };
     let styled = StyledText::new(flat.text.clone()).with_runs(text_runs);
     let layout = styled.layout().clone();
-    let text_el: AnyElement = if flat.links.is_empty() {
-        styled.into_any_element()
-    } else {
-        let (ranges, urls): (Vec<_>, Vec<_>) = flat.links.iter().cloned().unzip();
-        let id: SharedString = format!("{}-t{ix}", opts.row_key).into();
-        let link_handler = opts.link_handler.clone();
-        InteractiveText::new(id, styled)
-            .on_click(ranges, move |clicked_ix, _window, cx| {
-                if let Some(url) = urls.get(clicked_ix) {
-                    if let Some(handler) = &link_handler {
-                        handler(url.clone(), cx);
-                    } else {
-                        cx.open_url(url);
-                    }
-                }
-            })
-            .into_any_element()
-    };
+    let text_el = styled.into_any_element();
+    let link_layout = layout.clone();
     // Underlay canvas: inline-code washes + the selection wash, painted
     // BEFORE the text (earlier sibling ⇒ underneath), reading glyph geometry
     // from the text's own layout handle. Pure paint — never in layout. The
@@ -1063,12 +1586,19 @@ fn flat_text_element(
     // that drive text selection (round 18; see markdown/selection.rs).
     let sel_key: std::sync::Arc<str> = format!("{}:{ix}", opts.row_key).into();
     let code_ranges = flat.code_ranges.clone();
-    let flat_text = flat.text.clone();
+    let flat_text = flat
+        .original
+        .as_ref()
+        .map_or_else(|| flat.text.clone(), |original| original.text.clone());
+    let offsets = flat
+        .original
+        .as_ref()
+        .map(|original| original.offsets.clone());
     let wash = inline_code_wash(theme);
     let sel_wash = selection_wash(theme);
     let underlay = canvas(
-        |_, _, _| (),
-        move |_, _, window, _| {
+        |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
             for range in &code_ranges {
                 for rect in range_rects(&layout, range, INLINE_CODE_PAD_X, INLINE_CODE_INSET_Y) {
                     window.paint_quad(quad(
@@ -1082,6 +1612,9 @@ fn flat_text_element(
                 }
             }
             if let Some(range) = super::selection::wash_range(&sel_key) {
+                let range = offsets
+                    .as_ref()
+                    .map_or_else(|| range.clone(), |map| map.displayed_range(range.clone()));
                 for rect in range_rects(&layout, &range, 0.0, 0.0) {
                     window.paint_quad(quad(
                         rect,
@@ -1101,43 +1634,118 @@ fn flat_text_element(
                     key: sel_key.clone(),
                     text: flat_text.clone(),
                     layout: layout.clone(),
+                    offsets: offsets.clone(),
                 })
             });
-            register_selection_listeners(window, &sel_key, &flat_text, &layout);
+            register_selection_listeners(
+                window,
+                hitbox,
+                &sel_key,
+                &flat_text,
+                &layout,
+                offsets.clone(),
+            );
         },
     )
     .absolute()
     .size_full();
-    div()
-        .relative()
+    let child = selectable_text_wrap()
         .child(underlay)
         .child(text_el)
-        .into_any_element()
+        .into_any_element();
+    if flat.links.is_empty() {
+        return child;
+    }
+    // A resolved file link's hit range covers its reserved glyph slot,
+    // so the trailing open glyph activates the link too.
+    let glyph_end = |range: &std::ops::Range<usize>| {
+        flat.file_glyphs
+            .iter()
+            .find(|slot| slot.start == range.end)
+            .map_or(range.end, |slot| slot.end)
+    };
+    let child = super::link_interaction::LinkRanges {
+        id: format!(
+            "{}-{}-t{ix}",
+            opts.row_key,
+            opts.link
+                .as_ref()
+                .and_then(|ui| ui.source_session.as_deref())
+                .unwrap_or_default()
+        )
+        .into(),
+        child,
+        layout: link_layout.clone(),
+        links: flat
+            .links
+            .iter()
+            .map(|(range, url)| {
+                (
+                    range.start..glyph_end(range),
+                    LinkTarget::new(
+                        flat.original
+                            .as_ref()
+                            .map_or(&flat.text[range.clone()], |original| {
+                                &original.text[original.offsets.original(range.start)
+                                    ..original.offsets.original(range.end)]
+                            }),
+                        url,
+                    ),
+                )
+            })
+            .collect(),
+        ui: opts.link.clone(),
+    }
+    .into_any_element();
+    // Trailing open glyphs of resolved file links paint over the shaped text.
+    if flat.file_glyphs.is_empty() {
+        return child;
+    }
+    super::link_presentation::FileLinkGlyphs {
+        id: format!("{}-file-glyphs-{ix}", opts.row_key).into(),
+        child,
+        layout: link_layout,
+        slots: flat.file_glyphs.clone(),
+    }
+    .into_any_element()
 }
 
-/// Selection tint: the accent hue under the glyphs, dark-panel strength.
+/// Selection tint shared with native inputs and the composer.
 fn selection_wash(theme: &Theme) -> Hsla {
-    theme.accent.opacity(0.35) // indigo-400
+    theme.selection
 }
 
 /// Selection support for a plain (non-markdown) text element — the user
 /// bubble. Paints the selection wash under the glyphs, registers the element
 /// into the frame's document-ordered registry (so drags span into adjacent
 /// markdown rows and Cmd+C joins in order), and re-registers the mouse
-/// listeners. Call from a paint-phase canvas that sits UNDER the text.
+/// listeners. Call from a paint-phase canvas that sits UNDER the text, passing
+/// the hitbox inserted in that canvas's prepaint phase.
 pub(crate) fn paint_text_selection(
     window: &mut Window,
+    hitbox: gpui::Hitbox,
     key: &std::sync::Arc<str>,
     text: &SharedString,
     layout: &gpui::TextLayout,
     theme: &Theme,
+) {
+    paint_text_selection_with_wash(window, hitbox, key, text, layout, selection_wash(theme));
+}
+
+fn paint_text_selection_with_wash(
+    window: &mut Window,
+    hitbox: gpui::Hitbox,
+    key: &std::sync::Arc<str>,
+    text: &SharedString,
+    layout: &gpui::TextLayout,
+    wash: Hsla,
 ) {
     if let Some(range) = super::selection::wash_range(key) {
         for rect in range_rects(layout, &range, 0.0, 0.0) {
             window.paint_quad(quad(
                 rect,
                 px(0.0),
-                selection_wash(theme),
+                wash,
                 px(0.0),
                 gpui::transparent_black(),
                 BorderStyle::default(),
@@ -1149,9 +1757,47 @@ pub(crate) fn paint_text_selection(
             key: key.clone(),
             text: text.clone(),
             layout: layout.clone(),
+            offsets: None,
         })
     });
-    register_selection_listeners(window, key, text, layout);
+    register_selection_listeners(window, hitbox, key, text, layout, None);
+}
+
+/// The wrapping div shared by every selectable text region: markdown
+/// paragraphs (and their table/list/quote kin), code lines, and the
+/// transcript's user bubbles. `relative` so the selection underlay can
+/// paint beneath the text, I-beam so hovering the region reads as text.
+/// Link hitboxes overlay the wrapper with `.cursor_pointer()` and the
+/// topmost hitbox under the mouse wins, so links inside keep the hand
+/// cursor.
+pub(crate) fn selectable_text_wrap() -> Div {
+    div().relative().cursor(CursorStyle::IBeam)
+}
+
+fn selectable_text_element(
+    key: std::sync::Arc<str>,
+    text: SharedString,
+    runs: Vec<TextRun>,
+    wash: Hsla,
+) -> AnyElement {
+    let styled = StyledText::new(text.clone()).with_runs(runs);
+    let layout = styled.layout().clone();
+    let underlay = canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            paint_text_selection_with_wash(window, hitbox, &key, &text, &layout, wash);
+        },
+    )
+    .absolute()
+    .size_full();
+    selectable_text_wrap()
+        .child(underlay)
+        .child(styled)
+        .into_any_element()
+}
+
+fn code_line_selection_key(row_key: &str, code_ix: usize, line_ix: usize) -> std::sync::Arc<str> {
+    format!("{row_key}-code{code_ix}-line{line_ix}").into()
 }
 
 /// One painted text element, registered per frame in document order — the
@@ -1161,11 +1807,46 @@ struct RegEntry {
     key: std::sync::Arc<str>,
     text: SharedString,
     layout: gpui::TextLayout,
+    offsets: Option<super::link_presentation::OffsetMap>,
 }
 
 thread_local! {
     static REGISTRY: RefCell<Vec<RegEntry>> = const { RefCell::new(Vec::new()) };
     static DRAG_POINTER: RefCell<Option<gpui::Point<gpui::Pixels>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn selection_test_bounds(key: &str) -> gpui::Bounds<gpui::Pixels> {
+    REGISTRY.with(|r| {
+        r.borrow()
+            .iter()
+            .find(|entry| entry.key.as_ref() == key)
+            .expect("text must be registered")
+            .layout
+            .bounds()
+    })
+}
+
+#[cfg(test)]
+pub(super) fn selection_test_snapshot(
+    key: &str,
+) -> (
+    SharedString,
+    gpui::TextLayout,
+    Option<super::link_presentation::OffsetMap>,
+) {
+    REGISTRY.with(|registry| {
+        let registry = registry.borrow();
+        let entry = registry
+            .iter()
+            .find(|entry| entry.key.as_ref() == key)
+            .expect("painted text");
+        (
+            entry.text.clone(),
+            entry.layout.clone(),
+            entry.offsets.clone(),
+        )
+    })
 }
 
 /// A zero-size canvas that clears the selection registry — paint it FIRST in
@@ -1174,7 +1855,40 @@ thread_local! {
 pub fn selection_frame_reset() -> impl IntoElement {
     canvas(
         |_, _, _| (),
-        |_, _, _, _| REGISTRY.with(|r| r.borrow_mut().clear()),
+        |_, _, _, _| {
+            REGISTRY.with(|r| {
+                r.borrow_mut()
+                    .retain(|e| !selection_scope(&e.key).is_empty())
+            })
+        },
+    )
+    .absolute()
+    .w(px(0.0))
+    .h(px(0.0))
+}
+
+fn selection_scope(key: &str) -> &str {
+    if key.starts_with("md-preview-") {
+        key.split_once('|').map_or("", |(scope, _)| scope)
+    } else {
+        ""
+    }
+}
+
+pub(crate) fn clear_selection_surface(prefix: &str) {
+    REGISTRY.with(|r| {
+        r.borrow_mut()
+            .retain(|entry| !entry.key.starts_with(prefix))
+    });
+    if let Some(anchor) = super::selection::anchor_key().filter(|key| key.starts_with(prefix)) {
+        super::selection::clear_if_owner(&anchor);
+    }
+}
+
+pub fn selection_surface_reset(prefix: String) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |_, _, _, _| REGISTRY.with(|r| r.borrow_mut().retain(|e| !e.key.starts_with(&prefix))),
     )
     .absolute()
     .w(px(0.0))
@@ -1221,8 +1935,12 @@ pub fn selection_frame_finalize() -> impl IntoElement {
 fn registry_point(position: gpui::Point<gpui::Pixels>) -> Option<(usize, usize)> {
     REGISTRY.with(|r| {
         let reg = r.borrow();
+        let anchor = super::selection::anchor_key().unwrap_or_default();
         let mut best: Option<(usize, f32)> = None;
         for (ei, entry) in reg.iter().enumerate() {
+            if selection_scope(&entry.key) != selection_scope(&anchor) {
+                continue;
+            }
             let b = entry.layout.bounds();
             let dy = if position.y < b.top() {
                 f32::from(b.top() - position.y)
@@ -1242,25 +1960,47 @@ fn registry_point(position: gpui::Point<gpui::Pixels>) -> Option<(usize, usize)>
         let ix = match reg[ei].layout.index_for_position(position) {
             Ok(ix) | Err(ix) => ix,
         };
-        Some((ei, ix))
+        Some((
+            ei,
+            reg[ei].offsets.as_ref().map_or(ix, |map| map.original(ix)),
+        ))
     })
 }
 
-/// Resolve the anchor + head into document-ordered spans over the frame's
-/// registry and store them; true if the selection changed.
-fn resolve_drag(anchor_key: &str, anchor_ix: usize, head: (usize, usize)) -> bool {
+/// Resolve the drag head into document-ordered spans over the frame's registry
+/// and store them; true if the selection changed. The selection model retains
+/// spans across overlapping virtualized frames once its anchor scrolls away.
+fn resolve_drag(head: (usize, usize)) -> bool {
     REGISTRY.with(|r| {
         let reg = r.borrow();
-        let _ = (anchor_key, anchor_ix);
-        let Some(head_entry) = reg.get(head.0) else {
+        let Some(entry) = reg.get(head.0) else {
             return false;
         };
-        let elements: Vec<(&str, &str)> = reg
+        let scope = selection_scope(&entry.key);
+        let filtered: Vec<_> = reg
             .iter()
-            .map(|e| (e.key.as_ref(), e.text.as_ref()))
+            .enumerate()
+            .filter(|(_, e)| selection_scope(&e.key) == scope)
             .collect();
-        super::selection::update_from_visible(&elements, (head_entry.key.as_ref(), head.1))
+        let Some(index) = filtered.iter().position(|(ix, _)| *ix == head.0) else {
+            return false;
+        };
+        let elements: Vec<_> = filtered
+            .iter()
+            .map(|(_, e)| (e.key.as_ref(), e.text.as_ref()))
+            .collect();
+        super::selection::update_drag(&elements, (index, head.1))
     })
+}
+
+/// Continue the active drag at a window position. The transcript's edge-scroll
+/// driver calls this between scroll steps, so a stationary pointer keeps
+/// extending through newly painted rows.
+pub(crate) fn update_drag_at(position: gpui::Point<gpui::Pixels>) -> bool {
+    let Some(head) = registry_point(position) else {
+        return false;
+    };
+    resolve_drag(head)
 }
 
 /// Register this frame's window-level mouse listeners for one text element's
@@ -1268,9 +2008,11 @@ fn resolve_drag(anchor_key: &str, anchor_ix: usize, head: (usize, usize)) -> boo
 /// outside the element's bounds; frame-scoped, so paint re-registers).
 fn register_selection_listeners(
     window: &mut Window,
+    hitbox: gpui::Hitbox,
     key: &std::sync::Arc<str>,
     text: &SharedString,
     layout: &gpui::TextLayout,
+    offsets: Option<super::link_presentation::OffsetMap>,
 ) {
     use gpui::{DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
     {
@@ -1279,10 +2021,14 @@ fn register_selection_listeners(
             if phase != DispatchPhase::Bubble || e.button != MouseButton::Left {
                 return;
             }
-            if layout.bounds().contains(&e.position) {
+            // Geometry alone includes text hidden behind popups or clipping.
+            // Only start a selection when this surface receives the press;
+            // subsequent drag events stay window-wide to span text blocks.
+            if hitbox.is_hovered(window) && layout.bounds().contains(&e.position) {
                 let ix = match layout.index_for_position(e.position) {
                     Ok(ix) | Err(ix) => ix,
                 };
+                let ix = offsets.as_ref().map_or(ix, |map| map.original(ix));
                 match e.click_count {
                     2 => {
                         let range = super::selection::word_range(&text, ix);
@@ -1307,13 +2053,10 @@ fn register_selection_listeners(
             }
             DRAG_POINTER.with(|pointer| *pointer.borrow_mut() = Some(e.position));
             // Only the anchor element's listener drives the drag.
-            let Some(anchor_ix) = super::selection::drag_anchor(&key) else {
+            if super::selection::drag_anchor(&key).is_none() {
                 return;
-            };
-            let Some(head) = registry_point(e.position) else {
-                return;
-            };
-            if resolve_drag(&key, anchor_ix, head) {
+            }
+            if update_drag_at(e.position) {
                 window.refresh();
             }
         });
@@ -1345,21 +2088,48 @@ pub(crate) fn range_rects(
     pad_x: f32,
     inset_y: f32,
 ) -> Vec<Bounds<gpui::Pixels>> {
+    range_rects_with_positions(
+        layout.bounds(),
+        layout.line_height(),
+        range,
+        pad_x,
+        inset_y,
+        |ix| layout.position_for_index(ix),
+    )
+}
+
+fn range_rects_with_positions(
+    bounds: Bounds<gpui::Pixels>,
+    line_height: gpui::Pixels,
+    range: &Range<usize>,
+    pad_x: f32,
+    inset_y: f32,
+    position_for_index: impl Fn(usize) -> Option<gpui::Point<gpui::Pixels>>,
+) -> Vec<Bounds<gpui::Pixels>> {
     let mut rects = Vec::new();
-    let line_height = layout.line_height();
     let mut cur = range.start;
     // Walk the range one visual row at a time: find the furthest index that
     // still sits on the current row (binary search over glyph positions).
     let mut guard = 0;
     while cur < range.end && guard < 256 {
         guard += 1;
-        let Some(p1) = layout.position_for_index(cur) else {
+        let Some(mut p1) = position_for_index(cur) else {
             break;
         };
+        // GPUI gives a soft-wrap boundary upstream affinity: the boundary
+        // index is reported at the end of the preceding visual row. When the
+        // following byte advances to a lower row, `cur` is also the start of
+        // that row; use its downstream position for the range start.
+        if let Some(after) = position_for_index(cur.saturating_add(1))
+            && after.y > p1.y
+        {
+            p1 = point(bounds.left(), after.y);
+        }
         // `seg_end` closes the wash on this row; `next` is the first index on
-        // the following row (strict progress even though a row-end index's
-        // position still reports the earlier row).
-        let (seg_end, next) = match layout.position_for_index(range.end) {
+        // the following row. A soft-wrap boundary belongs to both rows, so it
+        // closes this rectangle with upstream affinity and starts the next
+        // rectangle with the downstream correction above.
+        let (seg_end, next) = match position_for_index(range.end) {
             Some(pe) if pe.y == p1.y => (range.end, range.end),
             _ => {
                 // Largest ix on this row (probes stay on char boundaries only
@@ -1367,15 +2137,15 @@ pub(crate) fn range_rects(
                 let (mut lo, mut hi) = (cur, range.end);
                 while hi - lo > 1 {
                     let mid = lo + (hi - lo) / 2;
-                    match layout.position_for_index(mid) {
+                    match position_for_index(mid) {
                         Some(pm) if pm.y == p1.y => lo = mid,
                         _ => hi = mid,
                     }
                 }
-                (lo, hi)
+                (lo, lo)
             }
         };
-        if let Some(p2) = layout.position_for_index(seg_end)
+        if let Some(p2) = position_for_index(seg_end)
             && p2.x > p1.x
         {
             rects.push(Bounds::new(
@@ -1405,6 +2175,78 @@ fn text_element(
     opts: &RenderOptions,
     theme: &Theme,
 ) -> AnyElement {
+    if let Some(media) = &opts.media {
+        if runs.iter().any(|run| run.style.image.is_some()) {
+            let mut elements = Vec::new();
+            let mut start = 0;
+            for (index, run) in runs.iter().enumerate() {
+                if let Some(image) = &run.style.image {
+                    if start < index {
+                        elements.push(text_element(
+                            &runs[start..index],
+                            size,
+                            line_height,
+                            bold_default,
+                            top_ix,
+                            ix.wrapping_mul(4099).wrapping_add(start + 1000),
+                            opts,
+                            theme,
+                        ));
+                    }
+                    elements.push((media.image)(
+                        image,
+                        format!("{}-image-{ix}-{index}", opts.row_key).into(),
+                        theme,
+                    ));
+                    start = index + 1;
+                }
+            }
+            if start < runs.len() {
+                elements.push(text_element(
+                    &runs[start..],
+                    size,
+                    line_height,
+                    bold_default,
+                    top_ix,
+                    ix.wrapping_mul(4099).wrapping_add(start + 1000),
+                    opts,
+                    theme,
+                ));
+            }
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .children(elements)
+                .into_any_element();
+        }
+    }
+    if let Some(lines) = opts
+        .workspace_root
+        .as_deref()
+        .and_then(|root| plain_file_reference_lines(runs, root))
+    {
+        let style = runs[0].style.clone();
+        return div()
+            .flex()
+            .flex_col()
+            .children(lines.into_iter().enumerate().map(|(line_ix, text)| {
+                text_element(
+                    &[InlineRun {
+                        text,
+                        style: style.clone(),
+                    }],
+                    size,
+                    line_height,
+                    bold_default,
+                    top_ix,
+                    ix.wrapping_mul(4099).wrapping_add(line_ix + 2000),
+                    opts,
+                    theme,
+                )
+            }))
+            .into_any_element();
+    }
     let weight = if bold_default {
         FontWeight::SEMIBOLD
     } else {
@@ -1412,11 +2254,127 @@ fn text_element(
     };
     let flat = flatten_cached(runs, weight, top_ix, ix, opts, theme);
     let inner = flat_text_element(&flat, ix, opts, theme);
+    let direct_file = opts
+        .workspace_root
+        .as_deref()
+        .and_then(|root| sole_file_reference(runs, root));
+    let content = if let Some(path) = direct_file {
+        div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .size(px(20.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.0))
+                    .bg(crate::file_icons::well_bg(theme))
+                    .child(
+                        crate::file_icons::icon(
+                            crate::file_icons::FileIconIdentity::file(&path),
+                            theme.appearance,
+                        )
+                        .size(px(14.0)),
+                    ),
+            )
+            .child(div().min_w_0().flex_1().child(inner))
+            .into_any_element()
+    } else {
+        inner
+    };
     div()
-        .text_size(px(size))
-        .line_height(px(line_height))
-        .child(inner)
+        .text_size(crate::typography::ui_rems(size))
+        .line_height(crate::typography::ui_rems(line_height))
+        .child(content)
         .into_any_element()
+}
+
+/// A file icon belongs beside a link only when the whole visible paragraph is
+/// one safe workspace-file target. Mixed prose and external links retain the
+/// ordinary inline Markdown layout.
+fn sole_workspace_file_link(runs: &[InlineRun], workspace_root: &str) -> Option<String> {
+    let mut target = None;
+    for run in runs.iter().filter(|run| !run.text.is_empty()) {
+        if run.style.image.is_some() || run.style.task.is_some() {
+            return None;
+        }
+        let link = run.style.link.as_deref()?;
+        if link == super::mend::PENDING_LINK_URL {
+            return None;
+        }
+        match target {
+            Some(previous) if previous != link => return None,
+            None => target = Some(link),
+            _ => {}
+        }
+    }
+    crate::workspace_links::resolve_workspace_file_link(target?, workspace_root)
+        .map(|link| link.path)
+}
+
+/// A model sometimes emits a bare filename after being asked for a file list
+/// instead of preserving the workspace link it would normally author. Treat a
+/// whole paragraph as a decorative file identity only when the token resolves
+/// safely within the workspace and the icon theme recognizes it. The stricter
+/// mapping check keeps version numbers, domains, and unknown dotted prose from
+/// acquiring file affordances; unlike a real link, this stays non-interactive.
+fn sole_plain_file_reference(runs: &[InlineRun], workspace_root: &str) -> Option<String> {
+    let mut text = String::new();
+    for run in runs.iter().filter(|run| !run.text.is_empty()) {
+        if run.style.link.is_some()
+            || run.style.image.is_some()
+            || run.style.task.is_some()
+            || run.style.code
+        {
+            return None;
+        }
+        text.push_str(&run.text);
+    }
+    let candidate = text.trim();
+    if candidate.is_empty() || candidate.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let path = crate::workspace_links::resolve_workspace_file_link(candidate, workspace_root)?.path;
+    crate::file_icons::has_specific_file_icon(&path).then_some(path)
+}
+
+/// Preserve hard-break file lists as one compact paragraph while giving each
+/// line its own icon. Limiting this path to one uniformly styled run avoids
+/// rewriting mixed inline formatting or ordinary wrapped prose.
+fn plain_file_reference_lines(runs: &[InlineRun], workspace_root: &str) -> Option<Vec<String>> {
+    let [run] = runs else { return None };
+    if run.style.link.is_some()
+        || run.style.image.is_some()
+        || run.style.task.is_some()
+        || run.style.code
+        || !run.text.contains('\n')
+    {
+        return None;
+    }
+    let lines = run
+        .text
+        .lines()
+        .map(str::trim)
+        .map(|candidate| {
+            if candidate.is_empty() || candidate.chars().any(char::is_whitespace) {
+                return None;
+            }
+            let path =
+                crate::workspace_links::resolve_workspace_file_link(candidate, workspace_root)?
+                    .path;
+            crate::file_icons::has_specific_file_icon(&path).then(|| candidate.to_owned())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (lines.len() > 1).then_some(lines)
+}
+
+fn sole_file_reference(runs: &[InlineRun], workspace_root: &str) -> Option<String> {
+    sole_workspace_file_link(runs, workspace_root)
+        .or_else(|| sole_plain_file_reference(runs, workspace_root))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1430,7 +2388,228 @@ fn render_code_block(
     theme: &Theme,
     highlight: CodeHighlight,
 ) -> AnyElement {
-    let mono = font(theme.font_source.clone());
+    if language.is_some_and(|l| l.eq_ignore_ascii_case("mermaid")) {
+        if let Some(handler) = opts.media.as_ref().and_then(|media| media.diagram.as_ref()) {
+            let frame_id: SharedString = format!("{}-mermaid-{ix}", opts.row_key).into();
+            let diagram = handler(code, frame_id.clone(), theme);
+            let toggle = diagram.toggle_source.clone();
+            let toggle_action = code_icon_action(
+                format!("{frame_id}-source-toggle").into(),
+                if diagram.show_source {
+                    "Show diagram"
+                } else {
+                    "Show source"
+                },
+                if diagram.show_source {
+                    crate::icons::EYE
+                } else {
+                    crate::icons::FILE_CODE
+                },
+                Rc::new(move |window, cx| toggle(window, cx)),
+                theme,
+            );
+            if diagram.show_source {
+                return render_code_block_source_with_actions(
+                    language,
+                    code,
+                    top_ix,
+                    ix,
+                    opts,
+                    theme,
+                    highlight,
+                    vec![toggle_action],
+                );
+            }
+            let mut actions = vec![toggle_action];
+            actions.extend(code_copy_button(code, ix, opts, theme));
+            return code_block_frame(frame_id, language, actions, diagram.body, theme)
+                .into_any_element();
+        }
+    }
+    render_code_block_source(language, code, top_ix, ix, opts, theme, highlight)
+}
+
+fn code_icon_action(
+    id: SharedString,
+    label: &'static str,
+    icon_path: &'static str,
+    handler: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    theme: &Theme,
+) -> AnyElement {
+    let fade_key = id.to_string();
+    div()
+        .id(id)
+        .size(px(CODE_ACTION_SIZE))
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .bg(crate::motion::hover_blend(
+            &fade_key,
+            gpui::transparent_black(),
+            crate::theme::ink(0.08),
+        ))
+        .on_hover(crate::motion::hover_listener(fade_key))
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            handler(window, cx);
+        })
+        .tooltip(move |_, cx| cx.new(move |_| CodeBlockTooltip(label)).into())
+        .child(
+            crate::icons::icon(icon_path)
+                .size(px(13.0))
+                .text_color(theme.text_muted),
+        )
+        .into_any_element()
+}
+
+fn code_copy_button(
+    code: &str,
+    ix: usize,
+    opts: &RenderOptions,
+    theme: &Theme,
+) -> Option<AnyElement> {
+    opts.copy.clone().map(|copy| {
+        let copied = copy.copied_ix == Some(ix);
+        let code_text: SharedString = code.to_string().into();
+        let handler = copy.handler.clone();
+        let fade_key = format!("{}-copy{ix}", opts.row_key);
+        div()
+            .id(SharedString::from(fade_key.clone()))
+            .h(px(CODE_ACTION_SIZE))
+            .px(px(6.0))
+            .rounded(px(5.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .cursor_pointer()
+            .bg(crate::motion::hover_blend(
+                &fade_key,
+                gpui::transparent_black(),
+                crate::theme::ink(0.08),
+            ))
+            .on_hover(crate::motion::hover_listener(fade_key))
+            .text_size(px(10.5))
+            .text_color(theme.text_muted)
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                handler(ix, code_text.clone(), window, cx);
+            })
+            .tooltip(|_, cx| cx.new(|_| CodeBlockTooltip("Copy code")).into())
+            .child(
+                crate::icons::icon(if copied {
+                    crate::icons::CHECK
+                } else {
+                    crate::icons::COPY
+                })
+                .size(px(12.0))
+                .text_color(theme.text_muted),
+            )
+            .when(copied, |el| el.child(SharedString::from("Copied")))
+            .into_any_element()
+    })
+}
+
+fn code_block_header(
+    language: Option<&str>,
+    actions: Vec<AnyElement>,
+    theme: &Theme,
+) -> Option<gpui::Div> {
+    if language.is_none() && actions.is_empty() {
+        return None;
+    }
+    Some(
+        div()
+            .h(px(CODE_HEADER_HEIGHT))
+            .flex_none()
+            .pl(px(CODE_PADDING_X))
+            .pr(px(5.0))
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(crate::theme::ink(0.02))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted)
+                    .children(language.map(|lang| SharedString::from(lang.to_string()))),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .children(actions),
+            ),
+    )
+}
+
+/// Shared visual shell for ordinary code and generated diagram fences.
+fn code_block_frame(
+    id: SharedString,
+    language: Option<&str>,
+    actions: Vec<AnyElement>,
+    body: AnyElement,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .rounded(px(10.0))
+        .bg(crate::theme::ink(0.035))
+        .border_1()
+        .border_color(theme.border)
+        .overflow_hidden()
+        .relative()
+        .children(code_block_header(language, actions, theme))
+        .child(body)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_code_block_source(
+    language: Option<&str>,
+    code: &str,
+    top_ix: usize,
+    ix: usize,
+    opts: &RenderOptions,
+    theme: &Theme,
+    highlight: CodeHighlight,
+) -> AnyElement {
+    render_code_block_source_with_actions(
+        language,
+        code,
+        top_ix,
+        ix,
+        opts,
+        theme,
+        highlight,
+        Vec::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_code_block_source_with_actions(
+    language: Option<&str>,
+    code: &str,
+    top_ix: usize,
+    ix: usize,
+    opts: &RenderOptions,
+    theme: &Theme,
+    highlight: CodeHighlight,
+    mut extra_actions: Vec<AnyElement>,
+) -> AnyElement {
+    let mono = font(theme.font_mono.clone());
     // Per-line strings + runs through the cross-frame cache (validity: code
     // length + highlight slice identity — a fresh highlight Arc re-derives).
     let hl_key = highlight.map_or((0, 0), |h| (h.as_ptr() as usize, h.len()));
@@ -1458,7 +2637,7 @@ fn render_code_block(
     let cached: Rc<CachedCode> = match &opts.cache {
         Some(cache) => {
             let mut cache = cache.borrow_mut();
-            cache.sync_palette();
+            cache.sync_style();
             let entry = cache
                 .code
                 .entry((opts.row_key.clone(), top_ix, ix))
@@ -1477,138 +2656,218 @@ fn render_code_block(
         None => Vec::new(),
     };
     let scroll_id: SharedString = format!("{}-code{ix}", opts.row_key).into();
-    // Copy affordance (round 9; no source counterpart — the original block is
-    // header + body only): a small ghost button in the block's top-right,
-    // absolutely overlaid so clicking / the "Copied" flash never shifts
-    // layout. Sits centered in the header when there is one, floats over the
-    // first code line otherwise.
-    let copy_button = opts.copy.clone().map(|copy| {
-        let copied = copy.copied_ix == Some(ix);
-        let code_text: SharedString = code.to_string().into();
-        let handler = copy.handler.clone();
-        let fade_key = format!("{}-copy{ix}", opts.row_key);
+    let sel_wash = selection_wash(theme);
+    let code_ui = opts.code.as_ref().and_then(|code| code.get(&ix)).cloned();
+    let fit_content = code_ui.as_ref().is_some_and(|ui| ui.fit_content);
+
+    let fit_button = code_ui.as_ref().map(|ui| {
+        let toggle = ui.toggle_fit.clone();
+        let fade_key = format!("{}-fit{ix}", opts.row_key);
+        let base = if fit_content {
+            crate::theme::ink(0.09)
+        } else {
+            gpui::transparent_black()
+        };
+        let hover = crate::theme::ink(if fit_content { 0.13 } else { 0.08 });
         div()
             .id(SharedString::from(fade_key.clone()))
-            .absolute()
-            .top(px(3.0))
-            .right(px(5.0))
-            .h(px(20.0))
-            .px(px(6.0))
-            .rounded(px(5.0))
+            .size(px(CODE_ACTION_SIZE))
+            .rounded(px(6.0))
             .flex()
-            .flex_row()
             .items_center()
-            .gap(px(4.0))
+            .justify_center()
             .cursor_pointer()
-            // Ghost-button hover wash fades over transition-colors like every
-            // other interactive chrome (crate::motion hover fades).
-            .bg(crate::motion::hover_blend(
-                &fade_key,
-                gpui::transparent_black(),
-                crate::theme::ink(0.08),
-            ))
+            .bg(crate::motion::hover_blend(&fade_key, base, hover))
             .on_hover(crate::motion::hover_listener(fade_key))
-            .text_size(px(10.5))
-            .text_color(theme.text_muted)
-            .on_click(move |_, window, cx| handler(ix, code_text.clone(), window, cx))
-            .child(
-                crate::icons::icon(if copied {
-                    crate::icons::CHECK
-                } else {
-                    crate::icons::COPY
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                toggle(window, cx);
+            })
+            .tooltip(move |_, cx| {
+                cx.new(move |_| {
+                    CodeBlockTooltip(if fit_content {
+                        "Use horizontal scrolling"
+                    } else {
+                        "Fit content"
+                    })
                 })
-                .size(px(12.0))
-                .text_color(theme.text_muted),
+                .into()
+            })
+            .child(
+                crate::icons::icon(crate::icons::WRAP_TEXT)
+                    .size(px(13.0))
+                    .text_color(theme.text_muted),
             )
-            .when(copied, |el| el.child(SharedString::from("Copied")))
     });
-    let header = if title.is_some() || language.is_some() {
-        let mut row = div()
-            .h(px(30.0))
-            .px(px(CODE_PADDING_X))
-            .pr(px(if opts.copy.is_some() {
-                76.0
+    let mut actions = Vec::new();
+    actions.extend(fit_button.map(IntoElement::into_any_element));
+    actions.append(&mut extra_actions);
+    actions.extend(code_copy_button(code, ix, opts, theme));
+
+    let lines = div()
+        .map(|el| {
+            if fit_content {
+                el.w_full().min_w_0()
             } else {
-                CODE_PADDING_X
-            }))
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(crate::theme::ink(0.02))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0));
-        if let Some(title) = title {
-            row = row.child(
+                el.min_w_full().flex_none()
+            }
+        })
+        .px(px(CODE_PADDING_X))
+        .py(px(CODE_PADDING_Y))
+        .font_family(theme.font_mono.clone())
+        .text_size(px(theme.code_font_size))
+        .line_height(px(theme.code_font_size * CODE_LINE_HEIGHT_RATIO))
+        .map(|el| {
+            if fit_content {
+                el.whitespace_normal()
+            } else {
+                el.whitespace_nowrap()
+            }
+        })
+        .flex()
+        .flex_col()
+        .children((0..cached.lines.len()).scan(0usize, move |off, li| {
+            let (line, runs) = &cached.lines[li];
+            let start = *off;
+            *off = start + line.len() + 1; // +1 for the '\n'
+            let local = slice_spans(&veil_spans, start, start + line.len());
+            let runs = apply_veil(runs.clone(), &local);
+            let key = code_line_selection_key(&opts.row_key, ix, li);
+            Some(
                 div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .font_family(theme.font_source.clone())
-                    .text_size(px(11.5))
-                    .text_color(theme.text.opacity(0.86))
-                    .child(SharedString::from(title.to_owned())),
-            );
+                    .map(|el| {
+                        if fit_content {
+                            el.w_full()
+                                .min_w_0()
+                                .min_h(px(theme.code_font_size * CODE_LINE_HEIGHT_RATIO))
+                        } else {
+                            el.h(px(theme.code_font_size * CODE_LINE_HEIGHT_RATIO))
+                                .flex_none()
+                        }
+                    })
+                    .child(selectable_text_element(key, line.clone(), runs, sel_wash)),
+            )
+        }));
+
+    let body: AnyElement = if let Some(ui) = code_ui.as_ref() {
+        if fit_content {
+            div()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .child(lines)
+                .into_any_element()
         } else {
-            row = row.child(div().flex_1());
+            let mut scroller = div()
+                .id(scroll_id)
+                .w_full()
+                .min_w_0()
+                .flex()
+                .overflow_x_scroll()
+                .track_scroll(&ui.scroll)
+                .child(lines);
+            // A vertical wheel over code must keep bubbling to the transcript;
+            // only a true horizontal gesture moves this local viewport.
+            scroller.style().restrict_scroll_to_axis = Some(true);
+            scroller.into_any_element()
         }
-        if let Some(language) = language {
-            row = row.child(
-                div()
-                    .flex_none()
-                    .rounded(px(4.0))
-                    .bg(crate::theme::ink(0.07))
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .text_size(px(10.5))
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(language.to_owned())),
-            );
-        }
-        Some(row.into_any_element())
     } else {
-        None
+        // Non-transcript previews keep their existing native scroll behavior.
+        div()
+            .id(scroll_id)
+            .w_full()
+            .overflow_x_scroll()
+            .child(lines)
+            .into_any_element()
     };
 
-    div()
-        .rounded(px(10.0))
-        // Faint white wash over the near-black panel ≈ #101010 (zeron's code
-        // surface), with the hairline border.
-        .bg(crate::theme::ink(0.035))
-        .border_1()
-        .border_color(theme.border)
-        .overflow_hidden()
-        .relative()
-        .children(header)
-        .child(
-            div()
-                .id(scroll_id)
-                .overflow_x_scroll()
-                .px(px(CODE_PADDING_X))
-                .py(px(CODE_PADDING_Y))
-                .font_family(theme.font_source.clone())
-                .text_size(px(CODE_TEXT_SIZE))
-                .line_height(px(CODE_LINE_HEIGHT))
-                .whitespace_nowrap()
-                .flex()
-                .flex_col()
-                .children((0..cached.lines.len()).scan(0usize, move |off, li| {
-                    let (line, runs) = &cached.lines[li];
-                    let start = *off;
-                    *off = start + line.len() + 1; // +1 for the '\n'
-                    let local = slice_spans(&veil_spans, start, start + line.len());
-                    let runs = apply_veil(runs.clone(), &local);
-                    Some(
-                        div()
-                            .h(px(CODE_LINE_HEIGHT))
-                            .flex_none()
-                            .child(StyledText::new(line.clone()).with_runs(runs)),
+    let scrollbar = (!fit_content)
+        .then(|| code_ui.as_ref())
+        .flatten()
+        .and_then(|ui| {
+            let bar = ui.scrollbar.as_ref()?;
+            let metrics = bar.metrics;
+            let hover = bar.hover.clone();
+            let press = bar.press.clone();
+            let release_up = bar.release.clone();
+            let release_out = bar.release.clone();
+            let thumb_height = if bar.active {
+                crate::popover::MENU_SCROLLBAR_HOVER_THUMB_WIDTH
+            } else {
+                crate::popover::MENU_SCROLLBAR_THUMB_WIDTH
+            };
+            Some(
+                div()
+                    .id(SharedString::from(format!("{}-scrollbar", ui.key)))
+                    .absolute()
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    .h(px(CODE_SCROLLBAR_HIT_HEIGHT))
+                    .cursor(CursorStyle::Arrow)
+                    .on_hover(move |hovered, window, cx| hover(*hovered, window, cx))
+                    .on_mouse_down(gpui::MouseButton::Left, move |event, window, cx| {
+                        press(event.position.x, window, cx);
+                    })
+                    .on_drag(
+                        CodeScrollbarDrag {
+                            key: ui.key.clone(),
+                        },
+                        |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.new(|_| CodeScrollbarDragGhost)
+                        },
                     )
-                })),
-        )
-        // Overlay LAST so it paints above the header/body.
-        .children(copy_button)
-        .into_any_element()
+                    .on_mouse_up(gpui::MouseButton::Left, move |_, window, cx| {
+                        release_up(window, cx)
+                    })
+                    .on_mouse_up_out(gpui::MouseButton::Left, move |_, window, cx| {
+                        release_out(window, cx)
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(
+                                crate::popover::MENU_SCROLLBAR_TRACK_INSET + metrics.thumb_left
+                            ))
+                            .bottom(px(2.0))
+                            .w(px(metrics.thumb_width))
+                            .h(px(thumb_height))
+                            .rounded(px(thumb_height / 2.0))
+                            .bg(theme
+                                .text_faint
+                                .opacity(if bar.active { 0.68 } else { 0.5 })),
+                    ),
+            )
+        });
+
+    let frame_body = div().w_full().relative().child(body).children(scrollbar);
+    let mut block = code_block_frame(
+        format!("{}-code-frame{ix}", opts.row_key).into(),
+        language,
+        actions,
+        frame_body.into_any_element(),
+        theme,
+    );
+    if let Some(ui) = code_ui {
+        let viewport_hover = ui.viewport_hover.clone();
+        let drag_move = ui.drag_move.clone();
+        let drag_key = ui.key;
+        block = block
+            .on_hover(move |hovered, window, cx| viewport_hover(*hovered, window, cx))
+            .on_drag_move(
+                move |event: &gpui::DragMoveEvent<CodeScrollbarDrag>, window, cx| {
+                    let Some(drag) = event.dragged_item().downcast_ref::<CodeScrollbarDrag>()
+                    else {
+                        return;
+                    };
+                    if drag.key == drag_key {
+                        drag_move(event.event.position.x, window, cx);
+                    }
+                },
+            );
+    }
+    block.into_any_element()
 }
 
 /// Paint color for a token class — the soft syntax palette (round 9: the
@@ -1666,12 +2925,469 @@ pub fn runs_for_syntax_line_with_plain(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::markdown::parser::InlineStyle;
+    use crate::markdown::parser::{InlineStyle, parse_full};
+    use gpui::TestAppContext;
+
+    #[derive(Default)]
+    struct CodeSelectionHarness {
+        occluded: bool,
+    }
+
+    impl Render for CodeSelectionHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let theme = Theme::of(cx).clone();
+            let opts = RenderOptions::settled("code-selection-test".into());
+            let plain = |text: &str| {
+                vec![InlineRun {
+                    text: text.into(),
+                    style: InlineStyle::default(),
+                }]
+            };
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(selection_frame_reset())
+                .child(text_element(
+                    &plain("before"),
+                    MD_TEXT_SIZE,
+                    MD_LINE_HEIGHT,
+                    false,
+                    0,
+                    0,
+                    &opts,
+                    &theme,
+                ))
+                .child(render_code_block_source(
+                    None,
+                    "selectable\n\nsecond",
+                    1,
+                    1,
+                    &opts,
+                    &theme,
+                    None,
+                ))
+                .child(text_element(
+                    &plain("after"),
+                    MD_TEXT_SIZE,
+                    MD_LINE_HEIGHT,
+                    false,
+                    2,
+                    2,
+                    &opts,
+                    &theme,
+                ))
+                .when(self.occluded, |root| {
+                    root.child(div().absolute().inset_0().occlude())
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn code_block_lines_participate_in_text_selection(cx: &mut TestAppContext) {
+        let _selection = super::super::selection::test_state_lock();
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let (_, cx) = cx.add_window_view(|_, _| CodeSelectionHarness::default());
+        cx.simulate_resize(size(px(640.0), px(240.0)));
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        let before_key = "code-selection-test:0";
+        let first_key = "code-selection-test-code1-line0";
+        let blank_key = "code-selection-test-code1-line1";
+        let second_key = "code-selection-test-code1-line2";
+        let after_key = "code-selection-test:2";
+        let before_bounds = selection_test_bounds(before_key);
+        let first_bounds = selection_test_bounds(first_key);
+        selection_test_bounds(blank_key);
+        let second_bounds = selection_test_bounds(second_key);
+        let after_bounds = selection_test_bounds(after_key);
+
+        cx.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: first_bounds.origin + point(px(5.0), px(9.0)),
+            click_count: 2,
+            ..Default::default()
+        });
+        assert_eq!(
+            super::super::selection::selected_text().as_deref(),
+            Some("selectable")
+        );
+        super::super::selection::end_active_drag();
+        super::super::selection::clear_if_owner(first_key);
+
+        cx.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: first_bounds.origin + point(px(1.0), px(9.0)),
+            click_count: 1,
+            ..Default::default()
+        });
+        cx.simulate_event(gpui::MouseMoveEvent {
+            position: point(second_bounds.right(), second_bounds.top() + px(9.0)),
+            pressed_button: Some(gpui::MouseButton::Left),
+            ..Default::default()
+        });
+        assert_eq!(
+            super::super::selection::selected_text().as_deref(),
+            Some("selectable\n\nsecond")
+        );
+        cx.simulate_event(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position: point(second_bounds.right(), second_bounds.top() + px(9.0)),
+            ..Default::default()
+        });
+        super::super::selection::clear_if_owner(first_key);
+
+        super::super::selection::begin(before_key, 0);
+        assert!(update_drag_at(point(
+            after_bounds.right(),
+            after_bounds.top() + px(9.0)
+        )));
+        assert_eq!(
+            super::super::selection::selected_text().as_deref(),
+            Some("before\nselectable\n\nsecond\nafter")
+        );
+        super::super::selection::end_active_drag();
+        super::super::selection::clear_if_owner(before_key);
+        assert!(before_bounds.top() < first_bounds.top());
+        assert!(second_bounds.bottom() < after_bounds.bottom());
+    }
+
+    #[gpui::test]
+    fn occluded_text_ignores_double_and_triple_clicks(cx: &mut TestAppContext) {
+        let _selection = super::super::selection::test_state_lock();
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let (view, cx) = cx.add_window_view(|_, _| CodeSelectionHarness { occluded: true });
+        cx.simulate_resize(size(px(640.0), px(240.0)));
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear();
+        });
+        let key = "code-selection-test-code1-line0";
+        let position = selection_test_bounds(key).origin + point(px(5.0), px(9.0));
+        for click_count in [2, 3] {
+            cx.simulate_event(gpui::MouseDownEvent {
+                button: gpui::MouseButton::Left,
+                position,
+                click_count,
+                ..Default::default()
+            });
+            let dragging = super::super::selection::is_dragging();
+            let selected = super::super::selection::selected_text();
+            cx.simulate_event(gpui::MouseUpEvent {
+                button: gpui::MouseButton::Left,
+                position,
+                ..Default::default()
+            });
+            super::super::selection::clear_if_owner(key);
+            assert_eq!((dragging, selected), (false, None));
+        }
+        view.update(cx, |view, cx| {
+            view.occluded = false;
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear();
+        });
+        cx.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position,
+            click_count: 2,
+            ..Default::default()
+        });
+        let selected = super::super::selection::selected_text();
+        super::super::selection::clear_if_owner(key);
+        assert_eq!(selected.as_deref(), Some("selectable"));
+    }
+
+    /// Markdown code blocks are the surface the shared setting's default was
+    /// taken from, so they scale 1:1 and need no ratio of their own.
+    #[test]
+    fn the_default_code_font_size_reproduces_the_historical_code_block_size() {
+        assert_eq!(CODE_TEXT_SIZE, crate::typography::CODE_FONT_SIZE_DEFAULT);
+        let theme = crate::theme::Theme::dark();
+        assert_eq!(theme.code_font_size, CODE_TEXT_SIZE);
+        assert_eq!(
+            theme.code_font_size * CODE_LINE_HEIGHT_RATIO,
+            CODE_LINE_HEIGHT
+        );
+    }
+
+    #[test]
+    fn code_block_indices_include_nested_quotes_and_lists() {
+        let quoted = parse_full("> ```rust\n> let x = 1;\n> ```\n");
+        assert_eq!(code_block_indices(&quoted.blocks[0].block, 0), vec![0]);
+
+        let listed = parse_full("- Result:\n\n  ```json\n  {\"ok\":true}\n  ```\n");
+        assert_eq!(code_block_indices(&listed.blocks[0].block, 0), vec![1]);
+
+        let top_level = parse_full("paragraph\n\n```text\nvalue\n```\n");
+        assert_eq!(code_block_indices(&top_level.blocks[1].block, 1), vec![1]);
+    }
+
+    #[test]
+    fn sole_workspace_link_gets_a_file_path() {
+        let runs = vec![InlineRun {
+            text: "slides.ts".into(),
+            style: InlineStyle {
+                link: Some("src/slides.ts#L12".into()),
+                ..Default::default()
+            },
+        }];
+        assert_eq!(
+            sole_workspace_file_link(&runs, "/work/comet"),
+            Some("src/slides.ts".into())
+        );
+    }
+
+    /// The sole-file row follows the same grammar as a click: an encoded
+    /// path resolves decoded, and an absolute path no root owns is still the
+    /// linking chat's file (read-only, but not plain text).
+    #[test]
+    fn sole_file_row_covers_decoded_and_outside_links() {
+        let decoded = vec![InlineRun {
+            text: "it's here.txt".into(),
+            style: InlineStyle {
+                link: Some("2026-09-26/Some%20Folder/it's%20here.txt".into()),
+                ..Default::default()
+            },
+        }];
+        assert_eq!(
+            sole_workspace_file_link(&decoded, "/work/comet"),
+            Some("2026-09-26/Some Folder/it's here.txt".into())
+        );
+
+        let outside = vec![InlineRun {
+            text: "INFORME.md".into(),
+            style: InlineStyle {
+                link: Some("/tmp/elsewhere/INFORME.md".into()),
+                ..Default::default()
+            },
+        }];
+        assert_eq!(
+            sole_workspace_file_link(&outside, "/work/comet"),
+            Some("/tmp/elsewhere/INFORME.md".into())
+        );
+
+        // A relative path no root owns stays plain text.
+        let unresolved = vec![InlineRun {
+            text: "go.md".into(),
+            style: InlineStyle {
+                link: Some("../go.md".into()),
+                ..Default::default()
+            },
+        }];
+        assert_eq!(sole_workspace_file_link(&unresolved, "/work/comet"), None);
+    }
+
+    #[test]
+    fn a_file_label_shows_in_place_of_the_path_which_stays_the_copy_source() {
+        let path = "2026-09-29/Some Long Folder Name/SOURCES.md";
+        let linked = InlineRun {
+            text: path.into(),
+            style: InlineStyle {
+                link: Some(path.into()),
+                file_label: Some("SOURCES.md".into()),
+                ..Default::default()
+            },
+        };
+        // A whole line or list item still gets the file row's icon identity.
+        assert_eq!(
+            sole_file_reference(std::slice::from_ref(&linked), "/work/comet"),
+            Some(path.into())
+        );
+
+        let sentence = vec![
+            InlineRun {
+                text: "See ".into(),
+                style: InlineStyle::default(),
+            },
+            linked,
+            InlineRun {
+                text: " next.".into(),
+                style: InlineStyle::default(),
+            },
+        ];
+        let flat = flatten_runs(&sentence, &Theme::dark(), false);
+        assert_eq!(flat.text.as_ref(), "See SOURCES.md next.");
+        assert_eq!(flat.links, vec![(4..14, path.to_owned())]);
+        assert_eq!(
+            flat.runs.iter().map(|run| run.len).sum::<usize>(),
+            flat.text.len()
+        );
+        let original = flat.original.expect("the path is kept for copy");
+        assert_eq!(original.text.as_ref(), format!("See {path} next."));
+        // Selecting the whole label copies the whole path; the prose around
+        // it maps one to one.
+        let offsets = &original.offsets;
+        assert_eq!(offsets.original(4), 4);
+        assert_eq!(offsets.original(14), 4 + path.len());
+        assert_eq!(offsets.original(flat.text.len()), original.text.len());
+        assert_eq!(offsets.displayed(4 + path.len() + 1), 15);
+    }
+
+    #[test]
+    fn an_authored_file_link_label_is_never_replaced_by_the_file_name() {
+        let tree = parse_full("[docs/a.md](docs/a.md)");
+        let Block::Paragraph { runs } = &tree.blocks[0].block else {
+            panic!("expected a paragraph");
+        };
+        let flat = flatten_runs(runs, &Theme::dark(), false);
+        assert_eq!(flat.text.as_ref(), "docs/a.md");
+        assert!(flat.original.is_none(), "the authored label is the source");
+    }
+
+    #[test]
+    fn direct_file_decoration_excludes_mixed_and_external_links() {
+        let linked = InlineRun {
+            text: "slides.ts".into(),
+            style: InlineStyle {
+                link: Some("src/slides.ts".into()),
+                ..Default::default()
+            },
+        };
+        let mixed = vec![
+            InlineRun {
+                text: "See ".into(),
+                style: InlineStyle::default(),
+            },
+            linked,
+        ];
+        assert_eq!(sole_workspace_file_link(&mixed, "/work/comet"), None);
+
+        let external = vec![InlineRun {
+            text: "website".into(),
+            style: InlineStyle {
+                link: Some("https://example.com/slides.ts".into()),
+                ..Default::default()
+            },
+        }];
+        assert_eq!(sole_workspace_file_link(&external, "/work/comet"), None);
+    }
+
+    #[test]
+    fn standalone_recognized_filename_gets_a_decorative_identity() {
+        let plain = vec![InlineRun {
+            text: "AudienceView.tsx".into(),
+            style: InlineStyle::default(),
+        }];
+        assert_eq!(
+            sole_file_reference(&plain, "/work/comet"),
+            Some("AudienceView.tsx".into())
+        );
+
+        let linked_unknown = vec![InlineRun {
+            text: "artifact.unknown".into(),
+            style: InlineStyle {
+                link: Some("build/artifact.unknown".into()),
+                ..Default::default()
+            },
+        }];
+        assert_eq!(
+            sole_file_reference(&linked_unknown, "/work/comet"),
+            Some("build/artifact.unknown".into())
+        );
+    }
+
+    #[test]
+    fn plain_file_decoration_rejects_prose_code_and_unknown_dotted_tokens() {
+        let plain = |text: &str| {
+            vec![InlineRun {
+                text: text.into(),
+                style: InlineStyle::default(),
+            }]
+        };
+        assert_eq!(
+            sole_file_reference(&plain("version 1.2"), "/work/comet"),
+            None
+        );
+        assert_eq!(
+            sole_file_reference(&plain("example.invalid"), "/work/comet"),
+            None
+        );
+
+        let code = vec![InlineRun {
+            text: "slides.ts".into(),
+            style: InlineStyle {
+                code: true,
+                ..Default::default()
+            },
+        }];
+        assert_eq!(sole_file_reference(&code, "/work/comet"), None);
+    }
+
+    #[test]
+    fn hard_break_file_list_resolves_every_recognized_line() {
+        let runs = vec![InlineRun {
+            text: "slides.ts\ncourseDecks.ts\nAudienceView.tsx\nglobals.css".into(),
+            style: InlineStyle::default(),
+        }];
+        assert_eq!(
+            plain_file_reference_lines(&runs, "/work/comet"),
+            Some(vec![
+                "slides.ts".into(),
+                "courseDecks.ts".into(),
+                "AudienceView.tsx".into(),
+                "globals.css".into(),
+            ])
+        );
+
+        let mixed = vec![InlineRun {
+            text: "slides.ts\nnot a file".into(),
+            style: InlineStyle::default(),
+        }];
+        assert_eq!(plain_file_reference_lines(&mixed, "/work/comet"), None);
+    }
+
+    /// Model GPUI's upstream affinity at a soft-wrap boundary: byte 5 is
+    /// reported at the end of row 0, while byte 6 is after the first glyph on
+    /// row 1.
+    fn wrapped_position(ix: usize) -> Option<gpui::Point<gpui::Pixels>> {
+        (ix <= 9).then(|| {
+            if ix <= 5 {
+                point(px(ix as f32 * 10.0), px(0.0))
+            } else {
+                point(px((ix - 5) as f32 * 10.0), px(22.0))
+            }
+        })
+    }
+
+    fn wrapped_range_rects(range: Range<usize>) -> Vec<Bounds<gpui::Pixels>> {
+        range_rects_with_positions(
+            Bounds::new(point(px(0.0), px(0.0)), size(px(50.0), px(44.0))),
+            px(22.0),
+            &range,
+            0.0,
+            0.0,
+            wrapped_position,
+        )
+    }
+
+    #[test]
+    fn range_starting_at_soft_wrap_includes_first_glyph() {
+        let rects = wrapped_range_rects(5..9);
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].origin, point(px(0.0), px(22.0)));
+        assert_eq!(rects[0].size, size(px(40.0), px(22.0)));
+    }
+
+    #[test]
+    fn range_crossing_soft_wrap_includes_first_continuation_glyph() {
+        let rects = wrapped_range_rects(2..9);
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0].origin, point(px(20.0), px(0.0)));
+        assert_eq!(rects[0].size, size(px(30.0), px(22.0)));
+        assert_eq!(rects[1].origin, point(px(0.0), px(22.0)));
+        assert_eq!(rects[1].size, size(px(40.0), px(22.0)));
+    }
 
     #[test]
     fn code_line_runs_cover_exactly() {
         let theme = Theme::dark();
-        let mono = font(theme.font_source.clone());
+        let mono = font(theme.font_mono.clone());
         let line = r#"let x = "hi"; // done"#;
         let document = zeron_syntax::highlight(zeron_syntax::HighlightRequest {
             source: line,
@@ -1693,7 +3409,7 @@ mod tests {
     #[test]
     fn tree_sitter_runs_are_rich_and_paint_only() {
         let theme = Theme::dark();
-        let mono = font(theme.font_source.clone());
+        let mono = font(theme.font_mono.clone());
         let line = "let widget = build!(42);";
         let document = zeron_syntax::highlight(zeron_syntax::HighlightRequest {
             source: line,
@@ -1711,9 +3427,81 @@ mod tests {
     }
 
     #[test]
+    fn affected_language_roles_flow_through_markdown_paint_only() {
+        let cases: &[(&str, &str, &[HighlightKind])] = &[
+            (
+                "typescript",
+                "export function derive(name: string) { return call(name); }",
+                &[
+                    HighlightKind::Keyword,
+                    HighlightKind::Function,
+                    HighlightKind::Parameter,
+                    HighlightKind::TypeBuiltin,
+                ],
+            ),
+            (
+                "tsx",
+                "function card(props: Props): JSX.Element { return <main id={props.id} />; }",
+                &[
+                    HighlightKind::Tag,
+                    HighlightKind::Attribute,
+                    HighlightKind::Type,
+                ],
+            ),
+            (
+                "kotlin",
+                "fun greet(name: String) = println(name)",
+                &[
+                    HighlightKind::Keyword,
+                    HighlightKind::Function,
+                    HighlightKind::Parameter,
+                    HighlightKind::TypeBuiltin,
+                ],
+            ),
+            (
+                "dockerfile",
+                "RUN echo \"hello\"",
+                &[
+                    HighlightKind::Keyword,
+                    HighlightKind::Function,
+                    HighlightKind::String,
+                ],
+            ),
+        ];
+        for &(fence_tag, line, required) in cases {
+            let document = zeron_syntax::highlight(zeron_syntax::HighlightRequest {
+                source: line,
+                path: None,
+                fence_tag: Some(fence_tag),
+            })
+            .unwrap();
+            let kinds = document.lines[0]
+                .iter()
+                .map(|span| span.kind)
+                .collect::<Vec<_>>();
+            for &kind in required {
+                assert!(kinds.contains(&kind), "missing {kind:?} for {fence_tag}");
+            }
+            for theme in [Theme::dark(), Theme::light()] {
+                let mono = font(theme.font_mono.clone());
+                let runs = runs_for_syntax_line(line, &document.lines[0], &mono, &theme);
+                assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), line.len());
+                assert!(runs.iter().all(|run| run.font == mono));
+                let colors = runs.iter().map(|run| run.color).collect::<Vec<_>>();
+                for &kind in required {
+                    assert!(
+                        colors.contains(&token_color(kind, &theme)),
+                        "missing {kind:?} color for {fence_tag}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn code_line_runs_with_no_tokens_are_one_plain_run() {
         let theme = Theme::dark();
-        let mono = font(theme.font_source.clone());
+        let mono = font(theme.font_mono.clone());
         let runs = runs_for_syntax_line("plain text", &[], &mono, &theme);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].len, 10);
@@ -1883,4 +3671,80 @@ mod tests {
         let flat = flatten_runs(&runs, &theme, false);
         assert_eq!(flat.links, vec![(0..9, "https://x.dev".to_string())]);
     }
+
+    #[test]
+    fn viewport_cache_releases_offscreen_paint_data() {
+        let mut cache = RenderCache::default();
+        for row in ["visible", "offscreen"] {
+            cache.flats.insert(
+                (row.into(), 0, 0),
+                Rc::new(FlatText {
+                    original: None,
+                    text: "text".into(),
+                    runs: Vec::new(),
+                    links: Vec::new(),
+                    code_ranges: Vec::new(),
+                    file_glyphs: Vec::new(),
+                }),
+            );
+            cache.code.insert(
+                (row.into(), 0, 0),
+                Rc::new(CachedCode {
+                    code_len: 0,
+                    hl_key: (0, 0),
+                    lines: Vec::new(),
+                }),
+            );
+        }
+        cache.retain_rows(&std::collections::HashSet::from(["visible".into()]));
+        assert_eq!(cache.flats.len(), 1);
+        assert_eq!(cache.code.len(), 1);
+        assert!(cache.flats.keys().all(|(row, _, _)| row == "visible"));
+        cache.retain_rows(&std::collections::HashSet::new());
+        assert!(cache.flats.is_empty());
+        assert!(cache.code.is_empty());
+    }
+
+    #[test]
+    fn selectable_text_wrap_is_ibeam_cursor() {
+        // The wrapper shared by every selectable text region (paragraphs,
+        // code lines, user bubbles) must hover with the text cursor. Links
+        // and code action buttons paint their own `.cursor_pointer()`
+        // hitboxes above this wrapper, so they keep the hand cursor.
+        let mut wrap = selectable_text_wrap();
+        assert_eq!(wrap.style().mouse_cursor, Some(CursorStyle::IBeam));
+    }
+
+    #[test]
+    fn style_generation_change_invalidates_cached_runs() {
+        let mut cache = RenderCache {
+            generation: 10,
+            ..Default::default()
+        };
+        cache.flats.insert(
+            ("row".into(), 0, 0),
+            Rc::new(FlatText {
+                original: None,
+                text: "cached".into(),
+                runs: Vec::new(),
+                links: Vec::new(),
+                code_ranges: Vec::new(),
+                file_glyphs: Vec::new(),
+            }),
+        );
+        cache.sync_generation(10);
+        assert_eq!(cache.flats.len(), 1, "same style is idempotent");
+        cache.sync_generation(11);
+        assert!(
+            cache.flats.is_empty(),
+            "font or color changes invalidate runs"
+        );
+        assert!(cache.code.is_empty());
+    }
+}
+
+/// Native fixture access to actual shaped link ranges; absent in shipped builds.
+#[cfg(feature = "browser-fixture")]
+pub fn fixture_link(target: &str) -> Option<(gpui::Point<gpui::Pixels>, gpui::FocusHandle)> {
+    super::link_interaction::fixture_link(target)
 }

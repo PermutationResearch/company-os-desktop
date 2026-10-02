@@ -1,103 +1,133 @@
 # Zeron for iOS
 
-A native SwiftUI viewport onto the zeron mesh. The phone is a **peer
-device**: it joins the same Loro CRDT rooms as every other device (workspace
-doc + per-chat session docs over the edge's Durable Objects), renders the
-mirrors, and drives remote engines through the durable command queue. No
-engine runs on the phone.
+A UIKit viewport onto the zeron mesh, built on the Rust mobile core. The phone
+is a **peer device**: it mirrors the workspace registry, joins per-chat session
+rooms, and drives remote engines through the durable command ledger. No agent
+runs on the phone.
+
+**Rust decides what to paint and where; Swift paints, scrolls and handles
+gestures.** Everything in Rust is platform-neutral — the future Android app
+links the same library. See [`docs/mobile-rewrite.md`](../../docs/mobile-rewrite.md).
 
 ## Build & run
 
-Requires Xcode 26+ (iOS 26 SDK — Liquid Glass APIs).
+Requires Xcode 26+ and a Rust toolchain with the iOS targets:
 
 ```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 cd apps/ios
 xcodebuild -project Zeron.xcodeproj -scheme Zeron \
   -destination 'platform=iOS Simulator,name=iPhone 17 Pro' build
 ```
 
-Or open `Zeron.xcodeproj` in Xcode and run. Dependencies (SPM, resolved
-automatically): [loro-swift 1.13.x](https://github.com/loro-dev/loro-swift)
-(matches the engine's loro 1.13), [swift-markdown](https://github.com/swiftlang/swift-markdown)
-(cmark-gfm: tables/strikethrough/tasklists — the same feature set as the
-desktop's pulldown-cmark config).
+The Zeron target's **Rust core** build phase runs `scripts/ios/build-core.sh`,
+which builds `crates/mobile` for the active platform (always optimized — the
+`mobile` cargo profile) and refreshes the committed UniFFI bindings in
+`Zeron/Core/Generated/`. `ZERON_SKIP_CORE=1` reuses the last built library
+when iterating on Swift only.
 
-### Connecting
-
-- **WorkOS**: enter the edge URL, open the sign-in page on any device, paste
-  the code it shows (`/auth/exchange`), pick an org (`/auth/refresh` re-scopes
-  the token with the `org_id` claim).
-- **Dev**: against an `AUTH_MODE=dev` edge (e.g. `wrangler dev`), enter a user
-  id + org id; the bearer is `userId@orgId`.
-- **Demo mode**: fully offline dataset with a scripted streaming reply —
-  explore the UI with no infrastructure. Launch args for screenshot rigs:
-  `-demo [-route chat:<id>|space:<id>] [-stream]`.
-
-## Architecture
+## Layout
 
 ```
-Sync/
-  LoroProtocol.swift    loro-protocol 0.3 wire codec (byte-compatible port of
-                        the crate's encoding.rs: magic/varBytes/type/payload)
-  RoomClient.swift      room.rs port: join with oplog VV, snapshot backfill,
-                        resubmit-from-server-VV, DocUpdate+Ack, fragments,
-                        %EPH presence sub-room, ping/pong lease, backoff
-  WorkspaceStore.swift  ws3/{org}/{user} mirror: devices/spaces/chats/sessions
-                        rows, presence heartbeats, viewer-side writes
-                        (createChat, archive, lastSeenAt, own device row)
-  SessionStore.swift    session doc mirror: entries/parts (continuations
-                        joined), command ledger appends (rule 1), host nudge
-Markdown/
-  MarkdownModel.swift   block model + incremental tail re-parser (re-parse
-                        from the 2nd-to-last top-level block; link-defs force
-                        full parses) — parser.rs port
-  Highlight.swift       line tokenizer with carry state, paint-only
-  MarkdownBlockView.swift  desktop metrics: body 14/22, headings 19/27…14/22,
-                        code 12.5/18 (analytic line rows), violet inline code,
-                        accent blockquotes, hairline tables
-Transcript/
-  TranscriptRows.swift  rows_for_entry port: block-granularity rows, stable
-                        ids ({msg}#{part}.{block}, {msg}#g{n}), fingerprint
-                        versions, consecutive-tool grouping
-  TranscriptView.swift  lazy stack + stick-to-bottom (pin breaks only on user
-                        scroll, 70pt re-engage band, 320pt jump button),
-                        tool-group folds, error/input chips
-  Veil.swift            paint-only streaming fade (EMA-tracked duration,
-                        1−(1−p)^1.6 curve)
-Composer/               glass pill, Send→Steer→Stop morph, QuestionPanel
-                        (paged, numbered options, 220ms auto-advance)
-Theme/                  theme.rs port: oklch→sRGB converter, exact palette,
-                        Geist/Geist Mono, motion timings + flavour words
+Zeron/
+  App/         AppDelegate, SceneDelegate, AppModel (owns CoreClient; maps
+               workspace snapshots to view models; Keychain credentials)
+  Core/        Generated UniFFI bindings; Fonts (the exact bytes Rust measures,
+               registered with CoreText) + CoreText fallback measurer
+  Design/      Palette (Zeron color roles → light/dark), Glass helpers,
+               cell-grid status glyph, harness brand marks
+  Transcript/  TranscriptListView (virtualized scroll host over LayoutFrame),
+               RowView/RowModel (CoreText painter for Rust display lists,
+               streaming veil), FrameRelay
+  Session/     SessionViewController, SessionSource (Core/Fixture), new-session
+               canvas
+  Composer/    ComposerBar (glass capsule ⇄ card with inline context chips;
+               send/queue/steer/stop), question and queue panels, attachments
+  Threads/     Sessions (foldable sidebar sections)/folder/search lists,
+               cells, new-project folder browser
+  Shell/       Tab bar (Sessions, Settings, search; "New session" accessory
+               with live summary), sign-in
+  Debug/       Transcript lab + hitch meter
 ```
 
-### Parity notes (desktop ⇄ mobile translations)
+### Transcript pipeline
 
-| Desktop | iOS |
+1. `zeron-client` applies session-doc updates incrementally (O(changed
+   entries)) and publishes immutable snapshots.
+2. `TranscriptView.attach(client, chatId)` subscribes **in Rust**; the layout
+   thread turns entries into rows (one per markdown block / user message / tool
+   group), reparses streaming markdown incrementally, and measures every row
+   with `zeron-text` at the viewport width.
+3. Each pass publishes a `LayoutFrame`: exact heights + prefix-sum offsets.
+   `rowsIn(y0, y1)` is a binary search; `display(i)` builds a display list
+   (text runs at exact positions, boxes, links, scrollers, widgets).
+4. `TranscriptListView` positions reusable `RowView`s at those offsets and
+   paints runs with CoreText at the Rust coordinates — measurement and
+   rendering can't disagree. Display models for rows beyond the viewport are
+   prefetched off the main thread.
+
+## Launch arguments
+
+| Arg | Effect |
 | --- | --- |
-| Sidebar: Spaces + attention-sorted Sessions | Home screen sections (same sort ranks: awaiting > errored > working > completed > idle) |
-| Horizontal session tabs per space | Space detail: vertical session list (creation order) |
-| Tab close = archive | Swipe-to-archive |
-| Archived shelf under the sidebar list (open by default, Show-more paging, hover-swap Unarchive) | Same shelf under Home/space lists; unarchive is swipe-to-unarchive |
-| Status word in the row corner (muted dots; Done keeps its pop; spinner rides bottom-right) | Same, same colors |
-| Composer `white_alpha(0.03)` pill + hairline | Liquid Glass pill (`glassEffect`) + hairline |
-| Harness brand SVG marks (icons.rs) | Same path data via a native SVG path parser (`BrandMarks.swift`) |
-| Harness/model picker popover + curated catalogs | Brand-mark cards + catalog menu + reasoning-ladder chips (`HarnessCatalog.swift`, ported from crates/harness) |
-| Add-space palette (device + folder browser) | New-space sheet: device tabs + remote folder browser (ListFolders over the device-room relay, git repos badged) |
-| ControlRpc over device-room relay | `DeviceRelayClient` — binary `uleb128(len)+header+payload` frames, `{"s","k","to","from"}` header, ndjson ControlRpc; used for ListFolders + direct-to-host `Mutate {createSpace}` (local doc-write fallback when the host is offline) |
-| Hover timestamps / copy | Context menus |
-| gpui `list()` sum-tree virtualization | `LazyVStack` + stable row ids + version fingerprints |
-| Stick-to-bottom spring, wheel-up breaks pin | Scroll-phase-gated pin + spring scrollTo, same 70/320pt thresholds |
+| `-demo` | Offline demo workspace (Rust `DemoHost`: registry, docs, streaming replies) |
+| `-fast` / `-longreply` | Demo stream speed / reply length |
+| `-big` / `-huge` | Demo transcripts with 120 / 600 turns |
+| `-route chat:<id>` / `new` / `more` / `search` | Open a screen at launch |
+| `-signedout` | Clear stored credentials |
+| `-dev <userId> <orgId> [-edge <url>]` | Dev bearer against an `AUTH_MODE=dev` edge (e.g. `wrangler dev`); not persisted |
+| `-harness <id>` | Default harness for new sessions (`mock` for live-stack tests) |
+| `-bench` (with `-lab`) | Display-link fling benchmark; writes `Documents/bench.json` |
+| `-measureopen` | Session open latency; writes `Documents/open.json` |
+| `-lab [-turns N] [-autostream] [-autoscroll] [-top] [-meter]` | Transcript lab over fixture markdown, with an on-screen hitch meter |
 
-Status colors, fonts, spacing, markdown metrics, veil timing, command-ledger
-shapes, and the wire protocol are ports, not approximations — constants match
-the desktop sources cited in each file header.
+## Tests
 
-### Writer discipline (what the phone writes)
+```sh
+# Rust
+cargo test -p zeron-text -p zeron-markdown -p zeron-client -p zeron-mobile
+cargo test --release -p zeron-mobile --lib bench_layout -- --ignored --nocapture
 
-- Workspace doc: its own device row, chat creates (host = the space's owning
-  device), `archived`/`title`/`lastSeenAt` LWW sets, presence heartbeats.
-- Session docs: command ledger appends only (`run`/`steer`/`interrupt`/
-  `respondInput`), with client-minted message ids for optimistic echo. The
-  host writes all transcript entries and command outcomes.
-- After queuing a command it POSTs `/device/{host}/nudge` so a cold host
-  opens the doc and drains — delivery stays durable in the doc regardless.
+# Line-break accuracy vs CoreText (same font bytes), flows, hitch benchmarks
+xcodebuild … -only-testing:ZeronTests/LineBreakAccuracyTests test
+xcodebuild … -only-testing:ZeronUITests/SessionFlowTests test
+xcodebuild … -only-testing:ZeronUITests/ScrollPerformanceTests test
+```
+
+Live stack (real edge + headless engine; see `ZeronUITests/LiveStackTests.swift`):
+
+```sh
+(cd edge && npx wrangler dev --port 27650 --var AUTH_MODE:dev) &
+ZERON_DATA_DIR=/tmp/e2e ZERON_IPC_PORT=27811 ZERON_EDGE_URL=http://localhost:27650 \
+  ZERON_EDGE_TOKEN=alice@org1 ZERON_ORG_ID=org1 ZERON_HARNESS=mock target/debug/zeron headless &
+TEST_RUNNER_ZERON_LIVE_EDGE=http://localhost:27650 xcodebuild … -only-testing:ZeronUITests/LiveStackTests test
+```
+
+The test launches the app with `-harness mock`: a chat's configured harness
+wins over the engine's `ZERON_HARNESS` default, so without it a real agent
+would run.
+
+## Session notifications
+
+The edge sends them (`edge/src/push-notify.ts`, `registry-room.ts`): when a
+session's registry row changes it applies the desktop's rule (run finished,
+waiting on your input, run failed) and pushes to every phone that registered
+with `POST /registry/:org/push-target`. The app asks for permission the first
+time a session is started from the phone (or from Settings → Notifications),
+registers its APNs token with the choices from Settings, stays quiet while
+open, and opens the session a notification is tapped for.
+
+Setup once per deployment: an APNs auth key (Apple Developer → Keys →
+Apple Push Notifications service), then `wrangler secret put APNS_KEY_P8` (the
+`.p8` contents) and `wrangler secret put APNS_KEY_ID` in `edge/`. The
+TestFlight workflow enables the Push capability on the App ID itself.
+`/registry/:org/stats` shows registered phones and recent deliveries.
+
+## TestFlight release
+
+Run the **TestFlight** workflow from GitHub Actions on `main`. It installs the
+Rust iOS targets, selects the next build number from App Store Connect,
+archives (device, Release — the Rust core builds in the archive) with
+automatic signing, and uploads a TestFlight build (internal, or external with
+beta review). Secrets: `AC_API_KEY_P8`, `AC_API_KEY_ID`,
+`AC_API_ISSUER_ID`.

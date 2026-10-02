@@ -2,10 +2,13 @@
 //! the engine alone. Models and harnesses are adapters behind Company OS
 //! authority; no customer launch mode enables direct provider execution.
 
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod auth_cli;
 mod company_os_supervisor;
 mod computer_control_cli;
 mod daemon;
+mod paths;
 mod update_cli;
 
 use clap::{Parser, Subcommand};
@@ -18,6 +21,12 @@ use clap::{Parser, Subcommand};
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
+    /// Open a Zeron conversation URL.
+    #[arg(value_name = "URL")]
+    open_url: Option<String>,
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    wait_for_exit: Option<u32>,
 }
 
 #[derive(Subcommand)]
@@ -35,7 +44,14 @@ enum Command {
     /// Live sync introspection from the running engine: per-room connection
     /// state, last pushed-frame/ack ages, rejoin/probe/resync counters.
     Sync,
-    /// Manage `company-os-desktop headless` as a background service.
+    #[cfg(target_os = "linux")]
+    /// Trigger an Appshot in the running headed instance (desktop shortcut fallback).
+    Appshot,
+    /// Serve the Zeron MCP (Model Context Protocol) server on stdin/stdout,
+    /// proxying to the running engine's IPC. Agents use it to create, read,
+    /// and message chats. Logs go to stderr; stdout is the protocol.
+    Mcp,
+    /// Manage `zeron headless` as a background service (launchd / systemd --user).
     Daemon {
         #[command(subcommand)]
         command: DaemonCommand,
@@ -97,14 +113,56 @@ fn workos_client_id_from_env(edge_token: &Option<String>) -> Option<String> {
     }
 }
 
-/// mimalloc: system malloc (macOS libmalloc especially) never returns the
-/// streaming churn's high-water pages, so transient allocation became
-/// permanent RSS (docs/memory-plan.md §1).
+/// mimalloc, macOS only: libmalloc never returns the streaming churn's
+/// high-water pages, so transient allocation became permanent RSS
+/// (docs/memory-plan.md §1). Pinned to mimalloc v2 in the workspace manifest —
+/// the crate's default v3 has the same pathology (churn retained as permanent
+/// RSS, ~6x glibc's growth on identical workloads, no idle recovery). Linux
+/// measured flat on glibc, so it keeps the system allocator.
+#[cfg(target_os = "macos")]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// glibc gives threads their own arenas (up to 8 × cores) and on free returns
+/// only the top of each heap, so churn freed mid-heap stays resident: a
+/// headless engine held 6.6GB in 129 arenas after a day. `malloc_trim` also
+/// releases the free pages inside every arena, so long-running modes call it
+/// once a minute. Capping arenas instead (`M_ARENA_MAX=2`) reclaimed less and
+/// cost ~6x the engine's CPU in arena-lock contention while chats streamed
+/// (docs/memory-plan.md).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn spawn_malloc_trimmer() {
+    const PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
+    let spawned = std::thread::Builder::new()
+        .name("malloc-trim".into())
+        .spawn(|| {
+            loop {
+                std::thread::sleep(PERIOD);
+                let started = std::time::Instant::now();
+                // SAFETY: malloc_trim takes no pointers and locks each arena
+                // itself, so it is safe to call from any thread at any time.
+                let released = unsafe { libc::malloc_trim(0) } != 0;
+                tracing::debug!(released, elapsed = ?started.elapsed(), "malloc_trim");
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "malloc trimmer not started");
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--noop-browser")) {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    attach_parent_console();
     let cli = Cli::parse();
+    #[cfg(windows)]
+    if let Some(pid) = cli.wait_for_exit {
+        zeron_update::windows::wait_for_exit(pid)?;
+    } else if matches!(&cli.command, None | Some(Command::Headless)) {
+        zeron_update::windows::cleanup_previous_image();
+    }
     // Long-running modes log at info, one-shot CLI commands at warn (RUST_LOG
     // overrides either).
     // loro's internal block-encode diagnostics log at info and flood
@@ -137,19 +195,46 @@ fn main() -> anyhow::Result<()> {
     {
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::util::SubscriberInitExt;
-        let registry = tracing_subscriber::registry()
-            .with(filter)
-            .with(tracing_subscriber::fmt::layer());
-        match log_file {
-            Some(file) => registry
+        // `zeron mcp` owns stdout for the protocol: a single log line on it
+        // would corrupt the JSON-RPC stream, so its diagnostics go to stderr.
+        if matches!(&cli.command, Some(Command::Mcp)) {
+            tracing_subscriber::registry()
+                .with(filter)
                 .with(
                     tracing_subscriber::fmt::layer()
                         .with_ansi(false)
-                        .with_writer(std::sync::Arc::new(file)),
+                        .with_writer(std::io::stderr),
                 )
-                .init(),
-            None => registry.init(),
+                .init();
+        } else {
+            let registry = tracing_subscriber::registry()
+                .with(filter)
+                .with(tracing_subscriber::fmt::layer());
+            match log_file {
+                Some(file) => registry
+                    .with(
+                        tracing_subscriber::fmt::layer()
+                            .with_ansi(false)
+                            .with_writer(std::sync::Arc::new(file)),
+                    )
+                    .init(),
+                None => registry.init(),
+            }
         }
+    }
+
+    if long_running {
+        // Finder launches have no visible stderr. Mirror the panic location
+        // and backtrace into the same rotating log as engine diagnostics.
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            tracing::error!(panic = %info,
+                backtrace = %std::backtrace::Backtrace::force_capture(),
+                "application panic");
+            default_hook(info);
+        }));
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        spawn_malloc_trimmer();
     }
 
     match cli.command {
@@ -180,6 +265,15 @@ fn main() -> anyhow::Result<()> {
             let runtime = tokio::runtime::Runtime::new()?;
             let config = engine_config_from_env();
             runtime.block_on(sync_cli(config.ipc_port, &config.data_dir))
+        }
+        Some(Command::Mcp) => {
+            let runtime = tokio::runtime::Runtime::new()?;
+            runtime.block_on(zeron_mcp::run(zeron_mcp::McpConfig::from_env()))
+        }
+        #[cfg(target_os = "linux")]
+        Some(Command::Appshot) => {
+            zeron_ui::appshots::request_running_appshot(&engine_config_from_env().data_dir)
+                .map_err(anyhow::Error::msg)
         }
         Some(Command::Update { check }) => {
             let runtime = tokio::runtime::Runtime::new()?;
@@ -248,10 +342,36 @@ fn main() -> anyhow::Result<()> {
                     edge_token,
                     org_id: std::env::var("ZERON_ORG_ID").ok(),
                     default_harness: harness_from_env(),
+                    initial_url: None,
                 },
                 company_os_quit_hook,
             );
             Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+
+    // The GUI subsystem prevents Explorer from creating a console at startup.
+    // Reuse an existing parent's console for CLI output and cargo run, without
+    // allocating one. Attach before Clap so help and argument errors work too.
+    // Preserve redirected pipes/files: attaching may replace standard handles.
+    unsafe {
+        let saved = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+            .map(|id| (id, GetStdHandle(id)));
+        if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+            for (id, handle) in saved {
+                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                    SetStdHandle(id, handle);
+                }
+            }
         }
     }
 }
@@ -1134,7 +1254,6 @@ fn dirs_data_dir() -> std::path::PathBuf {
     }
     dir
 }
-
 /// `zeron sync`: dial the running engine's IPC and print per-room sync state.
 /// The introspection surface every 2026-08 incident was missing — "is this
 /// device's workspace room actually receiving?" as a one-liner.
@@ -1215,6 +1334,41 @@ async fn sync_cli(ipc_port: u16, data_dir: &std::path::Path) -> anyhow::Result<(
     if chats.is_empty() {
         println!("Chats:     none open");
     }
+    // Chat rooms speak chat2: cursor/head tell "am I caught up?", pending
+    // tells "did my writes leave?", resets/rejected are the loud tells.
+    let chat_line = |room: Option<&serde_json::Value>| -> String {
+        let Some(room) = room else {
+            return "no room (dialing or edge-less)".into();
+        };
+        let get = |k: &str| room.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+        let resets = get("serverResets");
+        let rejected = get("rejected");
+        format!(
+            "{} cursor {}/{} · pending {} · rows {} ({}KB) · rejoins {} drops {}{}{}",
+            if room.get("connected").and_then(|v| v.as_bool()) == Some(true) {
+                "connected ·"
+            } else {
+                "DISCONNECTED ·"
+            },
+            get("cursor"),
+            get("headSeq"),
+            get("pendingPushes"),
+            get("rowCount"),
+            get("rowBytes") / 1024,
+            get("rejoins"),
+            get("disconnects"),
+            if resets > 0 {
+                format!(" RESETS {resets}")
+            } else {
+                String::new()
+            },
+            if rejected > 0 {
+                format!(" REJECTED {rejected}")
+            } else {
+                String::new()
+            },
+        )
+    };
     for chat in &chats {
         println!(
             "Chat {}: {}",
@@ -1222,7 +1376,7 @@ async fn sync_cli(ipc_port: u16, data_dir: &std::path::Path) -> anyhow::Result<(
                 .and_then(|v| v.as_str())
                 .map(|s| &s[..s.len().min(8)])
                 .unwrap_or("?"),
-            room_line(chat.get("room").filter(|v| !v.is_null()))
+            chat_line(chat.get("room").filter(|v| !v.is_null()))
         );
     }
     Ok(())
@@ -1242,10 +1396,7 @@ async fn sync_cli(ipc_port: u16, data_dir: &std::path::Path) -> anyhow::Result<(
 /// locked logs to `zeron-{mode}.{pid}.log` instead; the next lock-holding
 /// launch sweeps pid-suffixed files older than a week.
 fn open_log_file(mode: &str) -> Option<std::fs::File> {
-    let dir = std::env::var_os("ZERON_DATA_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(dirs_data_dir)
-        .join("logs");
+    let dir = paths::data_dir().join("logs");
     open_log_file_in(&dir, mode)
 }
 
@@ -1344,7 +1495,8 @@ mod company_os_launcher_tests {
             Ok(super::Cli {
                 command: Some(super::Command::Daemon {
                     command: super::DaemonCommand::Install { if_changed: true }
-                })
+                }),
+                ..
             })
         ));
     }

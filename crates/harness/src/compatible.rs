@@ -773,6 +773,7 @@ mod tests {
         assert_eq!(models[0].id, "local-model");
 
         let controls = RunControls {
+            execution_lease: None,
             request_input: Box::new(|_| {
                 let (_answer_tx, answer_rx) = tokio::sync::oneshot::channel();
                 answer_rx
@@ -791,6 +792,8 @@ mod tests {
             auto_approve: false,
             resume: None,
             attachments: Vec::new(),
+            worktree: None,
+            mcp: None,
         };
         let mut stream = harness.run(request, controls).await.unwrap();
         let mut events = Vec::new();

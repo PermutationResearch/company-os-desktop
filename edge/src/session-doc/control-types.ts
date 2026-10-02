@@ -53,9 +53,17 @@ export interface UserInputQuestion {
 
 /** Message parts — the structured view of an assistant turn (parts.ts). */
 export type MessagePart =
+  | { readonly kind: "image"; readonly id: string; readonly path: string; readonly name: string; readonly mimeType: string }
   | {
       readonly kind: "text";
       /** Stable identity for rendering (text blocks have no natural id). */
+      readonly id: string;
+      readonly text: string;
+    }
+  | {
+      /** Model thinking. Carries its body in `reasoning` (never `text`) so
+       * pre-reasoning readers degrade to an invisible empty text part. */
+      readonly kind: "reasoning";
       readonly id: string;
       readonly text: string;
     }

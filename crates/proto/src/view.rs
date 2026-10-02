@@ -292,6 +292,9 @@ pub fn project_label(cwd: Option<&str>) -> String {
     let Some(cwd) = cwd.map(str::trim).filter(|c| !c.is_empty()) else {
         return "No project".to_string();
     };
+    if matches!(cwd, "~" | "~/") {
+        return "No project".to_string();
+    }
     std::path::Path::new(cwd.trim_end_matches(['/', '\\']))
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -433,7 +436,15 @@ fn tool_chip_content_raw(call: &crate::ToolCall) -> (&'static str, String) {
                 None => description.clone(),
             },
         ),
-        ToolCall::Unknown { name, .. } => ("Tool", name.clone()),
+        // Subagent spawns decode as Unknown named "Agent[: <description>]"
+        // (every native driver's convention): label them "Agent" with the
+        // description as the detail — "Tool · Agent: scan repo" read as two
+        // labels fighting.
+        ToolCall::Unknown { name, .. } => match name.strip_prefix("Agent: ") {
+            Some(description) => ("Agent", description.to_owned()),
+            None if name == "Agent" => ("Agent", String::new()),
+            None => ("Tool", name.clone()),
+        },
     }
 }
 
@@ -723,6 +734,7 @@ mod tool_view_tests {
             status: crate::SessionStatus::Working,
             started_at: None,
             updated_at: chrono::Utc::now(),
+            last_completed_turn: None,
             context_used_tokens: used,
             context_window_tokens: window,
         }

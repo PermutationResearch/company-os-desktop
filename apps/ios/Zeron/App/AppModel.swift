@@ -1,549 +1,684 @@
-// App session root: sign-in state machine, workspace connection, and the
-// per-chat session store cache. Also hosts demo mode — an offline in-memory
-// dataset so the UI can be exercised without an edge deployment.
+import Network
+import Security
+import UIKit
 
-import Foundation
-import Observation
-import SwiftUI
-
-@MainActor
-@Observable
+/// App-wide state owner: holds the Rust `CoreClient`, maps its snapshots
+/// into view models, and fans change notifications out to screens. All
+/// members are main-thread; core events hop here through `ListenerBridge`.
 final class AppModel {
-    enum Phase {
-        case signedOut
-        case pickingOrg(AuthTokens, [AuthOrg])
-        case ready
+    struct FrontPage: Equatable {
+        var folders: [FolderRowVM] = []
+        var sessions: [SessionRowVM] = []
+        var sectionSessions: [String: [SessionRowVM]] = [:]
     }
 
-    var phase: Phase = .signedOut
-    var workspace: WorkspaceStore?
-    var demo: DemoDataset?
-    private var sessionStores: [String: SessionStore] = [:]
-    private var config: AppConfig?
-
-    // Persisted connection settings.
-    @ObservationIgnored @AppStorage("edgeURL") var edgeURLString = "https://edge.zeron.sh"
-    @ObservationIgnored @AppStorage("authMode") var authModeRaw = AppConfig.Mode.workos.rawValue
-    @ObservationIgnored @AppStorage("userId") var storedUserId = ""
-    @ObservationIgnored @AppStorage("orgId") var storedOrgId = ""
-    @ObservationIgnored @AppStorage("deviceId") var storedDeviceId = ""
-
-    var deviceId: String {
-        if storedDeviceId.isEmpty {
-            storedDeviceId = "ios-" + UUID().uuidString.lowercased().prefix(8)
-        }
-        return storedDeviceId
+    struct LiveCounts: Equatable {
+        var working = 0
+        var awaiting = 0
     }
 
-    var deviceName: String {
-        UIDevice.current.name
-    }
+    private(set) var client: CoreClient?
+    private(set) var frontPage = FrontPage()
+    private(set) var archived: [SessionRowVM] = []
+    private(set) var connectivity: Connectivity?
+    /// Front-page sessions that are working / waiting on the user.
+    private(set) var live = LiveCounts()
+    private var rows: [String: SessionRow] = [:]
+    private var rawProjects: [ProjectView] = []
+    private var lastHosts: [HostOption] = []
+    private var workspaceRevision: UInt64 = 0
+    private var observers: [UUID: () -> Void] = [:]
+    private var sessionObservers: [String: [UUID: () -> Void]] = [:]
+    private lazy var bridge = ListenerBridge(app: self)
+    private var refreshScheduled = false
+    private var clock: Timer?
+    private let path = NWPathMonitor()
 
-    /// Deep-link target applied by HomeView on first appearance (set by launch
-    /// args in demo mode; simulator-driven screenshots use it).
-    var launchRoute: Route?
-    /// Screenshot rig: "newsession" / "newspace" presents that sheet on arrival.
-    var launchSheet: String?
-    /// Screenshot rig: auto-send a canned prompt from the new-session canvas.
-    var launchAutosend = false
-    /// Screenshot rig: the session composer takes keyboard focus after ~1.5s,
-    /// to drive the keyboard-up transcript states headless.
-    var launchFocusComposer = false
-
-    func restore() {
-        if demo != nil { return }
-        DocDisk.prune(keep: 80)
+    var onSignedIn: (() -> Void)?
+    var onSignOut: (() -> Void)?
+    /// The new-session page's options (project, host, branch, model,
+    /// effort), kept across launches.
+    var lastDraft: NewSessionDraft = {
+        var d = !AppModel.persistsNewSession ? NewSessionDraft() : UserDefaults.standard.data(forKey: "newSessionDraft").flatMap { try? JSONDecoder().decode(NewSessionDraft.self, from: $0) } ?? NewSessionDraft()
+        // `-harness mock`: live-stack tests must never start a real agent.
         let args = ProcessInfo.processInfo.arguments
-        // Debug-rig config overrides (cfprefsd caching defeats external
-        // defaults writes; the app applying them itself always sticks).
-        func override(_ flag: String, _ apply: (String) -> Void) {
-            if let ix = args.firstIndex(of: flag), ix + 1 < args.count {
-                apply(args[ix + 1])
-            }
+        if let i = args.firstIndex(of: "-harness"), i + 1 < args.count { d.harness = args[i + 1] }
+        return d
+    }() {
+        didSet {
+            guard Self.persistsNewSession else { return }
+            UserDefaults.standard.set(try? JSONEncoder().encode(lastDraft), forKey: "newSessionDraft")
         }
-        override("-setedge") { edgeURLString = $0 }
-        override("-setmode") { authModeRaw = $0 }
-        override("-setuser") { storedUserId = $0 }
-        override("-setorg") { storedOrgId = $0 }
-        // Simulator rig: seed WorkOS tokens straight into the keychain (the
-        // ASWebAuthenticationSession flow can't be driven headlessly).
-        override("-setaccess") { Keychain.save($0, key: "accessToken") }
-        override("-setrefresh") { Keychain.save($0, key: "refreshToken") }
-        if args.contains("-bench") {
-            Task { await BenchRunner.run() }
+    }
+
+    /// The demo (and the UI tests on it) keep the new-session page in memory
+    /// only: one run's leftovers must not seed the next.
+    private static let persistsNewSession = !ProcessInfo.processInfo.arguments.contains("-demo")
+    private var volatileNewSessionText = ""
+
+    /// What was typed on the new-session page when it was closed unsent.
+    var newSessionText: String {
+        get { Self.persistsNewSession ? Drafts.load(Self.newSessionDraftKey) : volatileNewSessionText }
+        set {
+            if Self.persistsNewSession { Drafts.save(Self.newSessionDraftKey, newValue) } else { volatileNewSessionText = newValue }
+        }
+    }
+
+    /// Images staged there (this launch only).
+    var newSessionImages: [StagedImage] = []
+
+    private static let newSessionDraftKey = "new-session"
+
+    var isSignedIn: Bool { client != nil }
+    var isDemo: Bool { client?.isDemo() ?? false }
+
+    init() {
+        // Online/offline + interface changes cut sync backoff short.
+        path.pathUpdateHandler = { [weak self] p in
+            DispatchQueue.main.async { self?.client?.setNetworkOnline(online: p.status == .satisfied) }
+        }
+        path.start(queue: DispatchQueue(label: "sh.zeron.path"))
+        let args = ProcessInfo.processInfo.arguments
+        #if DEBUG
+        // Test hooks (never in release builds): wipe the Keychain, or run
+        // against a local dev stack.
+        if args.contains("-signedout") {
+            Credentials.clearStored()
+        }
+        if let i = args.firstIndex(of: "-dev"), i + 2 < args.count {
+            start(.dev(userId: args[i + 1], orgId: args[i + 2]))
             return
         }
-        if args.contains("-e2e") {
-            Task { await E2ERunner.run(model: self) }
-            return
-        }
-        if args.contains("-e2e-live") {
-            // Reuse the signed-in session, then probe the live relay paths.
-            Task {
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                await E2ERunner.runLive(model: self)
-            }
-            // fall through to the normal restore below
-        }
-        if args.contains("-demo") {
-            enterDemoMode()
-            if let ix = args.firstIndex(of: "-route"), ix + 1 < args.count {
-                let spec = args[ix + 1]
-                if spec.hasPrefix("chat:") {
-                    let chatId = String(spec.dropFirst("chat:".count))
-                    launchRoute = .chat(chatId)
-                    if args.contains("-big"), let demo {
-                        // Scroll-settle stress. Injected BEFORE the transcript
-                        // appears, which is the warm-session case: rows are
-                        // already there at first layout, so neither the
-                        // rows-arrived nor the streamed-growth anchor ever
-                        // fires and `.task` is the only thing holding the
-                        // bottom — against hundreds of lazily-estimated rows.
-                        demo.sessionStore(for: chatId)
-                            .setEntries(BenchRunner.syntheticEntries(turns: 120))
-                    }
-                    if args.contains("-huge"), let demo {
-                        // Warm-reopen stress at real-conversation scale — the
-                        // estimated-height error grows with row count, and the
-                        // settle must converge against it.
-                        demo.sessionStore(for: chatId)
-                            .setEntries(BenchRunner.syntheticEntries(turns: 600))
-                    }
-                    if args.contains("-stream"), let demo {
-                        // Screenshot rig: kick off the scripted streaming reply.
-                        let store = demo.sessionStore(for: chatId)
-                        Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 2_000_000_000)
-                            store.demoResponder?("Show me the streamed reply path.")
-                        }
-                    }
-                } else if spec.hasPrefix("space:") {
-                    launchRoute = .space(String(spec.dropFirst("space:".count)))
-                }
-            }
-            if let ix = args.firstIndex(of: "-sheet"), ix + 1 < args.count {
-                launchSheet = args[ix + 1]
-            }
-            launchAutosend = args.contains("-autosend")
-            launchFocusComposer = args.contains("-focuscomposer")
-            // Rig: open with an EMPTY transcript that lands in bulk 2.5s
-            // later — the live checkpoint-backfill shape (loader → reveal).
-            if args.contains("-hydrate-late"), case .chat(let lateId)? = launchRoute, let demo {
-                let store = demo.sessionStore(for: lateId)
-                let full = store.entries
-                store.setEntries([])
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 2_500_000_000)
-                    store.setEntries(full)
-                }
-            }
-            // Animation rig: "-archive-after chatId:secs" / "-unarchive-after
-            // chatId:secs" fire the same animated mutation the swipe actions
-            // use, so the list hand-off can be recorded headless.
-            func scheduledToggle(_ flag: String, archived: Bool) {
-                guard let ix = args.firstIndex(of: flag), ix + 1 < args.count else { return }
-                let parts = args[ix + 1].split(separator: ":")
-                guard parts.count == 2, let secs = Double(parts[1]) else { return }
-                let chatId = String(parts[0])
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
-                    withAnimation(Motion.resort) {
-                        if archived { self.archive(chatId: chatId) }
-                        else { self.unarchive(chatId: chatId) }
-                    }
-                }
-            }
-            scheduledToggle("-archive-after", archived: true)
-            scheduledToggle("-unarchive-after", archived: false)
-            return
-        }
-        guard let url = URL(string: edgeURLString), !storedUserId.isEmpty, !storedOrgId.isEmpty else {
-            return
-        }
-        let mode = AppConfig.Mode(rawValue: authModeRaw) ?? .workos
-        switch mode {
-        case .dev:
-            connect(url: url, mode: .dev, userId: storedUserId, orgId: storedOrgId,
-                    tokens: nil, devBearer: devBearer(userId: storedUserId, orgId: storedOrgId))
-        case .workos:
-            guard let access = Keychain.load(key: "accessToken"),
-                  let refresh = Keychain.load(key: "refreshToken") else { return }
-            connect(url: url, mode: .workos, userId: storedUserId, orgId: storedOrgId,
-                    tokens: AuthTokens(accessToken: access, refreshToken: refresh), devBearer: nil)
+        #endif
+        if args.contains("-demo") || args.contains("-route") && Credentials.stored() == nil {
+            start(.demo(options: Self.demoOptions()))
+        } else if let stored = Credentials.stored() {
+            start(stored)
         }
     }
 
-    // MARK: Sign-in flows
+    static func demoOptions() -> DemoOptions {
+        let args = ProcessInfo.processInfo.arguments
+        let scale: TranscriptScale = args.contains("-huge") ? .huge : args.contains("-big") ? .big : .normal
+        return DemoOptions(
+            fixture: args.contains("-no-projects") ? .noProjects : args.contains("-ios-only") ? .iosOnly : .standard,
+            transcriptScale: scale,
+            streamSpeed: args.contains("-fast") ? .fast : .realistic,
+            longReply: args.contains("-longreply")
+        )
+    }
 
-    /// WorkOS paste-code exchange. Returns the org list for the picker (or
-    /// connects straight away when exactly one org exists).
-    func signIn(edgeURL: URL, code: String) async throws {
-        let client = AuthClient(baseURL: edgeURL)
-        let (user, tokens) = try await client.exchange(code: code)
-        edgeURLString = edgeURL.absoluteString
-        authModeRaw = AppConfig.Mode.workos.rawValue
-        storedUserId = user.id
-        let orgs = try await client.orgs(accessToken: tokens.accessToken)
-        if let only = orgs.first, orgs.count == 1 {
-            try await selectOrg(only, tokens: tokens)
-        } else if orgs.isEmpty {
-            throw AuthError.http(403, "No organizations for this account")
-        } else {
-            phase = .pickingOrg(tokens, orgs)
+    // MARK: Lifecycle
+
+    private static var coreDir: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("core", isDirectory: true)
+    }
+
+    /// Local docs belong to one identity: another account/org starts from an
+    /// empty store (it must never see — or sync — the last one's cache).
+    private static func claimCoreDir(for credentials: Credentials) {
+        let owner: String
+        switch credentials {
+        case let .workOs(userId, orgId, _), let .dev(userId, orgId): owner = "\(userId)/\(orgId)"
+        case .demo: return
+        }
+        let marker = coreDir.appendingPathComponent(".owner")
+        if (try? String(contentsOf: marker, encoding: .utf8)) != owner {
+            try? FileManager.default.removeItem(at: coreDir)
+        }
+        try? FileManager.default.createDirectory(at: coreDir, withIntermediateDirectories: true)
+        try? owner.write(to: marker, atomically: true, encoding: .utf8)
+    }
+
+    @discardableResult
+    private func start(_ credentials: Credentials) -> Bool {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let dir = credentials.isDemo ? support.appendingPathComponent("demo", isDirectory: true) : Self.coreDir
+        if !credentials.isDemo { Self.claimCoreDir(for: credentials) }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let config = CoreConfig(
+            edgeUrl: Self.edgeURL,
+            dataDir: dir.path,
+            deviceId: Self.deviceId,
+            deviceName: UIDevice.current.name,
+            platform: "ios",
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
+        )
+        do {
+            client = try CoreClient(config: config, credentials: credentials, listener: bridge)
+            // Only real accounts persist; dev bearers come from launch args
+            // (and would be rejected by the production edge next launch).
+            if case .workOs = credentials { Credentials.store(credentials) }
+            refreshWorkspace()
+            client?.preloadSessions()
+            backfillProfile()
+            clock?.invalidate()
+            // Relative times ("4m") and 45s staleness age without events.
+            clock = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.refreshWorkspace() }
+            return true
+        } catch {
+            NSLog("core start failed: \(error)")
+            client = nil
+            return false
         }
     }
 
-    func selectOrg(_ org: AuthOrg, tokens: AuthTokens) async throws {
-        guard let url = URL(string: edgeURLString) else { return }
-        // Re-scope the access token to the org (adds the org_id claim).
-        let client = AuthClient(baseURL: url)
-        let scoped = try await client.refresh(refreshToken: tokens.refreshToken,
-                                              organizationId: org.organizationId)
-        Keychain.save(scoped.accessToken, key: "accessToken")
-        Keychain.save(scoped.refreshToken, key: "refreshToken")
-        storedOrgId = org.organizationId
-        connect(url: url, mode: .workos, userId: storedUserId, orgId: org.organizationId,
-                tokens: scoped, devBearer: nil)
+    /// `-edge <url>` points at a local `wrangler dev` edge; otherwise production.
+    static var edgeURL: String {
+        #if DEBUG
+        let args = ProcessInfo.processInfo.arguments
+        if let i = args.firstIndex(of: "-edge"), i + 1 < args.count { return args[i + 1] }
+        #endif
+        return Endpoints.edgeURL.absoluteString
     }
 
-    /// Dev-mode edge (AUTH_MODE=dev): bearer = "userId@orgId".
-    func signInDev(edgeURL: URL, userId: String, orgId: String) {
-        edgeURLString = edgeURL.absoluteString
-        authModeRaw = AppConfig.Mode.dev.rawValue
-        storedUserId = userId
-        storedOrgId = orgId
-        connect(url: edgeURL, mode: .dev, userId: userId, orgId: orgId,
-                tokens: nil, devBearer: devBearer(userId: userId, orgId: orgId))
+    static var deviceId: String {
+        if let id = UserDefaults.standard.string(forKey: "deviceId") { return id }
+        let id = "ios-" + UUID().uuidString.lowercased().prefix(8)
+        UserDefaults.standard.set(id, forKey: "deviceId")
+        return id
     }
 
-    func enterDemoMode() {
-        demo = DemoDataset.standard()
-        phase = .ready
+    /// WorkOS code → tokens → org (the first, or the only one) → client.
+    func signIn(code: String, chooseOrg: @escaping ([AuthOrg]) async -> AuthOrg?) async throws {
+        let edge = Self.edgeURL
+        let exchange = try await authExchangeCode(edgeUrl: edge, code: code)
+        let orgs = try await authListOrgs(edgeUrl: edge, accessToken: exchange.tokens.accessToken)
+        guard !orgs.isEmpty else { throw CoreError.Auth(message: "This account isn't in an organization yet.") }
+        guard let org = orgs.count == 1 ? orgs[0] : await chooseOrg(orgs) else { return }
+        let tokens = try await authRefresh(edgeUrl: edge, refreshToken: exchange.tokens.refreshToken, organizationId: org.organizationId)
+        let user = exchange.user
+        let name = [user.firstName, user.lastName].compactMap { $0?.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: " ")
+        AccountProfile(name: name.nonEmpty, email: user.email, orgName: org.name).save()
+        let started = await MainActor.run { start(.workOs(userId: exchange.user.id, orgId: org.organizationId, tokens: tokens)) }
+        guard started else { throw CoreError.Auth(message: "Couldn't open your workspace. Try signing in again.") }
+        await MainActor.run { onSignedIn?() }
     }
 
+    /// The user signing out: this device forgets the account's local docs.
     func signOut() {
-        workspace?.stop()
-        workspace = nil
-        sessionStores.values.forEach { $0.stop() }
-        sessionStores.removeAll()
-        config = nil
-        demo = nil
-        Keychain.delete(key: "accessToken")
-        Keychain.delete(key: "refreshToken")
-        DocDisk.wipeAll()  // local doc state belongs to the signed-in identity
-        storedUserId = ""
-        storedOrgId = ""
-        phase = .signedOut
+        forgetOnSignOut = true
+        onSignOut?()
     }
 
-    private func devBearer(userId: String, orgId: String) -> String {
-        orgId.isEmpty ? userId : "\(userId)@\(orgId)"
+    /// Set only by a sign-out the user asked for. An expired session keeps its
+    /// store (the outbox may hold unsent messages); the `.owner` marker still
+    /// keeps a different account out of it.
+    private var forgetOnSignOut = false
+
+    func signOutLocally() {
+        client?.shutdown()
+        client = nil
+        Credentials.clearStored()
+        AccountProfile.clear()
+        clock?.invalidate()
+        if forgetOnSignOut { try? FileManager.default.removeItem(at: Self.coreDir) }
+        forgetOnSignOut = false
+        // Nothing of the account stays in memory.
+        frontPage = FrontPage()
+        archived = []
+        rows = [:]
+        rawProjects = []
+        lastHosts = []
+        connectivity = nil
+        live = LiveCounts()
+        workspaceRevision = 0
+        lastDraft = NewSessionDraft()
+        newSessionText = ""
+        newSessionImages = []
     }
 
-    private func connect(url: URL, mode: AppConfig.Mode, userId: String, orgId: String,
-                         tokens: AuthTokens?, devBearer: String?) {
-        let config = AppConfig(edgeURL: url, mode: mode, userId: userId, orgId: orgId,
-                               deviceId: deviceId, deviceName: deviceName,
-                               tokens: tokens, devBearer: devBearer)
-        self.config = config
-        let store = WorkspaceStore(config: config)
-        workspace = store
-        store.start()
-        phase = .ready
+    func didEnterBackground() { client?.onBackground() }
+    func willEnterForeground() {
+        client?.onForeground()
+        refreshWorkspace()
     }
 
-    // MARK: Unified data accessors (demo or live — one path for views)
-
-    var spaces: [Space] { demo?.spaces ?? workspace?.spaces ?? [] }
-
-    var connected: Bool { demo != nil || workspace?.connected == true }
-
-    var overviewChats: [Chat] {
-        if let demo {
-            let liveIds = Set(demo.spaces.map(\.id))
-            let live = demo.chats.filter { !$0.archived && $0.spaceId.map(liveIds.contains) == true }
-            return sortActive(live)
+    /// Pull to refresh: redial the registry and rooms and re-probe health (the
+    /// same resync as returning to the foreground), then report back once the
+    /// workspace has updated — at least `minimum` so the spinner doesn't
+    /// flicker, at most `maximum` if nothing changes.
+    func refresh(minimum: TimeInterval = 0.6, maximum: TimeInterval = 3, completion: @escaping () -> Void) {
+        let started = Date()
+        var finished = false
+        var token: AnyObject?
+        let finish = {
+            guard !finished else { return }
+            finished = true
+            token = nil
+            let wait = max(0, minimum - Date().timeIntervalSince(started))
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: completion)
         }
-        return workspace?.overviewChats ?? []
-    }
-
-    func chats(in spaceId: String) -> [Chat] {
-        if let demo {
-            return sortActive(demo.chats.filter { !$0.archived && $0.spaceId == spaceId })
+        // A reconnecting/offline blip from the redial isn't the resync landing.
+        token = observe { [weak self] in
+            if let state = self?.connectivity?.state, state == .reconnecting || state == .offline { return }
+            finish()
         }
-        return workspace?.chats(in: spaceId) ?? []
-    }
-
-    func chat(id: String) -> Chat? {
-        (demo?.chats ?? workspace?.chats)?.first { $0.id == id }
-    }
-
-    /// state.rs `space_for_chat` — nil for a dangling/missing space_id.
-    func space(for chat: Chat) -> Space? {
-        guard let spaceId = chat.spaceId else { return nil }
-        return spaces.first { $0.id == spaceId }
-    }
-
-    func indicator(for chat: Chat) -> ChatIndicator {
-        if let demo {
-            return chatIndicator(chat: chat, live: effectiveStatus(demo.sessions[chat.id], now: nowMs()))
+        client?.onForeground()
+        refreshWorkspace()
+        DispatchQueue.main.asyncAfter(deadline: .now() + maximum) {
+            finish()
+            _ = token
         }
-        return workspace?.indicator(for: chat) ?? .idle
     }
 
-    func spaceIndicator(_ spaceId: String) -> ChatIndicator? {
-        chats(in: spaceId).map { indicator(for: $0) }.min { $0.rawValue < $1.rawValue }
+    // MARK: Observation
+
+    @discardableResult
+    func observe(_ handler: @escaping () -> Void) -> AnyObject {
+        let id = UUID()
+        observers[id] = handler
+        return Token { [weak self] in self?.observers[id] = nil }
     }
 
-    func deviceName(_ deviceId: String) -> String {
-        (demo?.devices ?? workspace?.devices)?.first { $0.id == deviceId }?.name ?? deviceId
+    func observeSession(_ chatId: String, _ handler: @escaping () -> Void) -> AnyObject {
+        let id = UUID()
+        sessionObservers[chatId, default: [:]][id] = handler
+        return Token { [weak self] in self?.sessionObservers[chatId]?[id] = nil }
     }
 
-    func deviceOnline(_ deviceId: String) -> Bool {
-        if let demo {
-            guard let seen = demo.devices.first(where: { $0.id == deviceId })?.lastSeenAt else { return false }
-            return nowMs() - seen < presenceFreshMs
+    fileprivate final class Token {
+        let cancel: () -> Void
+        init(cancel: @escaping () -> Void) { self.cancel = cancel }
+        deinit { cancel() }
+    }
+
+    fileprivate func handle(_ event: ClientEvent) {
+        switch event {
+        case .workspaceChanged:
+            scheduleRefresh()
+        case let .sessionChanged(chatId, _), let .composerChanged(chatId, _):
+            sessionObservers[chatId]?.values.forEach { $0() }
+        case let .connectivityChanged(c):
+            connectivity = c
+            observers.values.forEach { $0() }
+        case let .authRefreshed(tokens):
+            Credentials.updateTokens(tokens)
+        case .authExpired:
+            onSignOut?()
         }
-        return workspace?.deviceOnline(deviceId) ?? false
     }
 
-    /// Live harness catalog from the space's owning device (Settings → Agents
-    /// gates which agents a device offers); static pair when unreachable.
-    func listHarnesses(space: Space) async -> [HarnessInfo] {
-        if demo != nil {
-            try? await Task.sleep(nanoseconds: 100_000_000)
-            return HarnessCatalog.harnesses
+    /// Coalesce bursts of registry frames into one rebuild per runloop turn.
+    private func scheduleRefresh() {
+        guard !refreshScheduled else { return }
+        refreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            self?.refreshScheduled = false
+            self?.refreshWorkspace()
         }
-        if let live = await workspace?.listHarnesses(deviceId: space.deviceId),
-           !live.isEmpty {
-            return live
-        }
-        return HarnessCatalog.harnesses
     }
 
-    /// Live model catalog from the space's owning device (the desktop's
-    /// "catalog source = the device that runs the session" rule); static
-    /// fallback when the device is unreachable.
-    func listModels(space: Space, harness: String) async -> [ModelInfo] {
-        if demo != nil {
-            try? await Task.sleep(nanoseconds: 100_000_000)
-            return HarnessCatalog.models(for: harness)
+    private func refreshWorkspace() {
+        guard let client else { return }
+        let ws = client.workspace()
+        workspaceRevision = ws.revision
+        var all: [String: SessionRow] = [:]
+        func vm(_ r: SessionRow) -> SessionRowVM {
+            all[r.id] = r
+            return Self.vm(r)
         }
-        if let live = await workspace?.listModels(deviceId: space.deviceId, harness: harness),
-           !live.isEmpty {
-            return live
+        var page = FrontPage()
+        let pinned = ws.front.pinned.map(vm)
+        if !pinned.isEmpty {
+            page.folders.append(FolderRowVM(id: "pinned", name: "Pinned", count: pinned.count, symbol: "pin"))
         }
-        return HarnessCatalog.models(for: harness)
+        page.sectionSessions["pinned"] = pinned
+        for s in ws.front.sections {
+            let list = s.sessions.map(vm)
+            page.folders.append(FolderRowVM(id: s.id, name: s.name, count: list.count, symbol: "folder"))
+            page.sectionSessions[s.id] = list
+        }
+        page.sessions = ws.front.recent.map(vm)
+        rawProjects = ws.projects
+        // Sessions reachable only through their project still resolve by id.
+        for p in ws.projects {
+            for r in p.sessions where all[r.id] == nil { all[r.id] = r }
+        }
+        let archivedVMs = ws.archived.map(vm)
+        var counts = LiveCounts()
+        var seen = Set<String>()
+        for row in page.sessions + page.sectionSessions.values.flatMap({ $0 }) where seen.insert(row.id).inserted {
+            if row.status == .working { counts.working += 1 }
+            if row.status == .awaiting { counts.awaiting += 1 }
+        }
+        rows = all
+        // Devices coming and going (Settings, host pickers) count as changes.
+        let hosts = hostOptions
+        let changed = page != frontPage || archivedVMs != archived || counts != live || hosts != lastHosts
+        lastHosts = hosts
+        live = counts
+        frontPage = page
+        archived = archivedVMs
+        if changed { observers.values.forEach { $0() } }
     }
 
-    /// Refs of the space's repo (git spaces only).
-    func listRefs(space: Space) async -> [RepoRef]? {
-        if let demo {
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            return demo.listRefs(spacePath: space.path)
+    static func status(_ i: ChatIndicator) -> SessionRowVM.Status {
+        switch i {
+        case .working: .working
+        case .awaitingInput: .awaiting
+        case .errored: .errored
+        case .completed: .completed
+        case .idle: .idle
         }
-        return await workspace?.listRefs(deviceId: space.deviceId, repoPath: space.path)
     }
 
-    /// Draft-mode checkout switch: `git checkout` in the SPACE's folder.
-    /// Returns an error message, or nil on success.
-    func switchSpaceRef(space: Space, refName: String) async -> String? {
-        if let demo {
-            try? await Task.sleep(nanoseconds: 200_000_000)
-            demo.switchRef(path: space.path, refName: refName)
-            return nil
-        }
-        guard let workspace else { return "Not connected" }
-        return await workspace.switchRef(deviceId: space.deviceId,
-                                         repoPath: space.path, refName: refName)
-    }
-
-    /// Mid-session ref switch (desktop switch_session_ref): retarget onto the
-    /// ref's existing worktree (row writes, no git), else checkout in the
-    /// session's own cwd on the host. Returns an error message or nil.
-    func switchSessionRef(chat: Chat, ref: RepoRef) async -> String? {
-        guard let cwd = chat.cwd else { return "Session has no working folder" }
-        if let worktree = ref.worktreePath {
-            if worktree == cwd { return nil }  // already here
-            if let demo {
-                if let ix = demo.chats.firstIndex(where: { $0.id == chat.id }) {
-                    demo.chats[ix].cwd = worktree
-                    demo.chats[ix].branch = ref.name
+    static func vm(_ r: SessionRow) -> SessionRowVM {
+        SessionRowVM(
+            id: r.id,
+            title: r.title,
+            projectName: r.project?.name ?? r.deviceName ?? "No project",
+            hasProject: r.project != nil,
+            // Project-less sessions tone like the desktop's "home" tile.
+            colorIndex: Int(r.project?.colorIndex ?? projectColorIndex(spacePath: "home")),
+            harness: r.harness,
+            branch: r.branch,
+            pr: r.pullRequest.map { pr in
+                switch pr.state {
+                case .open: .open
+                case .merged: .merged
+                case .closed: .closed
                 }
-                return nil
-            }
-            workspace?.setChatCheckout(chatId: chat.id, cwd: worktree, branch: ref.name)
-            return nil
-        }
-        if let demo {
-            try? await Task.sleep(nanoseconds: 200_000_000)
-            demo.switchRef(path: cwd, refName: ref.name)
-            if let ix = demo.chats.firstIndex(where: { $0.id == chat.id }) {
-                demo.chats[ix].branch = ref.name
-            }
-            return nil
-        }
-        guard let workspace else { return "Not connected" }
-        let error = await workspace.switchRef(deviceId: chat.deviceId,
-                                              repoPath: cwd, refName: ref.name)
-        if error == nil {
-            // The host's HEAD watcher reconciles chat.branch eventually;
-            // stamp it optimistically so the UI answers immediately.
-            workspace.setChatCheckout(chatId: chat.id, cwd: cwd, branch: ref.name)
-        }
-        return error
+            },
+            prNumber: r.pullRequest?.number,
+            status: status(r.indicator),
+            timeLabel: r.timeLabel,
+            unseen: r.unseen,
+            pinned: r.pinned,
+            sendFailed: r.sendState == .failed
+        )
     }
 
-    /// CreateWorktree off the base ref; returns the new worktree's path.
-    func createWorktree(space: Space, base: String) async -> String? {
-        if let demo {
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            return demo.createWorktree(spacePath: space.path, base: base)
-        }
-        return await workspace?.createWorktree(deviceId: space.deviceId,
-                                               repoPath: space.path, branch: base)
+    func session(_ id: String) -> SessionRowVM? {
+        rows[id].map(Self.vm) ?? client?.sessionRow(chatId: id).map(Self.vm)
     }
 
-    @discardableResult
-    func createChat(space: Space, config chatConfig: ChatConfig,
-                    branch: String? = nil, cwd: String? = nil) -> String? {
-        if let demo {
-            let id = "chat-\(UUID().uuidString.lowercased().prefix(8))"
-            demo.chats.append(Chat(id: id, deviceId: space.deviceId, title: nil, archived: false,
-                                   cwd: cwd ?? space.path, branch: branch, checkoutId: nil,
-                                   config: chatConfig, lastMessagePreview: nil, lastMessageAt: nil,
-                                   createdAt: nowMs(), spaceId: space.id, lastSeenAt: nowMs()))
-            return id
-        }
-        return workspace?.createChat(space: space, config: chatConfig, branch: branch, cwd: cwd)
+    func row(_ id: String) -> SessionRow? {
+        rows[id] ?? client?.sessionRow(chatId: id)
     }
 
-    /// Browse folders on a remote device (the desktop add-space palette's data
-    /// path). Demo mode serves a canned tree; live mode asks the device over
-    /// the relay.
+    func sessions(inFolder id: String) -> [SessionRowVM] {
+        id == "archived" ? archived : frontPage.sectionSessions[id] ?? []
+    }
+
+    func search(_ query: String) -> [SessionRowVM] {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        guard let client, !q.isEmpty else { return frontPage.sessions }
+        return client.search(query: q, limit: 60).map { Self.vm($0.session) }
+    }
+
+
+    // MARK: Writes
+
+    private func attempt(_ what: String, _ body: () throws -> Void) {
+        do { try body() } catch { NSLog("\(what) failed: \(error)") }
+    }
+
+    func setPinned(_ id: String, _ pinned: Bool) {
+        attempt("pin") { pinned ? try client?.pinSession(chatId: id) : try client?.unpinSession(chatId: id) }
+    }
+
+    func archive(_ id: String) {
+        attempt("archive") { try client?.archiveSession(chatId: id) }
+        let window = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
+        Toast.show("Archived", action: "Undo", in: window) { [weak self] in self?.unarchive(id) }
+    }
+    func unarchive(_ id: String) { attempt("unarchive") { try client?.unarchiveSession(chatId: id) } }
+    func move(_ id: String, toSection section: String?) { attempt("assign") { try client?.assignSection(chatId: id, sectionId: section) } }
+    func movePin(_ id: String, after: String?, before: String?) {
+        attempt("move pin") { try client?.movePin(chatId: id, after: after, before: before) }
+    }
+    func renameSection(_ id: String, _ name: String) { attempt("rename section") { try client?.renameSection(sectionId: id, name: name) } }
+    func deleteSection(_ id: String) { attempt("delete section") { try client?.deleteSection(sectionId: id) } }
+    func createSection(_ name: String) { attempt("section") { _ = try client?.createSection(name: name) } }
+    func rename(_ id: String, _ title: String) { attempt("rename") { try client?.renameSession(chatId: id, title: title) } }
+    func markSeen(_ id: String) { attempt("seen") { try client?.markSeen(chatId: id) } }
+
+    // MARK: Sessions
+
+    func sessionSource(_ chatId: String) -> SessionSource {
+        guard let client, let handle = try? client.openSession(chatId: chatId) else {
+            return FixtureSessionSource(title: "Unavailable", subtitle: "")
+        }
+        return CoreSessionSource(app: self, client: client, handle: handle, chatId: chatId)
+    }
+
+    // MARK: New session
+
+    /// Who's signed in, by name (never the WorkOS user / org ids).
+    var accountName: String {
+        if isDemo { return "Demo" }
+        guard client != nil else { return "Signed out" }
+        let p = AccountProfile.load()
+        return p.name ?? p.email ?? "Signed in"
+    }
+
+    var accountDetail: String {
+        if isDemo { return "Offline demo workspace" }
+        let p = AccountProfile.load()
+        return [p.name != nil ? p.email : nil, p.orgName].compactMap { $0 }.joined(separator: " · ").nonEmpty ?? "Zeron account"
+    }
+
+    /// Logins from before profiles were saved: recover the org name (the
+    /// user's name comes back at the next sign-in).
+    private func backfillProfile() {
+        guard case let .workOs(_, orgId, tokens)? = Credentials.stored(), AccountProfile.load().orgName == nil else { return }
+        let edge = Self.edgeURL
+        Task { @MainActor [weak self] in
+            guard let orgs = try? await authListOrgs(edgeUrl: edge, accessToken: tokens.accessToken),
+                  let org = orgs.first(where: { $0.organizationId == orgId })
+            else { return }
+            var p = AccountProfile.load()
+            p.orgName = org.name
+            p.save()
+            self?.observers.values.forEach { $0() }
+        }
+    }
+
+    var projectOptions: [ProjectOption] {
+        rawProjects.map { ProjectOption(id: $0.id, name: $0.name, device: $0.deviceId, deviceName: $0.deviceName ?? deviceName($0.deviceId), online: $0.deviceOnline, git: $0.gitDetected, colorIndex: Int($0.colorIndex)) }
+    }
+
+    var hostOptions: [HostOption] {
+        (client?.executionDevices() ?? []).map { HostOption(id: $0.id, name: $0.name, online: $0.online) }
+    }
+
+    /// A device's name; never its id.
+    func deviceName(_ id: String) -> String {
+        client?.devices().first { $0.id == id }?.name ?? "Unknown device"
+    }
+
+    func models(for deviceId: String) async -> [ModelChoice] {
+        guard let client else { return [] }
+        let harnesses = (try? await client.listHarnesses(deviceId: deviceId)) ?? fallbackHarnesses()
+        var out: [ModelChoice] = []
+        for h in harnesses where h.offered {
+            let models = (try? await client.listModels(deviceId: deviceId, harness: h.id)) ?? fallbackModels(harness: h.id)
+            out += models.map { ModelChoice(harness: h.id, harnessLabel: h.label, id: $0.id, label: $0.label, efforts: $0.reasoningLevels) }
+        }
+        return out
+    }
+
     func listFolders(deviceId: String, path: String?) async -> FolderListing? {
-        if let demo {
-            try? await Task.sleep(nanoseconds: 120_000_000)  // feel like a network hop
-            let target = path ?? demo.homePath(deviceId: deviceId)
-            return demo.listFolders(deviceId: deviceId, path: target)
-        }
-        return await workspace?.listFolders(deviceId: deviceId, path: path)
+        try? await client?.listFolders(deviceId: deviceId, path: path)
     }
 
-    @discardableResult
-    func createSpace(deviceId: String, path: String, gitDetected: Bool = false) async -> String? {
-        if let demo {
-            if let existing = demo.spaces.first(where: { $0.deviceId == deviceId && $0.path == path }) {
-                return existing.id
-            }
-            let id = "space-\(UUID().uuidString.lowercased().prefix(8))"
-            demo.spaces.append(Space(id: id, deviceId: deviceId, path: path, name: nil,
-                                     gitDetected: gitDetected, gitCheckedAt: nil, checkoutId: nil,
-                                     createdAt: nowMs()))
+    @MainActor
+    func createProject(deviceId: String, path: String, gitDetected: Bool) async -> String? {
+        guard let client else { return nil }
+        do {
+            let id = try await client.createProject(deviceId: deviceId, path: path, gitDetected: gitDetected)
+            refreshWorkspace()
             return id
+        } catch {
+            NSLog("create project failed: \(error)")
+            return nil
         }
-        return await workspace?.createSpace(deviceId: deviceId, path: path, gitDetected: gitDetected)
     }
 
-    /// Archived chats under the same scope as the list above the shelf.
-    func archivedChats(in spaceId: String? = nil) -> [Chat] {
-        if let demo {
-            return sortActive(demo.chats.filter {
-                $0.archived && (spaceId == nil || $0.spaceId == spaceId)
-            })
-        }
-        return workspace?.archivedChats(in: spaceId) ?? []
+    func searchFiles(deviceId: String, spaceId: String, query: String) async -> [FileMatch] {
+        guard let client else { return [] }
+        return (try? await client.searchFiles(deviceId: deviceId, chatId: nil, spaceId: spaceId, query: query)) ?? []
     }
 
-    func archive(chatId: String) { setArchived(chatId: chatId, archived: true) }
-    func unarchive(chatId: String) { setArchived(chatId: chatId, archived: false) }
+    func refs(projectId: String) async -> [String] {
+        guard let client, let p = rawProjects.first(where: { $0.id == projectId }) else { return [] }
+        let refs = (try? await client.listRefs(deviceId: p.deviceId, repoPath: p.path)) ?? []
+        return refs.sorted { $0.current && !$1.current }.map(\.name)
+    }
 
-    private func setArchived(chatId: String, archived: Bool) {
-        if let demo {
-            if let ix = demo.chats.firstIndex(where: { $0.id == chatId }) {
-                demo.chats[ix].archived = archived
-            }
+    /// Create the chat, open it, and send the first message.
+    func createSession(draft: NewSessionDraft, text: String, images: [StagedImage]) -> String? {
+        guard let client else { return nil }
+        let target: SessionTarget
+        if let p = draft.projectId {
+            target = .project(spaceId: p)
+        } else if let h = draft.hostId {
+            target = .projectless(deviceId: h)
+        } else {
+            return nil
+        }
+        let config = ChatConfig(harness: draft.harness, model: draft.model, reasoning: draft.effort, modelOptions: [:], sandbox: .workspaceWrite)
+        do {
+            let chatId = try client.createSession(newSession: NewSession(target: target, config: config, branch: draft.worktree ? nil : draft.branch, cwd: nil, title: nil))
+            let handle = try client.openSession(chatId: chatId)
+            let project = rawProjects.first { $0.id == draft.projectId }
+            let worktree = draft.worktree ? project.map { WorktreeSpec(repoPath: $0.path, base: draft.branch ?? "HEAD", spaceId: $0.id) } : nil
+            _ = try handle.send(request: SendRequest(text: text, attachments: images.map(\.outgoing), worktree: worktree, busy: .queue))
+            refreshWorkspace()
+            return chatId
+        } catch {
+            NSLog("create session failed: \(error)")
+            return nil
+        }
+    }
+}
+
+extension StagedImage {
+    var outgoing: OutgoingAttachment { OutgoingAttachment(name: name, mimeType: "image/jpeg", data: data) }
+}
+
+/// Core events arrive on Rust runtime threads; hop to main.
+private final class ListenerBridge: ClientListener, @unchecked Sendable {
+    weak var app: AppModel?
+
+    init(app: AppModel) { self.app = app }
+
+    func onEvent(event: ClientEvent) {
+        DispatchQueue.main.async { [weak self] in self?.app?.handle(event) }
+    }
+}
+
+// MARK: - Credential persistence (Keychain)
+
+extension Credentials {
+    var isDemo: Bool {
+        if case .demo = self { return true }
+        return false
+    }
+
+    private static let service = "sh.zeron.ios"
+    private static let account = "credentials"
+
+    static func stored() -> Credentials? {
+        guard let data = Keychain.load(service: service, account: account),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String]
+        else { return nil }
+        switch dict["kind"] {
+        case "workos":
+            guard let u = dict["userId"], let o = dict["orgId"], let a = dict["access"], let r = dict["refresh"] else { return nil }
+            return .workOs(userId: u, orgId: o, tokens: AuthTokens(accessToken: a, refreshToken: r))
+        case "dev":
+            guard let u = dict["userId"], let o = dict["orgId"] else { return nil }
+            return .dev(userId: u, orgId: o)
+        default:
+            return nil
+        }
+    }
+
+    static func store(_ c: Credentials) {
+        var dict: [String: String] = [:]
+        switch c {
+        case let .workOs(userId, orgId, tokens):
+            dict = ["kind": "workos", "userId": userId, "orgId": orgId, "access": tokens.accessToken, "refresh": tokens.refreshToken]
+        case let .dev(userId, orgId):
+            dict = ["kind": "dev", "userId": userId, "orgId": orgId]
+        case .demo:
             return
         }
-        workspace?.setArchived(chatId: chatId, archived: archived)
-    }
-
-    func setChatConfig(chatId: String, config: ChatConfig) {
-        if let demo {
-            if let ix = demo.chats.firstIndex(where: { $0.id == chatId }) {
-                demo.chats[ix].config = config
-            }
-            return
-        }
-        workspace?.setChatConfig(chatId: chatId, config: config)
-    }
-
-    func markSeen(chatId: String) {
-        if let demo {
-            if let ix = demo.chats.firstIndex(where: { $0.id == chatId }) {
-                demo.chats[ix].lastSeenAt = nowMs()
-            }
-            return
-        }
-        workspace?.markSeen(chatId: chatId)
-    }
-
-    /// Persist every open doc now (app backgrounding).
-    func flushDocs() {
-        workspace?.flushToDisk()
-        sessionStores.values.forEach { $0.flushToDisk() }
-    }
-
-    /// Foreground hook: kick every room NOW (see ChatRoomClient.kick) — after
-    /// a suspension the workspace room in particular stayed dead while chat
-    /// views reconnected on open, freezing sidebar rows and Working
-    /// indicators against perfectly live transcripts (2026-08-04).
-    func foregrounded() {
-        workspace?.kickRoom()
-        // Deliver any roomGen flips that landed while the store had no open
-        // view, then kick every room.
-        if let workspace {
-            for chat in workspace.chats {
-                sessionStores[chat.id]?.updateRoomGen(chat.roomGen)
-            }
-        }
-        sessionStores.values.forEach { $0.kickRoom() }
-    }
-
-    /// Diagnostics access (live e2e probe).
-    var diagnosticsConfig: AppConfig? { config }
-
-    // MARK: Session stores
-
-    func sessionStore(for chat: Chat) -> SessionStore? {
-        if let demo { return demo.sessionStore(for: chat.id) }
-        guard let config else { return nil }
-        if let existing = sessionStores[chat.id] {
-            existing.hostDeviceId = chat.deviceId
-            // The registry flip to chat2 can land while the store is open —
-            // views re-derive `chat` from the registry on every change, so
-            // this accessor is the flip's delivery path.
-            existing.updateRoomGen(chat.roomGen)
-            return existing
-        }
-        let store = SessionStore(chatId: chat.id, config: config)
-        store.hostDeviceId = chat.deviceId
-        sessionStores[chat.id] = store
-        store.start()
-        store.updateRoomGen(chat.roomGen)
-        return store
-    }
-
-    func releaseSessionStore(chatId: String) {
-        // Preloaded stores stay warm — nothing to evict on navigation.
-    }
-
-    /// Warm every non-archived session: stores hydrate from disk instantly
-    /// and keep their rooms syncing, so opening a session never shows a
-    /// loading state.
-    func preloadSessions() {
-        for chat in overviewChats {
-            _ = sessionStore(for: chat)
+        if let data = try? JSONSerialization.data(withJSONObject: dict) {
+            Keychain.save(data, service: service, account: account)
         }
     }
+
+    static func updateTokens(_ tokens: AuthTokens) {
+        guard case let .workOs(userId, orgId, _) = stored() else { return }
+        store(.workOs(userId: userId, orgId: orgId, tokens: tokens))
+    }
+
+    static func clearStored() {
+        Keychain.delete(service: service, account: account)
+    }
+}
+
+enum Keychain {
+    static func save(_ data: Data, service: String, account: String) {
+        delete(service: service, account: account)
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        SecItemAdd(q as CFDictionary, nil)
+    }
+
+    static func load(service: String, account: String) -> Data? {
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var out: AnyObject?
+        return SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess ? out as? Data : nil
+    }
+
+    static func delete(service: String, account: String) {
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(q as CFDictionary)
+    }
+}
+
+/// Display identity of the signed-in account (Keychain, next to the
+/// credentials): the client itself only knows ids.
+struct AccountProfile: Codable {
+    var name: String?
+    var email: String?
+    var orgName: String?
+
+    private static let service = "sh.zeron.ios"
+    private static let account = "profile"
+
+    static func load() -> AccountProfile {
+        Keychain.load(service: service, account: account).flatMap { try? JSONDecoder().decode(AccountProfile.self, from: $0) } ?? AccountProfile()
+    }
+
+    func save() {
+        if let data = try? JSONEncoder().encode(self) { Keychain.save(data, service: Self.service, account: Self.account) }
+    }
+
+    static func clear() {
+        Keychain.delete(service: service, account: account)
+    }
+}
+
+extension String {
+    var nonEmpty: String? { isEmpty ? nil : self }
 }

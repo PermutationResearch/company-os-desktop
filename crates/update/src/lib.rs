@@ -20,7 +20,14 @@
 //!   natively.
 //! - **MacApp** (running out of an app bundle): download the app tarball, swap the
 //!   bundle directory, relaunch. Driven by the UI.
-//! - **Unmanaged** (source builds, hand-copied binaries): report only.
+//! - **WindowsPortable** (the Windows installer or portable zip — both carry
+//!   `zeron-update.json`): swap the executable in place. Driven by the UI.
+//! - **Unmanaged** (source builds, hand-copied binaries): report only — the
+//!   UI's advisory strip links to [`RELEASES_PAGE`].
+//!
+//! Desktop installs download as soon as a release is seen and install either
+//! on "Restart to update" or when the app next quits, so an app nobody
+//! restarts deliberately still lands on the new version at its next launch.
 
 pub mod policy;
 pub mod release_log;
@@ -29,6 +36,8 @@ pub mod signing;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, bail};
 use futures::StreamExt as _;
@@ -46,6 +55,8 @@ pub use signing::{
     MANIFEST_SCHEMA_V2, PINNED_RELEASE_KEYS, PINNED_TEAM_ID, PinnedKey, SigningError,
     VerifiedManifest, key_id, verify_manifest,
 };
+#[cfg(windows)]
+pub mod windows;
 
 /// The version compiled into this binary (the workspace version).
 pub const fn current_version() -> &'static str {
@@ -66,7 +77,14 @@ const CHECK_RETRY: std::time::Duration = std::time::Duration::from_secs(30 * 60)
 const CHECK_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
 /// While an auto-apply is deferred behind active sessions, re-probe idleness
 /// this often.
-const IDLE_RECHECK: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+const IDLE_RECHECK: Duration = Duration::from_secs(5 * 60);
+/// A staged binary must answer `--version` within this window.
+const STAGED_VERSION_TIMEOUT: Duration = Duration::from_secs(30);
+/// Release metadata is tiny. Bound both its buffered size and total transfer
+/// time so a compromised or misconfigured public feed cannot hold a checker
+/// forever or make every local install buffer an unbounded response.
+const RELEASE_METADATA_MAX_BYTES: usize = 1024 * 1024;
+const RELEASE_METADATA_TIMEOUT: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------
 // Release metadata
@@ -114,19 +132,39 @@ pub struct FileMeta {
     pub size: Option<u64>,
 }
 
-/// Artifact-name platform pair — `uname`-style strings matching the packaging
-/// scripts: `linux-x86_64`, `linux-aarch64`, `macos-arm64`.
+/// Artifact-name platform pair matching the packaging scripts. Unsupported
+/// updater targets retain their real OS name rather than impersonating Linux.
 pub fn platform_key() -> (&'static str, &'static str) {
-    let os = if cfg!(target_os = "macos") {
-        "macos"
-    } else {
-        "linux"
-    };
+    let os = std::env::consts::OS;
     let arch = match (os, std::env::consts::ARCH) {
         ("macos", "aarch64") => "arm64",
         (_, arch) => arch,
     };
     (os, arch)
+}
+
+fn managed_updates_supported(os: &str) -> bool {
+    matches!(os, "linux" | "macos")
+}
+
+fn require_managed_update_platform() -> anyhow::Result<()> {
+    if !managed_updates_supported(std::env::consts::OS) {
+        bail!(
+            "managed updates are not supported on {}",
+            std::env::consts::OS
+        );
+    }
+    Ok(())
+}
+
+fn require_mac_app_update_platform() -> anyhow::Result<()> {
+    if std::env::consts::OS != "macos" {
+        bail!(
+            "macOS app updates are not supported on {}",
+            std::env::consts::OS
+        );
+    }
+    Ok(())
 }
 
 /// Company OS Desktop headless/CLI tarball (Linux CI builds).
@@ -141,20 +179,21 @@ pub fn mac_app_artifact(version: &str) -> String {
     format!("company-os-desktop-{version}-macos-{arch}-app.tar.gz")
 }
 
+fn parse_version(v: &str) -> Option<Vec<u64>> {
+    let nums: Vec<u64> = v
+        .trim()
+        .trim_start_matches('v')
+        .split('.')
+        .map(|p| p.parse().ok())
+        .collect::<Option<_>>()?;
+    (!nums.is_empty()).then_some(nums)
+}
+
 /// Strictly-newer dotted-numeric compare (`0.1.10` > `0.1.9` > `0.1`).
 /// Unparseable versions never count as newer — garbage metadata must not
 /// trigger an update loop.
 pub fn version_newer(latest: &str, current: &str) -> bool {
-    fn parts(v: &str) -> Option<Vec<u64>> {
-        let nums: Vec<u64> = v
-            .trim()
-            .trim_start_matches('v')
-            .split('.')
-            .map(|p| p.parse().ok())
-            .collect::<Option<_>>()?;
-        (!nums.is_empty()).then_some(nums)
-    }
-    match (parts(latest), parts(current)) {
+    match (parse_version(latest), parse_version(current)) {
         (Some(l), Some(c)) => l > c,
         _ => false,
     }
@@ -295,11 +334,133 @@ pub async fn fetch_latest(edge_url: &str) -> anyhow::Result<Manifest> {
         .manifest)
 }
 
+#[derive(Debug)]
+struct ReleaseMetadataResponse {
+    status: reqwest::StatusCode,
+    body: Vec<u8>,
+}
+
+async fn fetch_release_metadata(
+    client: &reqwest::Client,
+    url: &str,
+) -> anyhow::Result<ReleaseMetadataResponse> {
+    fetch_release_metadata_with_limits(
+        client,
+        url,
+        RELEASE_METADATA_TIMEOUT,
+        RELEASE_METADATA_MAX_BYTES,
+    )
+    .await
+}
+
+async fn fetch_release_metadata_with_limits(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+    max_bytes: usize,
+) -> anyhow::Result<ReleaseMetadataResponse> {
+    let request = async {
+        let response = client
+            .get(url)
+            // Intermediaries must revalidate: the edge already bounds its own
+            // cache to a minute, and a proxy holding an old manifest for
+            // longer is exactly the "prompt appears late" failure.
+            .header(reqwest::header::CACHE_CONTROL, "no-cache")
+            .send()
+            .await
+            .with_context(|| format!("fetching {url}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Ok(ReleaseMetadataResponse {
+                status,
+                body: Vec::new(),
+            });
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > max_bytes as u64)
+        {
+            bail!("release metadata exceeds {max_bytes} bytes");
+        }
+        let mut body = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.context("reading release metadata")?;
+            anyhow::ensure!(
+                body.len().saturating_add(chunk.len()) <= max_bytes,
+                "release metadata exceeds {max_bytes} bytes"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        Ok(ReleaseMetadataResponse { status, body })
+    };
+    tokio::time::timeout(timeout, request)
+        .await
+        .with_context(|| format!("fetching {url} exceeded the metadata deadline"))?
+}
+
 fn http_client() -> anyhow::Result<reqwest::Client> {
+    http_client_with_timeouts(Duration::from_secs(15), Duration::from_secs(30))
+}
+
+fn http_client_with_timeouts(connect: Duration, read: Duration) -> anyhow::Result<reqwest::Client> {
     reqwest::Client::builder()
+        .connect_timeout(connect)
+        // Inactivity timeout, not a total download cap: slow progressing
+        // updates remain viable on constrained links.
+        .read_timeout(read)
         .user_agent(concat!("company-os-desktop/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many update redirects");
+            }
+            if attempt.previous().iter().any(|url| url.scheme() == "https")
+                && attempt.url().scheme() != "https"
+            {
+                return attempt.error("update redirect would downgrade HTTPS");
+            }
+            attempt.follow()
+        }))
         .build()
         .context("building http client")
+}
+
+fn validate_release_override(value: &str) -> anyhow::Result<String> {
+    let url = reqwest::Url::parse(value.trim()).context("invalid update feed URL")?;
+    anyhow::ensure!(
+        url.scheme() == "https" && url.host_str().is_some(),
+        "update feed must use HTTPS"
+    );
+    anyhow::ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "update feed must be a base URL without credentials, query, or fragment"
+    );
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+/// The project's GitHub releases page — the advisory update strip opens this
+/// for unmanaged installs (source builds, hand-copied binaries), where no
+/// updater flow exists to drive.
+pub const RELEASES_PAGE: &str = "https://github.com/zeronsh/zeron/releases";
+
+/// The newest release's page — the download destination offered when this
+/// installation cannot replace itself.
+pub const LATEST_RELEASE_PAGE: &str = "https://github.com/zeronsh/zeron/releases/latest";
+
+fn release_base(edge_url: &str) -> anyhow::Result<String> {
+    if let Ok(url) = std::env::var("ZERON_RELEASES_URL")
+        && !url.trim().is_empty()
+    {
+        return validate_release_override(&url);
+    }
+    #[cfg(windows)]
+    if let Some(url) = windows::release_url()? {
+        return Ok(url.trim_end_matches('/').to_owned());
+    }
+    Ok(format!("{}/releases", edge_url.trim_end_matches('/')))
 }
 
 // ---------------------------------------------------------------------------
@@ -313,8 +474,166 @@ pub enum InstallKind {
     Managed { app_root: PathBuf },
     /// Running out of a macOS `.app` bundle.
     MacApp { bundle: PathBuf },
+    /// Windows installer or portable package with an explicit update-feed
+    /// configuration.
+    #[cfg(windows)]
+    WindowsPortable { directory: PathBuf },
     /// Source build or hand-copied binary — updates are report-only.
     Unmanaged,
+}
+
+/// Why an installation that normally updates itself cannot right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateBlocker {
+    /// macOS App Translocation ran the app from a randomized read-only path
+    /// (launched from Downloads or a disk image without being moved first).
+    Translocated,
+    /// Running straight from the mounted disk image.
+    DiskImage,
+    /// The directory holding the installation is not writable by this user.
+    NotWritable(PathBuf),
+}
+
+impl std::fmt::Display for UpdateBlocker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Translocated | Self::DiskImage => f.write_str(
+                "Zeron is running from a temporary, read-only location. Move Zeron to your \
+                 Applications folder and reopen it to turn on updates.",
+            ),
+            Self::NotWritable(dir) => write!(
+                f,
+                "Zeron doesn't have permission to replace itself in {}.",
+                dir.display()
+            ),
+        }
+    }
+}
+
+impl InstallKind {
+    /// Whether the desktop app downloads and installs updates itself.
+    pub fn supports_desktop_update(&self) -> bool {
+        match self {
+            Self::MacApp { .. } => true,
+            // The desktop path relaunches a GUI binary; on Linux that binary
+            // is the managed install itself.
+            Self::Managed { .. } => cfg!(target_os = "linux"),
+            #[cfg(windows)]
+            Self::WindowsPortable { .. } => true,
+            Self::Unmanaged => false,
+        }
+    }
+
+    /// Why this installation cannot replace itself, when it can't. Checked
+    /// before downloading so the UI can explain the fix instead of failing
+    /// after a wasted download with a raw rename error.
+    pub fn desktop_update_blocker(&self) -> Option<UpdateBlocker> {
+        match self {
+            Self::MacApp { bundle } => mac_bundle_blocker(bundle, dir_writable),
+            Self::Managed { app_root } => {
+                (!dir_writable(app_root)).then(|| UpdateBlocker::NotWritable(app_root.clone()))
+            }
+            #[cfg(windows)]
+            Self::WindowsPortable { directory } => {
+                (!dir_writable(directory)).then(|| UpdateBlocker::NotWritable(directory.clone()))
+            }
+            Self::Unmanaged => None,
+        }
+    }
+
+    pub async fn stage_desktop(
+        &self,
+        edge_url: &str,
+        manifest: &Manifest,
+        data_dir: &Path,
+    ) -> anyhow::Result<PathBuf> {
+        match self {
+            Self::MacApp { .. } => stage_mac_app(edge_url, manifest, data_dir).await,
+            Self::Managed { app_root } if self.supports_desktop_update() => {
+                stage_headless(edge_url, manifest, app_root).await
+            }
+            #[cfg(windows)]
+            Self::WindowsPortable { directory } => {
+                windows::stage(edge_url, manifest, directory).await
+            }
+            _ => bail!("this installation does not support desktop updates"),
+        }
+    }
+
+    /// Install a staged update. With `relaunch`, the new version starts once
+    /// this process exits ("Restart to update"); without it the update takes
+    /// effect at the next launch ("install on quit"). Either way the caller
+    /// must quit after this succeeds.
+    pub fn apply_desktop(&self, staged: &Path, relaunch: bool) -> anyhow::Result<()> {
+        match self {
+            Self::MacApp { bundle } => {
+                apply_mac_app(staged, bundle)?;
+                // The swap copied the staged bundle; the cache is spent.
+                if let Some(version_dir) = staged.parent() {
+                    let _ = std::fs::remove_dir_all(version_dir);
+                }
+                if relaunch {
+                    relaunch_after_exit(Path::new("/usr/bin/open"), bundle);
+                }
+                Ok(())
+            }
+            Self::Managed { app_root } if self.supports_desktop_update() => {
+                let version = staged
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .context("staged install has no version directory")?;
+                apply_headless(app_root, version)?;
+                if relaunch {
+                    let binary = app_root.join("current").join("zeron");
+                    relaunch_after_exit(&binary, Path::new(""));
+                }
+                Ok(())
+            }
+            #[cfg(windows)]
+            Self::WindowsPortable { directory } => windows::apply(staged, directory, relaunch),
+            _ => bail!("this installation does not support desktop updates"),
+        }
+    }
+}
+
+fn mac_bundle_blocker(bundle: &Path, writable: impl Fn(&Path) -> bool) -> Option<UpdateBlocker> {
+    if bundle
+        .components()
+        .any(|part| part.as_os_str() == "AppTranslocation")
+    {
+        return Some(UpdateBlocker::Translocated);
+    }
+    let parent = bundle.parent()?;
+    if writable(parent) {
+        return None;
+    }
+    if bundle.starts_with("/Volumes") {
+        return Some(UpdateBlocker::DiskImage);
+    }
+    Some(UpdateBlocker::NotWritable(parent.to_path_buf()))
+}
+
+/// Probe by creating (and removing) a file: permission bits alone miss
+/// read-only mounts, ACLs, and sandboxed locations.
+fn dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".zeron-write-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        // A leftover probe from a crashed run still proves writability.
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 pub fn detect_install() -> InstallKind {
@@ -326,6 +645,21 @@ pub fn detect_install() -> InstallKind {
 }
 
 fn detect_install_from(exe: &Path, home: Option<&Path>) -> InstallKind {
+    detect_install_from_for_os(exe, home, std::env::consts::OS)
+}
+
+fn detect_install_from_for_os(exe: &Path, home: Option<&Path>, os: &str) -> InstallKind {
+    #[cfg(windows)]
+    if os == "windows" && windows::is_managed(exe) {
+        return InstallKind::WindowsPortable {
+            directory: exe.parent().unwrap().to_owned(),
+        };
+    }
+    // Never interpret a coincidental Windows `%HOME%\.zeron\app` layout as
+    // the Unix symlink-managed installation.
+    if !managed_updates_supported(os) {
+        return InstallKind::Unmanaged;
+    }
     if let Some(home) = home {
         // `current_exe` resolves the `current` symlink to the versioned dir.
         let app_root = home.join(".company-os-desktop").join("app");
@@ -345,8 +679,6 @@ fn detect_install_from(exe: &Path, home: Option<&Path>) -> InstallKind {
     InstallKind::Unmanaged
 }
 
-/// `device_root` (§2): `COMPANY_OS_DESKTOP_DATA_DIR`, the legacy
-/// `ZERON_DATA_DIR`, else `~/.company-os-desktop`.
 pub fn default_data_dir() -> Option<PathBuf> {
     ["COMPANY_OS_DESKTOP_DATA_DIR", "ZERON_DATA_DIR"]
         .into_iter()
@@ -355,6 +687,36 @@ pub fn default_data_dir() -> Option<PathBuf> {
         .or_else(|| {
             std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".company-os-desktop"))
         })
+}
+
+/// The version currently installed on disk for `kind`, read without executing
+/// anything. A long-running process compares it with its own version to notice
+/// that something else (the desktop app, `zeron update`, a re-run installer)
+/// has already replaced its binary.
+pub fn installed_version(kind: &InstallKind) -> Option<String> {
+    let version = match kind {
+        InstallKind::Managed { app_root } => std::fs::read_link(app_root.join("current"))
+            .ok()?
+            .file_name()?
+            .to_str()?
+            .to_owned(),
+        InstallKind::MacApp { bundle } => bundle_short_version(
+            &std::fs::read_to_string(bundle.join("Contents/Info.plist")).ok()?,
+        )?,
+        _ => return None,
+    };
+    parse_version(&version).map(|_| version)
+}
+
+/// `CFBundleShortVersionString` from an XML property list (the packaging
+/// template; codesign leaves the format alone).
+fn bundle_short_version(plist: &str) -> Option<String> {
+    let after_key = plist
+        .split("<key>CFBundleShortVersionString</key>")
+        .nth(1)?;
+    let value = after_key.trim_start().strip_prefix("<string>")?;
+    let end = value.find("</string>")?;
+    Some(value[..end].trim().to_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -370,7 +732,7 @@ pub async fn download_release_file(
     file: &str,
     dest: &Path,
 ) -> anyhow::Result<()> {
-    let url = format!("{}/releases/{file}", edge_url.trim_end_matches('/'));
+    let url = format!("{}/{file}", release_base(edge_url)?);
     let meta = manifest.files.get(file);
     let expected = meta.and_then(|m| m.sha256.as_deref());
     let expected_size = meta.and_then(|m| m.size);
@@ -415,7 +777,7 @@ pub async fn download_release_file(
         hasher.update(&chunk);
         out.write_all(&chunk).await.context("writing download")?;
     }
-    out.flush().await.ok();
+    out.flush().await.context("flushing download")?;
     drop(out);
     if let Some(size) = expected_size
         && written != size
@@ -452,8 +814,32 @@ fn run(program: &str, args: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Run a freshly unpacked binary's `--version` before it can replace anything:
+/// proves the payload is complete, executable on this machine, and the release
+/// the manifest promised.
+async fn verify_staged_binary(binary: &Path, version: &str) -> anyhow::Result<()> {
+    let output = tokio::time::timeout(
+        STAGED_VERSION_TIMEOUT,
+        tokio::process::Command::new(binary)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("staged binary version check timed out")?
+    .with_context(|| format!("running {} --version", binary.display()))?;
+    let reported = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    anyhow::ensure!(
+        output.status.success() && reported == format!("zeron {version}"),
+        "staged binary reported {reported:?} (exit {}), expected \"zeron {version}\"",
+        output.status
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
-// Managed (symlink) installs — the daemon/VPS path
+// Managed (symlink) installs — the daemon/VPS path and Linux desktop
 // ---------------------------------------------------------------------------
 
 /// Download + unpack the headless tarball into `app_root/<ver>` (idempotent —
@@ -463,7 +849,13 @@ pub async fn stage_headless(
     manifest: &Manifest,
     app_root: &Path,
 ) -> anyhow::Result<PathBuf> {
+    // Reject unsupported targets before creating a stage or making a request.
+    require_managed_update_platform()?;
     let version = &manifest.version;
+    anyhow::ensure!(
+        parse_version(version).is_some(),
+        "invalid release version {version:?}"
+    );
     let dest = app_root.join(version);
     if dest.join("company-os-desktop").exists() {
         return Ok(dest);
@@ -492,6 +884,7 @@ pub async fn stage_headless(
         if !unpacked.join("company-os-desktop").is_file() {
             bail!("tarball {file} did not contain a company-os-desktop binary");
         }
+        verify_staged_binary(&unpacked.join("zeron"), version).await?;
         match std::fs::rename(&unpacked, &dest) {
             Ok(()) => {}
             // Lost a race with another stager — the staged copy is equivalent.
@@ -525,14 +918,38 @@ pub fn apply_headless(app_root: &Path, version: &str) -> anyhow::Result<()> {
     #[cfg(not(unix))]
     {
         let _ = (app_root, version);
-        bail!("managed installs are unix-only");
+        require_managed_update_platform()?;
+        unreachable!("supported managed-update platforms are Unix")
     }
 }
 
-/// Restart the installed Company OS Desktop service.
+/// Whether this process is the engine service [`restart_service`] manages:
+/// systemd places it in the `zeron.service` cgroup; launchd names the job in
+/// `XPC_SERVICE_NAME`.
+pub fn running_as_installed_service() -> bool {
+    if cfg!(target_os = "macos") {
+        std::env::var("XPC_SERVICE_NAME").is_ok_and(|label| label == "sh.zeron.app")
+    } else if cfg!(target_os = "linux") {
+        std::fs::read_to_string("/proc/self/cgroup")
+            .is_ok_and(|cgroups| in_zeron_service_cgroup(&cgroups))
+    } else {
+        false
+    }
+}
+
+fn in_zeron_service_cgroup(cgroups: &str) -> bool {
+    cgroups
+        .lines()
+        .filter_map(|line| line.rsplit(':').next())
+        .any(|path| path.split('/').any(|part| part == "zeron.service"))
+}
+
+/// Restart the installed engine service (the same units `zeron daemon` and the
 /// curl|sh installer manage). Called after a symlink swap so the running daemon
-/// picks up the new binary.
+/// picks up the new binary. Only queues the restart: the caller may be the
+/// service itself, which must stay responsive to the stop signal that follows.
 pub fn restart_service() -> anyhow::Result<()> {
+    require_managed_update_platform()?;
     if cfg!(target_os = "macos") {
         let output = std::process::Command::new("id").arg("-u").output()?;
         let uid = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -547,7 +964,7 @@ pub fn restart_service() -> anyhow::Result<()> {
     } else {
         run(
             "systemctl",
-            &["--user", "restart", "company-os-desktop.service"],
+            &["--user", "--no-block", "restart", "company-os-desktop.service"],
         )
     }
 }
@@ -556,44 +973,82 @@ pub fn restart_service() -> anyhow::Result<()> {
 // macOS app-bundle installs — the desktop path
 // ---------------------------------------------------------------------------
 
-/// Download + unpack into `{data_dir}/updates/<ver>/Company OS.app`
-/// (idempotent). Returns the staged bundle path.
+/// Download + unpack the app tarball into `{data_dir}/updates/<ver>/Zeron.app`
+/// (idempotent). The bundle is unpacked beside its final name and renamed in
+/// only after its binary answers with the expected version, so an interrupted
+/// unpack can never be mistaken for a staged update. Returns the staged bundle.
 pub async fn stage_mac_app(
     edge_url: &str,
     manifest: &Manifest,
     data_dir: &Path,
 ) -> anyhow::Result<PathBuf> {
+    // Reject unsupported targets before creating a stage or making a request.
+    require_mac_app_update_platform()?;
     let version = &manifest.version;
-    let dir = data_dir.join("updates").join(version);
-    let staged = dir.join("Company OS.app");
-    if staged.join("Contents/MacOS/company-os-desktop").exists() {
+    anyhow::ensure!(
+        parse_version(version).is_some(),
+        "invalid release version {version:?}"
+    );
+    let updates = data_dir.join("updates");
+    let dir = updates.join(version);
+    let staged = dir.join("Zeron.app");
+    let staged_binary = staged.join("Contents/MacOS/zeron");
+    if staged_binary.exists() && verify_staged_binary(&staged_binary, version).await.is_ok() {
         return Ok(staged);
     }
+    prune_stale_stages(&updates, version);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let file = mac_app_artifact(version);
     let tarball = dir.join(&file);
     download_release_file(edge_url, manifest, &file, &tarball).await?;
-    run(
+    let unpack = dir.join(".unpack");
+    std::fs::create_dir_all(&unpack)?;
+    let unpacked = run(
         "tar",
         &[
             "-xzf",
             &tarball.to_string_lossy(),
             "-C",
-            &dir.to_string_lossy(),
+            &unpack.to_string_lossy(),
         ],
-    )?;
+    )
+    .map(|()| unpack.join("Zeron.app"));
     std::fs::remove_file(&tarball).ok();
-    if !staged.join("Contents/MacOS/company-os-desktop").exists() {
-        bail!("app tarball {file} did not contain Company OS.app");
+    let unpacked = unpacked?;
+    let unpacked_binary = unpacked.join("Contents/MacOS/zeron");
+    if !unpacked_binary.exists() {
+        let _ = std::fs::remove_dir_all(&dir);
+        bail!("app tarball {file} did not contain Zeron.app");
     }
+    if let Err(err) = verify_staged_binary(&unpacked_binary, version).await {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(err);
+    }
+    std::fs::rename(&unpacked, &staged)
+        .with_context(|| format!("moving {} into place", staged.display()))?;
+    let _ = std::fs::remove_dir_all(&unpack);
     Ok(staged)
+}
+
+/// Staged bundles of other versions are dead weight (each is a whole app):
+/// drop them whenever a new version stages.
+fn prune_stale_stages(updates: &Path, keep: &str) {
+    let Ok(entries) = std::fs::read_dir(updates) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name() != keep {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// Swap the installed bundle for the staged one: `ditto` the staged copy next to
 /// the target (metadata-preserving, cross-volume safe), then two renames — the
 /// old bundle is restored if the second rename fails.
 pub fn apply_mac_app(staged: &Path, bundle: &Path) -> anyhow::Result<()> {
+    require_mac_app_update_platform()?;
     let parent = bundle
         .parent()
         .context("app bundle has no parent directory")?;
@@ -605,11 +1060,17 @@ pub fn apply_mac_app(staged: &Path, bundle: &Path) -> anyhow::Result<()> {
     let fresh = parent.join(format!(".{name}.new-{pid}"));
     let old = parent.join(format!(".{name}.old-{pid}"));
     let _ = std::fs::remove_dir_all(&fresh);
-    run(
+    if let Err(err) = run(
         "ditto",
         &[&staged.to_string_lossy(), &fresh.to_string_lossy()],
-    )?;
-    std::fs::rename(bundle, &old).context("moving the current app aside")?;
+    ) {
+        let _ = std::fs::remove_dir_all(&fresh);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(bundle, &old) {
+        let _ = std::fs::remove_dir_all(&fresh);
+        return Err(err).context("moving the current app aside");
+    }
     if let Err(err) = std::fs::rename(&fresh, bundle) {
         let _ = std::fs::rename(&old, bundle);
         let _ = std::fs::remove_dir_all(&fresh);
@@ -619,21 +1080,25 @@ pub fn apply_mac_app(staged: &Path, bundle: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Detached relauncher: waits for THIS process to exit, then `open`s the bundle.
-/// (Opening before exit would race the single-instance engine lock and the IPC
-/// port.) The caller quits the app after this returns.
-pub fn relaunch_app_after_exit(bundle: &Path) {
+/// Detached relauncher: waits for THIS process to exit, then runs `program`
+/// (with `argument` unless empty). Launching before exit would race the
+/// single-instance engine lock and the IPC port. Paths travel as positional
+/// parameters, never spliced into the script. The caller quits after this.
+pub fn relaunch_after_exit(program: &Path, argument: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
-        let pid = std::process::id();
-        let script = format!(
-            "while /bin/kill -0 {pid} 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"{}\"",
-            bundle.display()
-        );
+        let pid = std::process::id().to_string();
+        let script = r#"while /bin/kill -0 "$1" 2>/dev/null; do sleep 0.2; done
+if [ -n "$3" ]; then exec "$2" "$3"; else exec "$2"; fi"#;
         let mut command = std::process::Command::new("/bin/sh");
         command
-            .args(["-c", &script])
+            .arg("-c")
+            .arg(script)
+            .arg("zeron-relaunch")
+            .arg(&pid)
+            .arg(program)
+            .arg(argument)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -643,15 +1108,16 @@ pub fn relaunch_app_after_exit(bundle: &Path) {
         }
     }
     #[cfg(not(unix))]
-    let _ = bundle;
+    let _ = (program, argument);
 }
 
 // ---------------------------------------------------------------------------
-// Engine-side checker
+// Background checker
 // ---------------------------------------------------------------------------
 
-/// What the engine reports over the `UpdateStatus` stream. Version facts only —
-/// download/apply progress is owned by whoever drives the update (UI or CLI).
+/// What the checker reports (the engine's `UpdateStatus` stream, the desktop
+/// strip). Version facts only — download/apply progress is owned by whoever
+/// drives the update (UI or CLI).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateStatus {
@@ -705,6 +1171,14 @@ fn auto_update_enabled() -> bool {
     std::env::var("ZERON_AUTO_UPDATE")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false)
+}
+
+/// `ZERON_AUTO_UPDATE=0|false|no` — the desktop app then only reports: no
+/// background download and no install on quit. Unset means on.
+pub fn desktop_auto_update_enabled() -> bool {
+    std::env::var("ZERON_AUTO_UPDATE")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+        .unwrap_or(true)
 }
 
 /// "Nothing would be interrupted by a restart right now" — wired by the engine
@@ -1001,7 +1475,7 @@ impl Updater {
         stage_headless(&self.edge_url, manifest, &app_root).await?;
         apply_headless(&app_root, &manifest.version)?;
         tokio::spawn(async {
-            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            tokio::time::sleep(Duration::from_millis(800)).await;
             if let Err(err) = restart_service() {
                 tracing::warn!(error = %err, "service restart failed — restart the engine to finish the update");
             }

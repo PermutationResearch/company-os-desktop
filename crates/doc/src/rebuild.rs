@@ -53,6 +53,9 @@ pub fn rebuild_thin_doc(source: &SessionDoc) -> Result<ThinRebuild, DocError> {
         .get_map("meta")
         .insert("epoch", THIN_DOC_EPOCH as i64)?;
 
+    if let Some(usage) = source.context_usage() {
+        thin.update_context_usage(usage.tokens, usage.window)?;
+    }
     let mut sidecar = Vec::new();
     let entries = source.read_entries()?;
     let entry_count = entries.len();
@@ -177,12 +180,16 @@ mod tests {
                     output_bytes: None,
                     diff_ref: None,
                     diff_stats: None,
+                    subagent_ref: None,
+                    subagent_status: None,
+                    subagent_tail: None,
                 },
             ],
             created_at: 5,
             device_id: "dev-a".into(),
             status: Some(MessageStatus::Complete),
             continuation_of: None,
+            duration_ms: None,
         }
     }
 

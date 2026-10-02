@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use chrono::Utc;
 use gpui::{
@@ -20,7 +21,7 @@ use gpui::{
     Subscription, Task, Window, div, prelude::*, px,
 };
 
-use zeron_engine::registry::HarnessDescriptor;
+use zeron_engine::registry::{HarnessDescriptor, TitleSettings};
 use zeron_proto::{
     ChatConfig, FolderListing, HarnessId, Model, ModelReadiness, ReasoningLevel, RepoRef,
     SandboxLevel, Space,
@@ -32,6 +33,20 @@ use zeron_rpc::methods;
 /// pagination plumbing).
 const MAX_REF_ROWS: usize = 300;
 
+const FOOTER_CHIP_RADIUS: f32 = 6.0;
+
+/// Both sides of the composer handoff share one leading-aligned workspace
+/// cluster. Available width belongs after the pair, never between its labels.
+fn workspace_footer_row() -> gpui::Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+}
+
 use crate::composer::{ComposerInput, ComposerInputEvent};
 use crate::motion;
 use crate::popover::{self, Loadable, MenuKey};
@@ -39,8 +54,19 @@ use crate::settings::composer::ComposerDefaults;
 use crate::state::{AppState, EngineHandle};
 use crate::theme::Theme;
 
+/// Dev/testing knob: `ZERON_SLOW_CATALOG_MS=<ms>` delays every harness and
+/// model catalog result app-side — the chip/tab/list loading states are
+/// sub-second against a warm local daemon and unstageable otherwise
+/// (headless-rig captures; same family as `ZERON_OPEN_PICKER`).
+fn slow_catalog_delay() -> Option<std::time::Duration> {
+    std::env::var("ZERON_SLOW_CATALOG_MS")
+        .ok()
+        .and_then(|ms| ms.parse::<u64>().ok())
+        .map(std::time::Duration::from_millis)
+}
+
 // ---------------------------------------------------------------------------
-// Catalog invalidation (Settings → Agents toggles)
+// Catalog invalidation (Settings → Providers toggles)
 // ---------------------------------------------------------------------------
 
 /// Marker global: [`bump_harness_catalog`] pokes it whenever a Settings →
@@ -71,8 +97,6 @@ pub struct DraftConfig {
     pub harness: Option<HarnessId>,
     pub model: Option<String>,
     pub reasoning: Option<ReasoningLevel>,
-    /// option id → choice id (only non-defaults are meaningful).
-    pub model_options: serde_json::Map<String, serde_json::Value>,
     /// The picked ref (base branch in NewWorktree mode; a worktree's branch
     /// when reusing one). `None` = the repo's current branch.
     pub branch: Option<String>,
@@ -203,6 +227,14 @@ fn model_search_sort_key(
     )
 }
 
+/// An explicit selection never silently becomes a different model after refresh.
+fn selected_catalog_model<'a>(models: &'a [Model], selected: Option<&str>) -> Option<&'a Model> {
+    match selected {
+        Some(id) => models.iter().find(|model| model.id == id),
+        None => default_model(models),
+    }
+}
+
 /// A model's default reasoning: X-High when the ladder offers it (zeron
 /// `DEFAULT_REASONING = "xhigh"`), else High, else the ladder's first entry.
 /// `None` only for ladder-less models (e.g. Haiku's thinking toggle instead).
@@ -249,62 +281,22 @@ pub fn reasoning_label(level: ReasoningLevel) -> &'static str {
     }
 }
 
-/// The TraitsPicker trigger summary: the effective reasoning level plus every
-/// model option's effective choice — the explicit pick when one is saved and
-/// still offered, else the option's default — joined with " · " ("High · 1M ·
-/// Fast", Cursor's "Agent · Balance"). Defaults are spelled out rather than
-/// hidden so the run's configuration reads without opening the popover; `None`
-/// only when the model has nothing to describe (no ladder, no options).
-pub fn traits_summary(
-    model: Option<&Model>,
-    reasoning: Option<ReasoningLevel>,
-    selections: &serde_json::Map<String, serde_json::Value>,
-) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(level) = reasoning {
-        parts.push(reasoning_label(level).to_string());
-    }
-    if let Some(model) = model {
-        for option in &model.options {
-            let choice_id = selections
-                .get(&option.id)
-                .and_then(|v| v.as_str())
-                .filter(|id| option.choices.iter().any(|c| c.id == *id))
-                .unwrap_or(&option.default_choice);
-            if let Some(choice) = option.choices.iter().find(|c| c.id == choice_id) {
-                parts.push(choice.label.clone());
-            }
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join(" · "))
-    }
-}
-
-/// Whether any trait departs from its default — the trigger brightens only
-/// then, so a customized run still stands out now that the summary always
-/// names the effective choices.
-pub fn traits_customized(
-    model: Option<&Model>,
-    reasoning: Option<ReasoningLevel>,
-    ladder: &[ReasoningLevel],
-    selections: &serde_json::Map<String, serde_json::Value>,
-) -> bool {
-    if reasoning != default_reasoning(ladder) {
-        return true;
-    }
-    model.is_some_and(|model| {
+/// Keep only the picks `model` still offers. Remembered picks outlive the
+/// model they were made on, and harnesses apply some options blindly (Claude
+/// appends `[1m]` to any model id when `contextWindow` is "1m").
+pub fn offered_options(
+    model: &Model,
+    mut selections: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    selections.retain(|id, choice| {
         model.options.iter().any(|option| {
-            selections
-                .get(&option.id)
-                .and_then(|v| v.as_str())
-                .is_some_and(|id| {
-                    id != option.default_choice && option.choices.iter().any(|c| c.id == id)
-                })
+            option.id == *id
+                && choice
+                    .as_str()
+                    .is_some_and(|choice| option.choices.iter().any(|c| c.id == choice))
         })
-    })
+    });
+    selections
 }
 
 // ---------------------------------------------------------------------------
@@ -372,6 +364,36 @@ pub fn segment_target(names: &[&str], query: &str) -> Option<usize> {
     hits.next().is_none().then_some(ix)
 }
 
+/// Interpret a palette query as a typed path jump: absolute (`/disk2/projects`)
+/// or home-relative (`~`, `~/github`). Returns the absolute path to browse,
+/// trailing slash trimmed. `home` is the device's resolved home — `None`
+/// until the first listing lands, when `~` can't expand yet. A query like
+/// `~foo` is a folder name, not a path.
+pub fn typed_path_target(query: &str, home: Option<&str>) -> Option<String> {
+    let query = query.trim();
+    if let Some(rest) = query.strip_prefix('~') {
+        let home = home?.trim_end_matches('/');
+        if rest.is_empty() {
+            return Some(home.to_string());
+        }
+        let rest = rest.strip_prefix('/')?.trim_end_matches('/');
+        return Some(if rest.is_empty() {
+            home.to_string()
+        } else {
+            format!("{home}/{rest}")
+        });
+    }
+    if query.starts_with('/') {
+        let trimmed = query.trim_end_matches('/');
+        return Some(if trimmed.is_empty() {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        });
+    }
+    None
+}
+
 /// Breadcrumb segments for a path: `(label, full path)`, root first.
 pub fn breadcrumbs(path: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = vec![("/".to_string(), "/".to_string())];
@@ -409,6 +431,18 @@ enum ModelRail {
     Harness,
 }
 
+/// Cache key for the flattened model-row list: any input that changes the
+/// list's CONTENT (not its highlight/selection, which render per-row).
+#[derive(Clone, PartialEq, Eq)]
+struct ModelRowsKey {
+    query: String,
+    rail: ModelRail,
+    effective: Option<HarnessId>,
+    locked: bool,
+    catalog_rev: u64,
+    selected: Option<String>,
+}
+
 /// One row of the model list: the model plus the harness it belongs to —
 /// search results and the favorites view mix harnesses, and every row's
 /// subline names its harness (t3code ModelListRow `showProvider`).
@@ -417,17 +451,37 @@ struct ModelRowData {
     harness: HarnessId,
     harness_name: SharedString,
     model: Model,
+    selected_only: bool,
+    /// Another listed row of the same harness shares this label, so the
+    /// row shows its description to tell them apart.
+    ambiguous: bool,
+}
+
+/// Flag rows whose label another listed row of the same harness shares.
+fn mark_ambiguous(rows: &mut [ModelRowData]) {
+    let mut labels: HashMap<(HarnessId, String), usize> = HashMap::new();
+    for row in rows.iter() {
+        *labels
+            .entry((row.harness, row.model.label.clone()))
+            .or_default() += 1;
+    }
+    for row in rows.iter_mut() {
+        row.ambiguous = labels[&(row.harness, row.model.label.clone())] > 1;
+    }
 }
 
 /// Which picker popover is open.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PickerKind {
     Branch,
     /// The checkout-kind dropdown in the composer footer (Current
     /// checkout/worktree | New worktree).
     Checkout,
+    /// The combined agent/model/traits popover: harness tabs across the top,
+    /// the tab's model list beneath the search, and the pinned traits tray
+    /// (reasoning ladder + model options) at the bottom — one trigger, one
+    /// card (the separate Traits popover folded in here).
     HarnessModel,
-    Traits,
     /// New-session canvas only: which project the session mints into. A pick
     /// re-keys everything project-derived (refs, harness/model catalogs) via
     /// the state observer.
@@ -437,9 +491,87 @@ pub enum PickerKind {
     Device,
 }
 
+pub(crate) struct ReturnComposerFocus;
+
+impl gpui::EventEmitter<ReturnComposerFocus> for Pickers {}
+
+/// A model picked while bound to thread naming (see [`Pickers::new_for_titles`]);
+/// the owner persists it with `SetTitleSettings`.
+pub struct TitleModelPicked(pub TitleSettings);
+
+impl gpui::EventEmitter<TitleModelPicked> for Pickers {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ModelSetting {
+    Reasoning,
+    Option(String),
+}
+
+/// Where a model setting row lives: the tray under the model list (the
+/// selected model's settings) or the hover card of a model configured in
+/// place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingScope {
+    Tray,
+    Card,
+}
+
+/// A model whose options pick what it runs (Devin Fusion: `lead` and
+/// `sidekick`, plus effort and fast mode) is configured from a card that
+/// opens when its row is hovered.
+fn configured_in_place(model: &Model) -> bool {
+    model.options.iter().any(|o| o.id == "lead")
+}
+
+/// The card reads like Devin's own Fusion panel: Lead, Effort, Sidekick,
+/// then switches.
+fn card_order(mut groups: Vec<SettingGroup>) -> Vec<SettingGroup> {
+    if let Some(at) = groups
+        .iter()
+        .position(|g| g.id == ModelSetting::Option("lead".into()))
+    {
+        let lead = groups.remove(at);
+        groups.insert(0, lead);
+    }
+    for group in &mut groups {
+        if group.id == ModelSetting::Reasoning {
+            group.label = "Effort".into();
+        }
+    }
+    groups
+}
+
+const CONFIG_CARD_WIDTH: f32 = 252.0;
+
+/// A two-choice option renders as a switch in the hover card (Fast Mode):
+/// on = the non-default choice.
+fn is_toggle(group: &SettingGroup) -> bool {
+    matches!(group.id, ModelSetting::Option(_)) && group.choices.len() == 2
+}
+
+#[derive(Clone)]
+struct SettingChoice {
+    label: String,
+    reasoning: Option<ReasoningLevel>,
+    value: String,
+    selected: bool,
+    default: bool,
+}
+
+#[derive(Clone)]
+struct SettingGroup {
+    id: ModelSetting,
+    label: String,
+    choices: Vec<SettingChoice>,
+}
+
 pub struct Pickers {
     state: Entity<AppState>,
     config: DraftConfig,
+    /// Thread-naming binding (Settings → General): the model picker reads and
+    /// emits the local device's title settings instead of a composer draft.
+    /// `config.harness` then only tracks the tab being browsed.
+    title: Option<TitleSettings>,
     /// Sticky last-used picks (zeron `zeron.composer.defaults:v1`): seeds the
     /// new-chat chips and is rewritten on every new-chat pick.
     defaults: ComposerDefaults,
@@ -451,20 +583,59 @@ pub struct Pickers {
     draft_owner: Option<String>,
     /// Space the branch draft/cache belong to (see the state observer).
     space_owner: Option<String>,
+    device_owner: Option<String>,
+    target_generation: u64,
+    menu_geometry: HashMap<PickerKind, popover::MenuGeometry>,
+    model_trigger_bounds: Option<gpui::Bounds<gpui::Pixels>>,
+    // Keep the open menu anchored while its selected label and options change.
+    open_model_width: Option<gpui::Pixels>,
+    open_model_height: f32,
     open: popover::Popup<PickerKind>,
     /// The harness/model picker's rail selection (favorites vs the effective
     /// harness's list). Re-primed on every open.
     model_rail: ModelRail,
+    setting_menu: Option<ModelSetting>,
+    setting_active: usize,
+    setting_on_left: bool,
+    setting_hover: popover::HoverIntent<ModelSetting>,
+    setting_bounds: Option<gpui::Bounds<gpui::Pixels>>,
+    setting_scroll: gpui::ScrollHandle,
+    setting_scope: SettingScope,
+    /// The model row whose settings card is open (see [`configured_in_place`]).
+    config_row: Option<usize>,
+    config_hover: popover::HoverIntent<usize>,
+    config_bounds: Option<gpui::Bounds<gpui::Pixels>>,
+    config_on_left: bool,
+    /// Where a card choice list just closed after a pick: the pointer is
+    /// still over it, and that must not read as leaving the card.
+    config_grace: Option<gpui::Bounds<gpui::Pixels>>,
     harnesses: Loadable<Vec<HarnessDescriptor>>,
     models: HashMap<HarnessId, Loadable<Vec<Model>>>,
+    model_refresh_errors: HashMap<HarnessId, String>,
     refs: Loadable<Vec<RepoRef>>,
     /// Space id the `refs` slot belongs to (invalidated on space change).
     refs_space: Option<String>,
     /// Highlighted row in the open list (keyboard nav).
     active: usize,
-    /// Models-list scroll — keyboard nav keeps the highlighted row in view
-    /// (`scroll_to_item`; the add-space palette standard).
-    model_scroll: gpui::ScrollHandle,
+    /// Models-list scroll — keyboard nav keeps the highlighted row in view.
+    /// A `UniformListScrollHandle`: the model list virtualizes (7k-model
+    /// catalogs must scroll smoothly), and this is its handle; the plain
+    /// base handle inside serves the floating scrollbar's metrics.
+    model_scroll: gpui::UniformListScrollHandle,
+    /// Flattened rows the list/keyboard/⌘N all walk, cached per
+    /// [`ModelRowsKey`]: a 7k-model catalog rebuilt+ranked on every
+    /// keystroke, arrow press AND render was the picker's open/scroll lag.
+    model_rows_cache: std::cell::RefCell<Option<(ModelRowsKey, std::sync::Arc<Vec<ModelRowData>>)>>,
+    /// Bumped on every catalog/favorites mutation; invalidates the cache.
+    catalog_rev: u64,
+    /// Hover/drag state of the floating menu scrollbar. One instance serves
+    /// every picker list like `menu_scroll` does — the popups are mutually
+    /// exclusive, so only one list mounts at a time.
+    menu_bar: popover::MenuScrollbarState,
+    /// Scroll handle shared by the plain-div picker lists (branch, project,
+    /// device) — the popups are mutually exclusive, so only one mounts at a
+    /// time and a fresh open resets the offset.
+    menu_scroll: gpui::ScrollHandle,
     /// Shared search / URL / name input, reused across popovers.
     search: Entity<ComposerInput>,
     /// One-shot mute for the next Edited event's highlight reset — armed by
@@ -475,6 +646,9 @@ pub struct Pickers {
     /// keyboard nav drives the data-side-opened popover (headless rigs have
     /// no synthetic pointer, but synthetic keys do arrive).
     boot_focus_pending: bool,
+    /// Reclaim focus while mounting: shell recovery can replace an immediate
+    /// focus request while the menu is still absent from the dispatch tree.
+    focus_on_mount: bool,
     load_task: Option<Task<()>>,
     /// Own slot: the refs load runs concurrently with the eager
     /// harness/model loads — sharing `load_task` would abort one mid-flight.
@@ -492,7 +666,35 @@ pub struct Pickers {
 
 impl Pickers {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| ComposerInput::new("Search…", cx));
+        Self::build(state, None, cx)
+    }
+
+    /// The model picker bound to thread naming: only title-capable agents,
+    /// no traits tray, and picks surface as [`TitleModelPicked`].
+    pub fn new_for_titles(
+        state: Entity<AppState>,
+        settings: TitleSettings,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(state, Some(settings), cx)
+    }
+
+    pub fn set_title_settings(&mut self, settings: TitleSettings, cx: &mut Context<Self>) {
+        self.config.harness = None;
+        self.title = Some(settings);
+        self.catalog_rev += 1;
+        cx.notify();
+    }
+
+    fn build(
+        state: Entity<AppState>,
+        title: Option<TitleSettings>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search = cx.new(|cx| {
+            ComposerInput::with_context("Search…", "PaletteSearch", cx)
+                .with_accessibility_role(gpui::Role::SearchInput)
+        });
         let search_events = cx.subscribe(&search, |this: &mut Self, _, event, cx| match event {
             ComposerInputEvent::Edited => {
                 // Typing in a filter resets the highlight to the top of the
@@ -503,20 +705,28 @@ impl Pickers {
                 // second highlight next to the selection (user report;
                 // `toggle` arms the mute right before its clear).
                 if !std::mem::take(&mut this.search_reset_muted) {
-                    if this.open_kind() == Some(PickerKind::Branch) {
+                    if matches!(
+                        this.open_kind(),
+                        Some(PickerKind::Branch | PickerKind::Space | PickerKind::Device)
+                    ) {
                         this.active = 0;
                     }
                     if this.open_kind() == Some(PickerKind::HarnessModel) {
+                        this.setting_menu = None;
+                        this.setting_bounds = None;
                         this.active = 0;
-                        this.model_scroll.set_offset(gpui::Point::default());
+                        this.model_scroll_base().set_offset(gpui::Point::default());
                     }
                 }
                 cx.notify();
             }
-            ComposerInputEvent::Submitted => this.on_search_submit(cx),
+            ComposerInputEvent::Submitted | ComposerInputEvent::ModifiedSubmitted => {
+                this.on_search_submit(cx)
+            }
             // Pasted images/files don't apply to a search box.
             ComposerInputEvent::PastedImages(_)
             | ComposerInputEvent::PastedPaths(_)
+            | ComposerInputEvent::PastedText { .. }
             | ComposerInputEvent::CursorMoved
             | ComposerInputEvent::ViewportChanged
             | ComposerInputEvent::MentionNavigate(_)
@@ -534,14 +744,20 @@ impl Pickers {
                 this.config.harness = None;
                 this.config.model = None;
                 this.config.reasoning = None;
-                this.config.model_options.clear();
                 this.switch_error = None;
             }
             // A space switch invalidates the branch draft + cache — the folder
             // (and possibly the device) changed under them.
             let space = state.read(cx).selected_space.clone();
-            if space != this.space_owner {
+            let device = state.read(cx).effective_device_id();
+            if space != this.space_owner || device != this.device_owner {
                 this.space_owner = space;
+                this.device_owner = device;
+                this.target_generation = this.target_generation.wrapping_add(1);
+                this.setting_menu = None;
+                this.setting_bounds = None;
+                this.refs_task = None;
+                this.load_task = None;
                 this.config.branch = None;
                 this.config.checkout = CheckoutKind::default();
                 this.refs = Loadable::Idle;
@@ -550,10 +766,12 @@ impl Pickers {
                 // a space switch may land on another device, so refetch.
                 this.harnesses = Loadable::Idle;
                 this.models.clear();
+                this.model_refresh_errors.clear();
+                this.catalog_rev += 1;
             }
             cx.notify();
         });
-        // A Settings → Agents toggle changed some device's enabled set:
+        // A Settings → Providers toggle changed some device's enabled set:
         // force-refresh the cached catalog so the rail/chips follow without a
         // restart (stale rows stay visible while the reload runs).
         let catalog_observe = cx.observe_global::<HarnessCatalogChanged>(|this: &mut Self, cx| {
@@ -564,6 +782,7 @@ impl Pickers {
         // with that popover open — synthetic input can't reach the app on
         // headless compositors, so captures need a data-side path.
         let boot_open = match std::env::var("ZERON_OPEN_PICKER").ok().as_deref() {
+            _ if title.is_some() => None,
             Some("model") => Some(PickerKind::HarnessModel),
             Some("traits") => Some(PickerKind::HarnessModel),
             Some("branch") => Some(PickerKind::Branch),
@@ -586,44 +805,57 @@ impl Pickers {
         if let Some(configured) = configured_default_harness() {
             defaults.harness = Some(configured);
         }
-        // Restore the last device/project picks (the canvas's "defaults to
-        // last selected" rule). Vanished rows heal in `apply_spaces`. A
-        // remembered "Don't work in a project" opt-out is deliberately NOT
-        // restored: the menu row is gone, so a stale saved opt-out would
-        // strand the canvas in a state the picker can no longer express.
-        {
-            let device = defaults.device.clone();
-            let project = defaults.project.clone();
-            state.update(cx, |s, _| {
-                if s.selected_device.is_none() {
-                    s.selected_device = device;
-                }
-                if s.selected_space.is_none() {
-                    s.selected_space = project;
-                }
-            });
+        // Restore explicit opt-outs as well as project picks before the first frame.
+        if title.is_none() {
+            state.update(cx, |s, _| s.restore_composer_target(&defaults));
         }
         let draft_owner = state.read(cx).selected_chat.clone();
         let space_owner = state.read(cx).selected_space.clone();
+        let device_owner = state.read(cx).effective_device_id();
         Self {
             state,
             space_owner,
+            device_owner,
+            target_generation: 0,
+            menu_geometry: HashMap::new(),
+            model_trigger_bounds: None,
+            open_model_width: None,
+            open_model_height: model_menu_height(0),
             config: DraftConfig::default(),
+            title,
             defaults,
             data_dir,
             draft_owner,
             open,
             model_rail: ModelRail::default(),
+            setting_menu: None,
+            setting_active: 0,
+            setting_on_left: false,
+            setting_hover: popover::HoverIntent::default(),
+            setting_bounds: None,
+            setting_scroll: gpui::ScrollHandle::new(),
+            setting_scope: SettingScope::Tray,
+            config_row: None,
+            config_hover: popover::HoverIntent::default(),
+            config_bounds: None,
+            config_on_left: false,
+            config_grace: None,
             harnesses: Loadable::Idle,
             models: HashMap::new(),
+            model_refresh_errors: HashMap::new(),
             refs: Loadable::Idle,
             refs_space: None,
             active: 0,
-            model_scroll: gpui::ScrollHandle::new(),
+            model_scroll: gpui::UniformListScrollHandle::new(),
+            model_rows_cache: std::cell::RefCell::new(None),
+            catalog_rev: 0,
+            menu_bar: popover::MenuScrollbarState::default(),
+            menu_scroll: gpui::ScrollHandle::new(),
             search,
             search_reset_muted: false,
             focus: cx.focus_handle(),
             boot_focus_pending: boot_open.is_some(),
+            focus_on_mount: false,
             load_task: None,
             refs_task: None,
             switching: None,
@@ -638,6 +870,23 @@ impl Pickers {
 
     /// Persist the sticky defaults (best-effort; picks are rare and tiny).
     fn save_defaults(&self) {
+        // The title picker never writes run picks into the composer's memory.
+        if self.title.is_some() {
+            return;
+        }
+        self.persist_defaults();
+    }
+
+    /// Re-read the shared memory: the composer and the thread-naming picker
+    /// each hold a copy, and both write favorites.
+    fn reload_defaults(&mut self) {
+        if let Some(dir) = self.data_dir.as_deref() {
+            self.defaults = ComposerDefaults::load(dir);
+            self.catalog_rev += 1;
+        }
+    }
+
+    fn persist_defaults(&self) {
         if let Some(dir) = self.data_dir.as_deref()
             && let Err(err) = self.defaults.save(dir)
         {
@@ -660,7 +909,6 @@ impl Pickers {
         if self.config.harness != Some(HarnessId::CompanyOs) {
             self.config.model = None;
             self.config.reasoning = None;
-            self.config.model_options.clear();
         }
         self.config.harness = Some(HarnessId::CompanyOs);
         self.ensure_harnesses(false, cx);
@@ -678,31 +926,35 @@ impl Pickers {
     /// conversation between the installed governed harnesses.
     fn harness_locked(&self, cx: &App) -> bool {
         let state = self.state.read(cx);
-        let Some(chat_id) = state.selected_chat.as_deref() else {
-            return false;
-        };
-        state.send_pending(chat_id, Utc::now())
-            || state.session_for(chat_id).is_some_and(|session| {
-                matches!(
-                    zeron_proto::view::effective_indicator(Some(session), Utc::now()),
-                    zeron_proto::view::Indicator::Working
-                        | zeron_proto::view::Indicator::AwaitingInput
-                )
-            })
+        self.title.is_none() && state.selected_chat.is_some() && !state.side_chat_harness_editable()
+    }
+
+    /// The harnesses this picker offers: runnable ones for the composer,
+    /// narrowed to title-capable agents when bound to thread naming.
+    fn offered(&self, list: &[HarnessDescriptor]) -> Vec<HarnessDescriptor> {
+        let mut offered = offered_harnesses(list);
+        if self.title.is_some() {
+            offered.retain(|d| zeron_harness::supports_titles(d.id) && d.id != HarnessId::Mock);
+        }
+        offered
     }
 
     fn engine(&self, cx: &App) -> Option<EngineHandle> {
         self.state.read(cx).engine().cloned()
     }
 
-    /// The selected space's device when it differs from the connected
+    /// The selected target device when it differs from the connected
     /// engine's own — harness/model catalogs come from the device that RUNS
     /// the agents (the CLIs live there; the viewer may have neither claude
     /// nor codex installed — user report: "can't load codex models/traits
     /// anywhere" from a Mac without codex).
     fn space_target(&self, cx: &App) -> Option<String> {
+        // Thread naming is this device's setting; so are its catalogs.
+        if self.title.is_some() {
+            return None;
+        }
         let state = self.state.read(cx);
-        let device = state.selected_space_row()?.device_id.clone();
+        let device = state.effective_device_id()?;
         (state.local_device_id.as_deref() != Some(device.as_str())).then_some(device)
     }
 
@@ -710,6 +962,14 @@ impl Pickers {
     fn effective_harness(&self, cx: &App) -> Option<HarnessId> {
         if let Some(harness) = self.config.harness {
             return Some(harness);
+        }
+        if let Some(title) = &self.title {
+            // Browsing starts on the saved agent, else the first title-capable one.
+            return title.harness.or_else(|| {
+                self.harnesses
+                    .ready()
+                    .and_then(|list| self.offered(list).first().map(|d| d.id))
+            });
         }
         if let Some(config) = self
             .state
@@ -721,7 +981,7 @@ impl Pickers {
         }
         // New-chat canvas: the remembered last-used harness (sticky defaults),
         // when the loaded catalog still offers it (the device may have
-        // disabled it in Settings → Agents since).
+        // disabled it in Settings → Providers since).
         if let Some(harness) = self.defaults.harness {
             let offered = match self.harnesses.ready() {
                 Some(list) => offered_harnesses(list).iter().any(|d| d.id == harness),
@@ -743,6 +1003,12 @@ impl Pickers {
     /// Effective model id: the draft pick, the selected chat's config, or (on
     /// the new-chat canvas) the remembered last-used model for the harness.
     fn effective_model_id<'a>(&'a self, cx: &'a App) -> Option<&'a str> {
+        if let Some(title) = &self.title {
+            // Only the saved agent's tab shows a selected row.
+            return title.model.as_deref().filter(|_| {
+                title.harness.is_some() && title.harness == self.effective_harness(cx)
+            });
+        }
         if let Some(id) = self.config.model.as_deref() {
             return Some(id);
         }
@@ -772,49 +1038,96 @@ impl Pickers {
         clamp_reasoning(explicit, &self.trait_ladder(cx))
     }
 
-    /// The selected model — concrete from the moment the list loads: the
-    /// effective id when the list still offers it, else the harness default
-    /// (first row). Never `None` with a non-empty catalog.
+    /// Only an implicit selection follows the harness default. An explicit ID
+    /// absent from the live catalog keeps its identity and remembered chip label.
     fn selected_model<'a>(&'a self, cx: &'a App) -> Option<&'a Model> {
         let harness = self.effective_harness(cx)?;
         let models = self.models.get(&harness)?.ready()?;
-        match self.effective_model_id(cx) {
-            Some(id) => models
-                .iter()
-                .find(|m| m.id == id)
-                .or_else(|| default_model(models)),
-            None => default_model(models),
+        let selected = self.effective_model_id(cx);
+        // An unset title model means "cheapest", not the catalog default.
+        if self.title.is_some() && selected.is_none() {
+            return None;
         }
+        selected_catalog_model(models, selected)
+    }
+
+    fn selected_model_label(&self, cx: &App) -> Option<String> {
+        self.selected_model(cx)
+            .map(|model| model.label.clone())
+            .or_else(|| {
+                let remembered = self
+                    .effective_harness(cx)
+                    .and_then(|h| self.defaults.model_for(h));
+                match self.effective_model_id(cx) {
+                    Some(id) => Some(
+                        remembered
+                            .filter(|m| m.id == id)
+                            .map(|m| m.label.clone())
+                            .or_else(|| self.defaults.label_for(id).map(str::to_owned))
+                            .unwrap_or_else(|| id.to_owned()),
+                    ),
+                    None => remembered.map(|m| m.label.clone()),
+                }
+            })
     }
 
     /// The explicit (non-default) option picks: the chat's persisted
-    /// selections for existing chats, the draft's for the new-chat canvas.
+    /// selections for existing chats, the remembered picks for the model the
+    /// new-chat canvas resolves to (same id [`Self::resolved`] sends).
     fn explicit_options(&self, cx: &App) -> serde_json::Map<String, serde_json::Value> {
-        match self
-            .state
-            .read(cx)
-            .selected_chat_row()
-            .and_then(|c| c.config.as_ref())
-        {
-            Some(config) => config.model_options.clone(),
-            None => self.config.model_options.clone(),
+        if let Some(chat) = self.state.read(cx).selected_chat_row() {
+            return chat
+                .config
+                .as_ref()
+                .map(|c| c.model_options.clone())
+                .unwrap_or_default();
         }
+        let Some(harness) = self.effective_harness(cx) else {
+            return Default::default();
+        };
+        match self.selected_model(cx) {
+            Some(model) => offered_options(
+                model,
+                self.defaults
+                    .model_options_for(harness, &model.id)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+            // Catalog not loaded (or failed): the picks were validated for
+            // this exact model when made, so they are safe to send as-is.
+            None => self
+                .effective_model_id(cx)
+                .and_then(|id| self.defaults.model_options_for(harness, id))
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The catalog is loaded and offers nothing runnable — the no-agents
+    /// state (every enabled harness is missing its CLI, or nothing is
+    /// enabled). False while the catalog is still loading or failed
+    /// (nothing to conclude yet; offline sends must not be blocked on it).
+    pub fn no_agents_available(&self) -> bool {
+        self.harnesses
+            .ready()
+            .is_some_and(|list| self.offered(list).is_empty())
+    }
+
+    pub(crate) fn steers_mid_turn(&self, cx: &App) -> bool {
+        self.harnesses
+            .ready()
+            .and_then(|list| {
+                let selected = self.effective_harness(cx)?;
+                list.iter().find(|h| h.id == selected)
+            })
+            .is_some_and(|h| {
+                h.supports_steering && h.steering_mode == zeron_proto::SteeringMode::StepBoundary
+            })
     }
 
     /// The fully-resolved config the composer threads into the Run request and
     /// `Mutate createChat`: concrete model + reasoning whenever the catalog is
     /// loaded (no "engine picks a default" passthrough).
-    /// The resolved harness's steering mode, from the loaded descriptor list.
-    /// `None` while the catalog is loading (callers should assume the common
-    /// StepBoundary case and show nothing).
-    pub fn resolved_steering_mode(&self, cx: &App) -> Option<zeron_proto::SteeringMode> {
-        let harness = self.effective_harness(cx)?;
-        self.harnesses
-            .ready()
-            .and_then(|list| list.iter().find(|d| d.id == harness))
-            .map(|d| d.steering_mode)
-    }
-
     pub fn resolved(&self, cx: &App) -> ResolvedRunConfig {
         ResolvedRunConfig {
             harness: self.effective_harness(cx),
@@ -835,6 +1148,13 @@ impl Pickers {
         self.open.as_open().copied()
     }
 
+    /// Whether any picker popover is open (shell-side: session-nav shortcuts
+    /// go quiet underneath an open popover instead of yanking the session out
+    /// from under it).
+    pub fn is_open(&self) -> bool {
+        self.open.as_open().is_some()
+    }
+
     /// The picker to render: open or mid-exit.
     fn mounted_kind(&self) -> Option<PickerKind> {
         self.open.get().copied()
@@ -842,9 +1162,24 @@ impl Pickers {
 
     /// Begin the exit animation (shared by every close path).
     fn animate_close(&mut self, cx: &mut Context<Self>) {
+        if self.is_open() {
+            cx.emit(ReturnComposerFocus);
+        }
+        self.dismiss(cx);
+    }
+
+    /// Outside clicks and navigation keep focus at the clicked destination.
+    fn dismiss(&mut self, cx: &mut Context<Self>) {
+        self.focus_on_mount = false;
+        self.cancel_setting_hover();
+        self.setting_menu = None;
+        self.setting_bounds = None;
+        self.close_config();
+        self.menu_bar = popover::MenuScrollbarState::default();
         if self.open.begin_close() {
             popover::reap_popup(cx, |pickers: &mut Self| &mut pickers.open);
         }
+        cx.notify();
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -854,6 +1189,21 @@ impl Pickers {
 
     /// Capture knob (`ZERON_OPEN_DIALOG=model`): open the combined
     /// harness/model menu programmatically.
+    /// A jump-slot press while the model menu is open. The shell's session
+    /// bindings (Mod+1…9) win the dispatch race — gpui runs a matched
+    /// binding before any key handler — so the shell forwards the slot here
+    /// instead of going quiet and eating the very chips the rows advertise
+    /// (macOS field report: "cmd shortcuts do nothing in the model
+    /// selector"). Returns whether the menu was open and the slot consumed.
+    pub fn jump_model_slot(&mut self, slot: usize, cx: &mut Context<Self>) -> bool {
+        if self.open_kind() != Some(PickerKind::HarnessModel) {
+            return false;
+        }
+        self.activate_model_index(slot, cx);
+        cx.notify();
+        true
+    }
+
     pub fn open_model_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.open_kind() != Some(PickerKind::HarnessModel) {
             self.toggle(PickerKind::HarnessModel, window, cx);
@@ -869,10 +1219,25 @@ impl Pickers {
         let pressed_open = self.open.take_press_was_open();
         if self.open_kind() == Some(kind) || pressed_open {
             self.animate_close(cx);
+            if pressed_open {
+                cx.emit(ReturnComposerFocus);
+            }
             cx.notify();
             return;
         }
+        if kind == PickerKind::HarnessModel {
+            self.open_model_width = self.model_trigger_bounds.map(|bounds| bounds.size.width);
+            self.open_model_height = model_menu_height(self.setting_groups(cx).len());
+        }
         self.open.open(kind);
+        self.focus_on_mount = true;
+        // The plain-div menus (branch / project / device) share one scroll
+        // handle; a fresh open starts at the top. The model list resets its
+        // own virtualized handle below. Sync the rail baselines so the jump
+        // back to the top isn't read as scrolling.
+        if kind != PickerKind::HarnessModel {
+            popover::reset_menu_scroll(&self.menu_scroll, &mut self.menu_bar);
+        }
         // Clearing stale text emits Edited AFTER this function returns —
         // mute that one event so its reset can't clobber the highlight
         // anchored below (the no-op clear is also skipped for the same
@@ -889,6 +1254,14 @@ impl Pickers {
         // t3 ModelPickerContent's initial selection — else the effective
         // harness. Locked chats stay on their own harness.
         if kind == PickerKind::HarnessModel {
+            // Favorites may have been starred from the other picker.
+            self.reload_defaults();
+        }
+        if kind == PickerKind::HarnessModel && self.title.is_some() {
+            // Each open browses from the saved agent's tab.
+            self.config.harness = None;
+            self.model_rail = ModelRail::Harness;
+        } else if kind == PickerKind::HarnessModel {
             self.model_rail = if !self.harness_locked(cx) && !self.defaults.favorites.is_empty() {
                 ModelRail::Favorites
             } else {
@@ -903,13 +1276,16 @@ impl Pickers {
                 CheckoutKind::NewWorktree => 1,
             },
             PickerKind::Branch => self.selected_ref_index(cx),
-            PickerKind::HarnessModel | PickerKind::Traits => self.selected_model_index(cx),
+            PickerKind::HarnessModel => self.selected_model_index(cx),
             PickerKind::Space => self.selected_space_index(cx),
             PickerKind::Device => self.selected_device_index(cx),
         };
         if kind == PickerKind::HarnessModel {
-            self.model_scroll.set_offset(gpui::Point::default());
-            self.model_scroll.scroll_to_item(self.active);
+            // scroll_to_item below may land anywhere; the first note of the
+            // settled position is the fresh baseline, not scroll motion.
+            popover::reset_menu_scroll(&self.model_scroll_base(), &mut self.menu_bar);
+            self.model_scroll
+                .scroll_to_item(self.active, gpui::ScrollStrategy::Nearest);
         }
         // Searchable pickers focus the filter input (it sits inside the frame,
         // so the frame's key handler still sees arrows/Enter); the rest focus
@@ -951,15 +1327,15 @@ impl Pickers {
             // worktree+branch, terminals switch refs) — every open
             // revalidates, keeping stale rows visible until fresh ones land.
             PickerKind::Branch | PickerKind::Checkout => self.ensure_refs(true, cx),
-            PickerKind::HarnessModel | PickerKind::Traits => {
-                // Force: the enabled set moves under us (Settings → Agents,
+            PickerKind::HarnessModel => {
+                // Force: the enabled set moves under us (Settings → Providers,
                 // possibly from another viewer) — every open revalidates,
                 // keeping current rows visible until the fresh catalog lands.
                 self.ensure_harnesses(true, cx);
-                if let Some(harness) = self.effective_harness(cx) {
-                    self.ensure_models(harness, true, cx);
-                }
-                self.prefetch_models(cx);
+                // Model discovery can recover after a slow/plugin-heavy ACP
+                // cold start. Revalidate on every open instead of pinning a
+                // timeout/fallback result until the application restarts.
+                self.prefetch_models(true, cx);
             }
             // Projects and devices are already synced state — nothing to load.
             PickerKind::Space | PickerKind::Device => {}
@@ -973,7 +1349,7 @@ impl Pickers {
         // Non-forced (the render loop's eager kick) only loads from Idle: an
         // Error that could re-trigger a load would flip back to Loading
         // before the retry row ever painted (and spam the engine); Retry
-        // resets to Idle. FORCED refreshes (a Settings → Agents toggle, a
+        // resets to Idle. FORCED refreshes (a Settings → Providers toggle, a
         // picker open) reload through Ready/Error too — the enabled set just
         // changed under the cache, which otherwise served the boot-time
         // catalog until restart (user report). Stale-while-revalidate: loaded
@@ -990,8 +1366,10 @@ impl Pickers {
             return;
         };
         let target = self.space_target(cx);
+        let generation = self.target_generation;
         if !matches!(self.harnesses, Loadable::Ready(_)) {
             self.harnesses = Loadable::Loading;
+            self.catalog_rev += 1;
         }
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let mut params = serde_json::Map::new();
@@ -1005,7 +1383,14 @@ impl Pickers {
                 .client()
                 .call(methods::LIST_HARNESSES, serde_json::Value::Object(params))
                 .await;
+            if let Some(delay) = slow_catalog_delay() {
+                cx.background_executor().timer(delay).await;
+            }
             this.update(cx, |pickers, cx| {
+                if pickers.target_generation != generation {
+                    return;
+                }
+                pickers.catalog_rev += 1;
                 pickers.harnesses = match result {
                     Ok(value) => match serde_json::from_value::<Vec<HarnessDescriptor>>(value) {
                         Ok(list) => Loadable::Ready(list),
@@ -1013,48 +1398,99 @@ impl Pickers {
                     },
                     Err(err) => Loadable::Error(err.to_string()),
                 };
-                pickers.prefetch_models(cx);
+                pickers.prefetch_models(false, cx);
                 cx.notify();
             })
             .ok();
         }));
     }
 
-    /// Kick a model load for the effective harness only. Loading every offered
-    /// provider at once made a fresh desktop start several broker builds and
-    /// tenant checks in parallel, so the picker could report timeouts before
-    /// the managed Company OS API had finished starting. Other catalogs load
-    /// when their rail is selected and retain the same stale-while-revalidate
-    /// behavior.
-    fn prefetch_models(&mut self, cx: &mut Context<Self>) {
-        if let Some(harness) = self.effective_harness(cx) {
-            self.ensure_models(harness, false, cx);
+    /// Kick a model load for the effective harness AND every offered one, in
+    /// parallel — by the time the user opens the picker (or switches rail
+    /// tabs) the lists are already there, instead of a per-selection
+    /// "Loading models…" round-trip. Each `ensure_models` call is guarded by
+    /// its slot state, so re-running this every catalog load/render is free.
+    fn prefetch_models(&mut self, force: bool, cx: &mut Context<Self>) {
+        let mut targets: Vec<HarnessId> = match self.harnesses.ready() {
+            Some(list) => self.offered(list).iter().map(|d| d.id).collect(),
+            None => Vec::new(),
+        };
+        // The committed chat's harness may be outside the offered set (e.g.
+        // disabled after the chat was created) — its models still matter.
+        if let Some(effective) = self.effective_harness(cx)
+            && !targets.contains(&effective)
+        {
+            targets.push(effective);
+        }
+        for harness in targets {
+            self.ensure_models(harness, force, cx);
         }
     }
 
     fn ensure_models(&mut self, harness: HarnessId, force: bool, cx: &mut Context<Self>) {
-        // Render-loop prefetches load only an idle slot. A deliberate picker
-        // open may refresh Ready/Error so a transient Company OS startup
-        // failure cannot remain latched as "Login" for the whole app session.
-        if !model_catalog_needs_load(self.models.get(&harness), force) {
+        // Normal prefetches load absent/Idle slots once. Picker-open refreshes
+        // also retry Ready/Error slots, while an in-flight load is always
+        // reused. Ready rows stay visible until the replacement lands.
+        let reload = match self.models.get(&harness) {
+            None | Some(Loadable::Idle) => true,
+            Some(Loadable::Loading) => false,
+            Some(Loadable::Ready(_)) | Some(Loadable::Error(_)) => force,
+        };
+        if !reload {
             return;
         }
         let Some(engine) = self.engine(cx) else {
             return;
         };
         let target = self.space_target(cx);
-        let slot = self.models.entry(harness).or_insert(Loadable::Idle);
-        begin_model_catalog_load(slot, force);
+        let generation = self.target_generation;
+        if !matches!(self.models.get(&harness), Some(Loadable::Ready(_))) {
+            self.models.insert(harness, Loadable::Loading);
+            self.catalog_rev += 1;
+        }
         cx.spawn(async move |this, cx| {
-            let mut params = serde_json::json!({ "harness": harness });
+            let mut params = serde_json::json!({ "harness": harness, "force": force });
             if let (Some(target), Some(object)) = (&target, params.as_object_mut()) {
                 object.insert(
                     "targetDeviceId".into(),
                     serde_json::Value::String(target.clone()),
                 );
             }
-            let result = engine.client().call(methods::LIST_MODELS, params).await;
+            // A plugin-heavy OpenCode cold start can fail once while caches,
+            // MCP servers, or plugin runtimes are still warming. Keep this
+            // single Loading slot alive for two retries so recovery requires
+            // no picker close/reopen and cannot launch duplicate probes.
+            let mut attempt = 1_u64;
+            let result = loop {
+                let result = engine
+                    .client()
+                    .call(methods::LIST_MODELS, params.clone())
+                    .await;
+                if result.is_ok() || harness != HarnessId::Opencode || attempt >= 3 {
+                    break result;
+                }
+                if let Err(error) = &result {
+                    tracing::warn!(
+                        %error,
+                        attempt,
+                        "OpenCode model discovery failed; retrying automatically"
+                    );
+                }
+                if this.update(cx, |_, _| {}).is_err() {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_secs(attempt * 2))
+                    .await;
+                attempt += 1;
+            };
+            if let Some(delay) = slow_catalog_delay() {
+                cx.background_executor().timer(delay).await;
+            }
             this.update(cx, |pickers, cx| {
+                if pickers.target_generation != generation {
+                    return;
+                }
                 let loaded = match result {
                     Ok(value) => match serde_json::from_value::<Vec<Model>>(value) {
                         // Display hygiene for catalogs from older engines
@@ -1065,28 +1501,50 @@ impl Pickers {
                     },
                     Err(err) => Loadable::Error(err.to_string()),
                 };
-                if let Loadable::Ready(models) = &loaded {
-                    let fresh = pickers
-                        .defaults
-                        .remember_labels(models.iter().map(|m| (m.id.as_str(), m.label.as_str())));
-                    if fresh {
-                        pickers.save_defaults();
-                    }
-                }
-                pickers.models.insert(harness, loaded);
-                // A list that landed while its popover is open re-anchors the
-                // keyboard highlight onto the selected row (it sat at 0 while
-                // loading).
-                if pickers.open_kind() == Some(PickerKind::HarnessModel)
-                    && pickers.effective_harness(cx) == Some(harness)
-                {
-                    pickers.active = pickers.selected_model_index(cx);
-                }
-                cx.notify();
+                pickers.apply_model_catalog(harness, loaded, cx);
             })
             .ok();
         })
         .detach();
+    }
+
+    fn apply_model_catalog(
+        &mut self,
+        harness: HarnessId,
+        loaded: Loadable<Vec<Model>>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Loadable::Error(error) = &loaded {
+            self.model_refresh_errors.insert(harness, error.clone());
+        } else {
+            self.model_refresh_errors.remove(&harness);
+        }
+        if let Loadable::Error(error) = &loaded
+            && matches!(self.models.get(&harness), Some(Loadable::Ready(_)))
+        {
+            tracing::warn!(%error, ?harness, "Model refresh failed; retaining visible rows");
+            cx.notify();
+            return;
+        }
+        if let Loadable::Ready(models) = &loaded {
+            let fresh = self
+                .defaults
+                .remember_labels(models.iter().map(|m| (m.id.as_str(), m.label.as_str())));
+            if fresh {
+                self.save_defaults();
+            }
+        }
+        self.models.insert(harness, loaded);
+        self.catalog_rev += 1;
+        // A list that landed while its popover is open re-anchors the
+        // keyboard highlight onto the selected row (it sat at 0 while
+        // loading).
+        if self.open_kind() == Some(PickerKind::HarnessModel)
+            && self.effective_harness(cx) == Some(harness)
+        {
+            self.active = self.selected_model_index(cx);
+        }
+        cx.notify();
     }
 
     /// ListRefs for the selected SPACE's folder — targeted at the space's
@@ -1263,30 +1721,36 @@ impl Pickers {
         if self.harness_locked(cx) {
             return;
         }
-        if self.state.read(cx).selected_chat.is_some() {
-            // Existing chats own their run configuration in the workspace
-            // ledger. Persist the harness through the same governed mutate
-            // path as model/trait changes instead of silently changing only
-            // the local draft.
+        if self.state.read(cx).side_chat_unsaved() && self.effective_harness(cx) != Some(harness) {
+            // A side-chat draft already has a selected row. Replace its inherited
+            // provider settings so both the picker and first createChat use the
+            // new harness, even when its model catalog has not loaded yet.
+            let model = self.defaults.model_for(harness).map(|m| m.id.clone());
+            let reasoning = self.defaults.reasoning;
+            let options = model
+                .as_deref()
+                .and_then(|model| self.defaults.model_options_for(harness, model))
+                .cloned()
+                .unwrap_or_default();
             self.update_chat_config(cx, move |config| {
                 config.harness = harness;
-                config.model = None;
-                config.reasoning = None;
-                config.model_options.clear();
+                config.model = model;
+                config.reasoning = reasoning;
+                config.model_options = options;
             });
-        } else {
-            if self.config.harness != Some(harness) {
-                // The remembered model for this harness takes over via the
-                // defaults fallback; a foreign pick must not linger.
-                self.config.model = None;
-                self.config.reasoning = None;
-                self.config.model_options.clear();
-            }
-            self.config.harness = Some(harness);
+        }
+        if self.config.harness != Some(harness) {
+            // The remembered model for this harness takes over via the
+            // defaults fallback; a foreign pick must not linger.
+            self.config.model = None;
+            self.config.reasoning = None;
+        }
+        self.config.harness = Some(harness);
+        if self.title.is_none() {
             self.defaults.harness = Some(harness);
             self.save_defaults();
         }
-        self.model_scroll.set_offset(gpui::Point::default());
+        self.model_scroll_base().set_offset(gpui::Point::default());
         self.ensure_models(harness, false, cx);
         // Re-anchor the keyboard highlight onto the new harness's selected row.
         self.active = self.selected_model_index(cx);
@@ -1294,7 +1758,21 @@ impl Pickers {
     }
 
     fn pick_model(&mut self, model_id: String, cx: &mut Context<Self>) {
-        self.animate_close(cx);
+        self.setting_menu = None;
+        if self.title.is_some() {
+            let settings = TitleSettings {
+                harness: self.effective_harness(cx),
+                model: Some(model_id),
+            };
+            self.title = Some(settings.clone());
+            self.catalog_rev += 1;
+            cx.emit(TitleModelPicked(settings));
+            self.close(cx);
+            return;
+        }
+        // The card stays open on a pick (user request): model and traits
+        // share one popover now, and adjusting the tray right after choosing
+        // a model is the expected flow. Esc, click-out, or the chip close it.
         if self.state.read(cx).selected_chat.is_some() {
             // Existing chat: persist to the chat row (Mutate setChatConfig) —
             // survives restarts and syncs; next runs in this chat use it.
@@ -1346,12 +1824,21 @@ impl Pickers {
                         .insert(option_id, serde_json::Value::String(choice_id));
                 }
             });
-        } else if default {
-            self.config.model_options.remove(&option_id);
-        } else {
-            self.config
-                .model_options
-                .insert(option_id, serde_json::Value::String(choice_id));
+        } else if let Some(harness) = self.effective_harness(cx)
+            && let Some(model) = self
+                .selected_model(cx)
+                .filter(|m| m.options.iter().any(|o| o.id == option_id))
+                .map(|m| m.id.clone())
+        {
+            // New chat: the pick is the sticky memory for the catalog model
+            // that offered it — never stored unvalidated.
+            let options = self.defaults.model_options_mut(harness, &model);
+            if default {
+                options.remove(&option_id);
+            } else {
+                options.insert(option_id, serde_json::Value::String(choice_id));
+            }
+            self.save_defaults();
         }
         cx.notify();
     }
@@ -1400,11 +1887,25 @@ impl Pickers {
             if !ladder.is_empty() {
                 config.reasoning = clamp_reasoning(config.reasoning, &ladder);
             }
+            // Options likewise: a model switch must not carry picks the new
+            // model doesn't offer (e.g. a 1M context onto Haiku).
+            if let Some(model) = config
+                .model
+                .as_deref()
+                .and_then(|id| models.iter().find(|m| m.id == id))
+            {
+                config.model_options =
+                    offered_options(model, std::mem::take(&mut config.model_options));
+            }
         }
         self.state.update(cx, |state, cx| {
             state.apply_chat_config(&chat_id, config.clone());
             cx.notify();
         });
+        // The first send creates this row. Until then all choices stay local.
+        if self.state.read(cx).side_chat_unsaved() {
+            return;
+        }
         let Some(engine) = self.engine(cx) else {
             return;
         };
@@ -1444,16 +1945,21 @@ impl Pickers {
     /// The harness descriptors the picker rail offers, with the committed
     /// harness force-included even when it's outside the offered set (a
     /// dev session's mock harness, or one disabled after the chat existed).
+    /// Existing chats only offer their own harness.
     fn rail_descriptors(&self, cx: &App) -> Vec<HarnessDescriptor> {
         let Some(list) = self.harnesses.ready() else {
             return Vec::new();
         };
-        let mut descriptors = offered_harnesses(list);
+        let mut descriptors = self.offered(list);
         if let Some(effective) = self.effective_harness(cx)
             && !descriptors.iter().any(|d| d.id == effective)
-            && let Some(descriptor) = list.iter().find(|d| d.id == effective)
+            && let Some(descriptor) = list.iter().find(|d| d.id == effective && d.installed)
         {
             descriptors.insert(0, descriptor.clone());
+        }
+        if self.harness_locked(cx) {
+            let effective = self.effective_harness(cx);
+            descriptors.retain(|d| Some(d.id) == effective);
         }
         descriptors
     }
@@ -1464,124 +1970,140 @@ impl Pickers {
     /// A live search spans every ready harness (t3: the sidebar hides and
     /// the query ignores it); otherwise the rail selection decides —
     /// favorites across harnesses, or the effective harness's list with its
-    /// starred rows floated to the top (t3 `groupFavorites`). An actively
-    /// running chat restricts every view to its own harness.
+    /// starred rows floated to the top (t3 `groupFavorites`). A locked chat
+    /// restricts every view to its own harness.
+    /// Cached [`Self::visible_model_rows`]: selection/highlight changes and
+    /// re-renders share one flattened list until an input actually changes.
+    fn model_rows(&self, cx: &App) -> std::sync::Arc<Vec<ModelRowData>> {
+        let key = ModelRowsKey {
+            query: self.search.read(cx).text().trim().to_string(),
+            rail: self.model_rail,
+            effective: self.effective_harness(cx),
+            locked: self.harness_locked(cx),
+            catalog_rev: self.catalog_rev,
+            selected: self.effective_model_id(cx).map(str::to_owned),
+        };
+        if let Some((cached_key, rows)) = self.model_rows_cache.borrow().as_ref()
+            && *cached_key == key
+        {
+            return rows.clone();
+        }
+        let rows = std::sync::Arc::new(self.visible_model_rows(cx));
+        *self.model_rows_cache.borrow_mut() = Some((key, rows.clone()));
+        rows
+    }
     fn visible_model_rows(&self, cx: &App) -> Vec<ModelRowData> {
         let effective = self.effective_harness(cx);
-        let mut descriptors = self.rail_descriptors(cx);
-        if self.harness_locked(cx) {
-            descriptors.retain(|d| Some(d.id) == effective);
-        }
-        let row = |descriptor: &HarnessDescriptor, model: &Model| ModelRowData {
-            harness: descriptor.id,
-            harness_name: SharedString::from(descriptor.name.clone()),
-            model: model.clone(),
-        };
+        let descriptors = self.rail_descriptors(cx);
+        // Favorite lookups are per-row; the Vec scan made the flatten
+        // O(models × favorites).
+        let favorites: std::collections::HashSet<(HarnessId, &str)> = self
+            .defaults
+            .favorites
+            .iter()
+            .map(|f| (f.harness, f.model.as_str()))
+            .collect();
         let query = self.search.read(cx).text().trim().to_string();
-        if !query.is_empty() {
-            // Rank: label prefix < label substring < harness-name hit;
-            // stars, then input order, break ties (t3 modelPickerSearch's
-            // field ladder + favorite boost, collapsed to our ranks).
-            let mut ranked: Vec<(usize, usize, usize, usize, ModelRowData)> = Vec::new();
-            let mut input_ix = 0usize;
-            for descriptor in &descriptors {
-                let Some(models) = self.models.get(&descriptor.id).and_then(|l| l.ready()) else {
-                    continue;
-                };
-                for model in models {
-                    let by_label = popover::match_rank(&query, &model.label);
-                    let by_harness = popover::match_rank(
-                        &query,
-                        &format!("{} {}", descriptor.name, model.label),
-                    )
-                    .map(|rank| rank + 2);
-                    if let Some(rank) = by_label.into_iter().chain(by_harness).min() {
-                        let favorite = self.defaults.is_favorite(descriptor.id, &model.id);
-                        let (rank, unavailable, unstarred, input_ix) =
-                            model_search_sort_key(rank, model, favorite, input_ix);
-                        ranked.push((
-                            rank,
-                            unavailable,
-                            unstarred,
-                            input_ix,
-                            row(descriptor, model),
-                        ));
-                    }
-                    input_ix += 1;
-                }
-            }
-            ranked.sort_by_key(|(rank, unavailable, unstarred, ix, _)| {
-                (*rank, *unavailable, *unstarred, *ix)
-            });
-            return ranked.into_iter().map(|(_, _, _, _, row)| row).collect();
-        }
-        match self.model_rail {
-            ModelRail::Favorites => {
-                let mut rows = Vec::new();
-                for descriptor in &descriptors {
-                    let Some(models) = self.models.get(&descriptor.id).and_then(|l| l.ready())
-                    else {
-                        continue;
-                    };
-                    for model in models {
-                        if self.defaults.is_favorite(descriptor.id, &model.id) {
-                            rows.push(row(descriptor, model));
-                        }
-                    }
-                }
-                rows
-            }
-            ModelRail::Harness => {
-                let Some(descriptor) = descriptors.iter().find(|d| Some(d.id) == effective) else {
-                    return Vec::new();
-                };
-                let Some(models) = self.models.get(&descriptor.id).and_then(|l| l.ready()) else {
-                    return Vec::new();
-                };
-                let (starred, rest): (Vec<&Model>, Vec<&Model>) = models
-                    .iter()
-                    .partition(|m| self.defaults.is_favorite(descriptor.id, &m.id));
-                starred
-                    .into_iter()
-                    .chain(rest)
-                    .map(|model| row(descriptor, model))
-                    .collect()
+        let mut rows = scoped_model_rows(
+            &query,
+            self.model_rail,
+            effective,
+            &descriptors,
+            |harness| {
+                self.models
+                    .get(&harness)
+                    .and_then(|l| l.ready())
+                    .map(|models| models.as_slice())
+            },
+            |harness, model| favorites.contains(&(harness, model)),
+        );
+        // This row belongs only to the current selection. It is never merged
+        // into the fresh catalog or made available as a new choice elsewhere.
+        if self.model_rail == ModelRail::Harness
+            && let Some(harness) = effective
+            && let Some(id) = self.effective_model_id(cx)
+            && self
+                .models
+                .get(&harness)
+                .and_then(Loadable::ready)
+                .is_some_and(|models| !models.iter().any(|m| m.id == id))
+            && let Some(descriptor) = descriptors.iter().find(|d| d.id == harness)
+        {
+            let label = self
+                .selected_model_label(cx)
+                .unwrap_or_else(|| id.to_owned());
+            let query = query.to_lowercase();
+            if query.is_empty()
+                || id.to_lowercase().contains(&query)
+                || label.to_lowercase().contains(&query)
+            {
+                rows.insert(
+                    0,
+                    ModelRowData {
+                        harness,
+                        harness_name: descriptor.name.clone().into(),
+                        selected_only: true,
+                        ambiguous: false,
+                        model: Model {
+                            id: id.into(),
+                            label,
+                            description: Some(
+                                "Selected in this chat; absent from the current model list".into(),
+                            ),
+                            reasoning_levels: vec![],
+                            options: vec![],
+                            readiness: Default::default(),
+                        },
+                    },
+                );
             }
         }
+        mark_ambiguous(&mut rows);
+        rows
     }
 
     /// The row the keyboard-nav highlight starts on: the resolved selected
     /// model's index in the VISIBLE rows (the favorites/search views may not
     /// contain it — then 0), 0 while the list is loading.
     fn selected_model_index(&self, cx: &App) -> usize {
-        let selected = self.selected_model(cx).map(|m| m.id.clone());
+        let selected = self
+            .effective_model_id(cx)
+            .or_else(|| self.selected_model(cx).map(|m| m.id.as_str()));
         let effective = self.effective_harness(cx);
-        self.visible_model_rows(cx)
+        self.model_rows(cx)
             .iter()
             .position(|row| {
-                Some(row.harness) == effective && selected.as_deref() == Some(row.model.id.as_str())
+                Some(row.harness) == effective && selected == Some(row.model.id.as_str())
             })
             .unwrap_or(0)
     }
 
     /// The picker's visible row count (keyboard nav bounds).
     fn model_rows_len(&self, cx: &App) -> usize {
-        self.visible_model_rows(cx).len()
+        self.model_rows(cx).len()
     }
 
     /// Enter on the harness/model popover: pick the highlighted model.
     fn activate_model_row(&mut self, cx: &mut Context<Self>) {
-        self.activate_model_index(self.active, cx);
+        if self.setting_menu.is_some() {
+            self.activate_setting_choice(cx);
+        } else if let Some(index) = self.active.checked_sub(self.model_rows_len(cx)) {
+            if let Some(group) = self.setting_groups(cx).get(index) {
+                self.open_setting(SettingScope::Tray, group.id.clone(), cx);
+            }
+        } else {
+            self.activate_model_index(self.active, cx);
+        }
     }
 
     /// Pick the visible row at `ix` — a foreign-harness row (favorites /
     /// search) switches the harness first, exactly like clicking its rail
     /// icon and then the model.
     fn activate_model_index(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let Some(row) = self.visible_model_rows(cx).into_iter().nth(ix) else {
+        let Some(row) = self.model_rows(cx).get(ix).cloned() else {
             return;
         };
-        if !row.model.readiness.selectable() {
+        if row.selected_only {
             return;
         }
         if self.effective_harness(cx) != Some(row.harness) {
@@ -1595,8 +2117,10 @@ impl Pickers {
 
     /// Star/unstar a model and persist it with the sticky defaults.
     fn toggle_model_favorite(&mut self, harness: HarnessId, model: &str, cx: &mut Context<Self>) {
+        self.reload_defaults();
         self.defaults.toggle_favorite(harness, model);
-        self.save_defaults();
+        self.persist_defaults();
+        self.catalog_rev += 1;
         // Starring REORDERS the list (stars float to the top / leave the
         // favorites view) — re-home the keyboard highlight onto the SELECTED
         // row so exactly one row reads highlighted afterwards. Following the
@@ -1738,11 +2262,12 @@ impl Pickers {
             .collect()
     }
 
-    /// Row index of the currently selected space (un-searched open) — within
-    /// the scoped order [`filtered_space_rows`] lists on an empty query.
-    /// [`NO_ACTIVE_ROW`] when nothing is selected (the no-project canvas must
-    /// not open with row 0 wearing a phantom highlight — user report).
+    /// Current project row on an unsearched open, or the final opt-out row.
+    /// An implicit empty selection has no highlight until the user navigates.
     fn selected_space_index(&self, cx: &App) -> usize {
+        if self.state.read(cx).no_project {
+            return self.scoped_space_rows(cx).len();
+        }
         let selected = self
             .state
             .read(cx)
@@ -1758,8 +2283,21 @@ impl Pickers {
     /// heavy lifting: branch draft, ref cache, and the per-device
     /// harness/model catalogs all invalidate on the project change.
     fn pick_space(&mut self, space_id: String, cx: &mut Context<Self>) {
-        self.state
-            .update(cx, |s, cx| s.select_space(Some(space_id), cx));
+        self.state.update(cx, |s, cx| {
+            s.auto_selected = true;
+            s.select_space(Some(space_id), cx);
+        });
+        self.remember_target(cx);
+        self.close(cx);
+    }
+
+    fn pick_no_project(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            // A late opening chats frame must not auto-open an old session
+            // after the user has explicitly chosen the new-session target.
+            s.auto_selected = true;
+            s.select_space(None, cx);
+        });
         self.remember_target(cx);
         self.close(cx);
     }
@@ -1828,7 +2366,7 @@ impl Pickers {
     /// The device popover: search + one row per device (name, muted "offline"
     /// tag, check on the canvas's effective device).
     fn render_device_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::of(cx).clone();
+        let theme = Theme::of(cx).for_popup();
         let now = chrono::Utc::now();
         let rows = self.filtered_device_rows(cx);
         let (effective, local, online): (Option<String>, Option<String>, Vec<bool>) = {
@@ -1842,63 +2380,67 @@ impl Pickers {
             )
         };
         let active = self.active;
-        let body: AnyElement =
-            if rows.is_empty() {
-                div()
-                    .p(px(Theme::SPACE_SM))
-                    .text_size(px(12.0))
-                    .text_color(theme.text_faint)
-                    .child(SharedString::from("No devices match."))
-                    .into_any_element()
-            } else {
-                div()
-                    .id("device-list")
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .max_h(px(224.0))
-                    .overflow_y_scroll()
-                    .children(rows.into_iter().zip(online).enumerate().map(
-                        |(ix, (device, online))| {
-                            let is_local = local.as_deref() == Some(device.id.as_str());
-                            let label: SharedString = device.name.clone().into();
-                            let is_selected = effective.as_deref() == Some(device.id.as_str());
-                            let pick_id = device.id.clone();
-                            popover::menu_row_nav(
-                                &theme,
-                                is_selected,
-                                ix == active,
-                                format!("device-row-{ix}"),
-                            )
-                            .id(("device-row", ix))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.pick_device(pick_id.clone(), cx);
-                            }))
-                            .child(div().flex_1().min_w_0().truncate().child(label))
-                            // The local device wears a muted right-aligned "You"
-                            // instead of a "(this device)" suffix in the name.
-                            .when(is_local, |el| {
-                                el.child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(10.0))
-                                        .text_color(theme.text_muted.opacity(0.45))
-                                        .child(SharedString::from("You")),
+        let scrollbar = popover::rail(self, "device-scrollbar", &theme, cx);
+        let body: AnyElement = if rows.is_empty() {
+            div()
+                .p(px(Theme::SPACE_SM))
+                .text_size(crate::typography::ui_rems(12.0))
+                .text_color(theme.text_faint)
+                .child(SharedString::from("No devices match."))
+                .into_any_element()
+        } else {
+            popover::menu_scroll_host("device-list-host")
+                .on_hover(cx.listener(Self::on_menu_list_hover))
+                .child(popover::faded_menu_list(
+                    &self.menu_scroll,
+                    popover::menu_scroll_list("device-list", &self.menu_scroll)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .max_h(px(self.list_budget(64.0)))
+                        .children(rows.into_iter().zip(online).enumerate().map(
+                            |(ix, (device, online))| {
+                                let is_local = local.as_deref() == Some(device.id.as_str());
+                                let label: SharedString = device.name.clone().into();
+                                let is_selected = effective.as_deref() == Some(device.id.as_str());
+                                let pick_id = device.id.clone();
+                                popover::menu_row_nav(
+                                    &theme,
+                                    is_selected,
+                                    ix == active,
+                                    format!("device-row-{ix}"),
                                 )
-                            })
-                            // Disconnected glyph, not the word (user request).
-                            .when(!online, |el| {
-                                el.child(
-                                    crate::icons::icon(crate::icons::WIFI_OFF)
-                                        .size(px(12.0))
-                                        .flex_none()
-                                        .text_color(theme.warning.opacity(0.8)),
-                                )
-                            })
-                        },
-                    ))
-                    .into_any_element()
-            };
+                                .id(("device-row", ix))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.pick_device(pick_id.clone(), cx);
+                                }))
+                                .child(div().flex_1().min_w_0().truncate().child(label))
+                                // The local device wears a muted right-aligned "You"
+                                // instead of a "(this device)" suffix in the name.
+                                .when(is_local, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(crate::typography::ui_rems(10.0))
+                                            .text_color(theme.text_muted)
+                                            .child(SharedString::from("You")),
+                                    )
+                                })
+                                // Disconnected glyph, not the word (user request).
+                                .when(!online, |el| {
+                                    el.child(
+                                        crate::icons::icon(crate::icons::WIFI_OFF)
+                                            .size(px(12.0))
+                                            .flex_none()
+                                            .text_color(theme.warning.opacity(0.8)),
+                                    )
+                                })
+                            },
+                        )),
+                ))
+                .children(scrollbar)
+                .into_any_element()
+        };
         div()
             .flex()
             .flex_col()
@@ -1908,11 +2450,11 @@ impl Pickers {
     }
 
     /// The project popover: search + one row per project on the picked device
-    /// (check on the current pick), then a "New project…" action row. Rows
+    /// (check on the current pick), then "New project…" and the opt-out rows. Rows
     /// are device-scoped, so no per-row `@ device` tag — the device chip next
     /// door names the host.
     fn render_space_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::of(cx).clone();
+        let theme = Theme::of(cx).for_popup();
         let rows = self.filtered_space_rows(cx);
         let selected = self
             .state
@@ -1920,6 +2462,8 @@ impl Pickers {
             .selected_space_row()
             .map(|s| s.id.clone());
         let active = self.active;
+        let no_project_index = rows.len();
+        let scrollbar = popover::rail(self, "space-scrollbar", &theme, cx);
         let body: AnyElement = if rows.is_empty() {
             // Distinguish "the filter ate everything" from "this device has
             // no projects yet" — the scoped list makes the latter common.
@@ -1930,48 +2474,73 @@ impl Pickers {
             };
             div()
                 .p(px(Theme::SPACE_SM))
-                .text_size(px(12.0))
+                .text_size(crate::typography::ui_rems(12.0))
                 .text_color(theme.text_faint)
                 .child(SharedString::from(empty.to_string()))
                 .into_any_element()
         } else {
-            div()
-                .id("space-list")
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .max_h(px(224.0))
-                .overflow_y_scroll()
-                .children(rows.into_iter().enumerate().map(|(ix, space)| {
-                    let label: SharedString = space.display_name().to_string().into();
-                    let is_selected = selected.as_deref() == Some(space.id.as_str());
-                    let pick_id = space.id.clone();
-                    popover::menu_row_nav(
-                        &theme,
-                        is_selected,
-                        ix == active,
-                        format!("space-row-{ix}"),
-                    )
-                    .id(("space-row", ix))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.pick_space(pick_id.clone(), cx);
-                    }))
-                    .child(div().flex_1().min_w_0().truncate().child(label))
-                }))
+            popover::menu_scroll_host("space-list-host")
+                .on_hover(cx.listener(Self::on_menu_list_hover))
+                .child(popover::faded_menu_list(
+                    &self.menu_scroll,
+                    popover::menu_scroll_list("space-list", &self.menu_scroll)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .max_h(px(self.list_budget(152.0)))
+                        .children(rows.into_iter().enumerate().map(|(ix, space)| {
+                            let label: SharedString = space.display_name().to_string().into();
+                            let is_selected = selected.as_deref() == Some(space.id.as_str());
+                            let pick_id = space.id.clone();
+                            popover::menu_row_nav(
+                                &theme,
+                                is_selected,
+                                ix == active,
+                                format!("space-row-{ix}"),
+                            )
+                            .id(("space-row", ix))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pick_space(pick_id.clone(), cx);
+                            }))
+                            .child(div().flex_1().min_w_0().truncate().child(label))
+                        })),
+                ))
+                .children(scrollbar)
                 .into_any_element()
         };
+        let no_project = popover::menu_row_nav(
+            &theme,
+            self.state.read(cx).no_project,
+            active == no_project_index,
+            "project-none".to_string(),
+        )
+        .id("project-none")
+        .on_click(cx.listener(|this, _, _, cx| this.pick_no_project(cx)))
+        .child(
+            crate::icons::icon(crate::icons::CLOSE)
+                .size(px(12.0))
+                .flex_none()
+                .text_color(theme.text_muted),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child("Don't work in a project"),
+        );
         // Action row under a hairline: mint a project.
         let new_project = popover::menu_row_nav(&theme, false, false, "project-new".to_string())
             .id("project-new")
             .on_click(cx.listener(|this, _, window, cx| {
-                this.close(cx);
+                this.dismiss(cx);
                 window.dispatch_action(Box::new(crate::shell::AddSpacePalette), cx);
             }))
             .child(
                 crate::icons::icon(crate::icons::PLUS)
                     .size(px(12.0))
                     .flex_none()
-                    .text_color(theme.text_muted.opacity(0.7)),
+                    .text_color(theme.text_muted),
             )
             .child(
                 div()
@@ -1989,16 +2558,17 @@ impl Pickers {
             .child(self.search_box(&theme))
             .child(body)
             .child(
-                // Full-bleed through the card's 4px inset — a divider
+                // Full-bleed through the card's shared inset — a divider
                 // stopping short of the edges read as a mistake.
                 div()
                     .my(px(2.0))
-                    .mx(px(-4.0))
+                    .mx(px(-popover::CARD_INSET))
                     .h(px(1.0))
                     .flex_none()
                     .bg(theme.border.opacity(0.6)),
             )
             .child(new_project)
+            .child(no_project)
             .into_any_element()
     }
 
@@ -2008,27 +2578,66 @@ impl Pickers {
         {
             self.pick_ref(row, cx);
         }
-        if self.open_kind() == Some(PickerKind::Space)
-            && let Some(space) = self.filtered_space_rows(cx).into_iter().nth(self.active)
-        {
-            self.pick_space(space.id, cx);
+        if self.open_kind() == Some(PickerKind::Space) {
+            let rows = self.filtered_space_rows(cx);
+            if let Some(space) = rows.get(self.active) {
+                self.pick_space(space.id.clone(), cx);
+            } else if self.active == rows.len() {
+                self.pick_no_project(cx);
+            }
         }
         if self.open_kind() == Some(PickerKind::Device)
             && let Some(device) = self.filtered_device_rows(cx).into_iter().nth(self.active)
         {
             self.pick_device(device.id, cx);
         }
-        // The model search box submits the highlighted row (Enter reaches
-        // here via the input's Submitted event while it holds focus).
+        // Palette-search Enter submits the highlighted model or setting.
         if self.open_kind() == Some(PickerKind::HarnessModel) {
             self.activate_model_row(cx);
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &Window, cx: &mut Context<Self>) {
+        self.cancel_setting_hover();
         // The frame stays mounted (and possibly focused) through the exit
         // animation — keys must not drive a dying popover.
         if !self.open.is_open() {
+            return;
+        }
+        if self.setting_menu.is_some() {
+            match event.keystroke.key.as_str() {
+                "escape" | "left" => {
+                    self.setting_menu = None;
+                    self.setting_bounds = None;
+                }
+                "up" | "down" => {
+                    let count = self
+                        .scope_groups(self.setting_scope, cx)
+                        .into_iter()
+                        .find(|g| Some(&g.id) == self.setting_menu.as_ref())
+                        .map(|g| g.choices.len())
+                        .unwrap_or(0);
+                    self.setting_active = popover::menu_step(
+                        Some(self.setting_active),
+                        count,
+                        if event.keystroke.key == "up" { -1 } else { 1 },
+                    )
+                    .unwrap_or(0);
+                    self.setting_scroll.scroll_to_item(self.setting_active);
+                }
+                "enter" => self.activate_setting_choice(cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if event.keystroke.key == "right"
+            && self.open_kind() == Some(PickerKind::HarnessModel)
+            && self.active >= self.model_rows_len(cx)
+        {
+            self.activate_model_row(cx);
+            cx.stop_propagation();
             return;
         }
         // ⌘1…⌘9 jump-picks the Nth visible model row (t3 modelPickerKeys;
@@ -2047,23 +2656,23 @@ impl Pickers {
             event.keystroke.modifiers.platform,
             event.keystroke.modifiers.control,
         );
-        let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
+
         match key {
             MenuKey::Escape => {
                 self.animate_close(cx);
                 cx.notify();
+                cx.stop_propagation();
             }
             MenuKey::Up | MenuKey::Down => {
                 let delta = if key == MenuKey::Up { -1 } else { 1 };
                 let count = match self.open_kind() {
                     Some(PickerKind::Branch) => self.filtered_ref_rows(cx).len().min(MAX_REF_ROWS),
                     Some(PickerKind::Checkout) => 2,
-                    // Keyboard nav walks the MODEL list only; the traits
-                    // chips below (reasoning ladder, model options) are
-                    // mouse-only.
-                    Some(PickerKind::HarnessModel) => self.model_rows_len(cx),
-                    Some(PickerKind::Traits) => 0, // merged into HarnessModel
-                    Some(PickerKind::Space) => self.filtered_space_rows(cx).len(),
+                    // Continue from model rows into the pinned settings triggers.
+                    Some(PickerKind::HarnessModel) => {
+                        self.model_rows_len(cx) + self.setting_groups(cx).len()
+                    }
+                    Some(PickerKind::Space) => self.filtered_space_rows(cx).len() + 1,
                     Some(PickerKind::Device) => self.filtered_device_rows(cx).len(),
                     None => 0,
                 };
@@ -2076,11 +2685,13 @@ impl Pickers {
                 if self.open_kind() == Some(PickerKind::HarnessModel)
                     && self.active < self.model_rows_len(cx)
                 {
-                    self.model_scroll.scroll_to_item(self.active);
+                    self.model_scroll
+                        .scroll_to_item(self.active, gpui::ScrollStrategy::Nearest);
                 }
                 cx.notify();
+                cx.stop_propagation();
             }
-            MenuKey::Enter if !search_focused => {
+            MenuKey::Enter | MenuKey::ModEnter => {
                 if self.open_kind() == Some(PickerKind::HarnessModel) {
                     self.activate_model_row(cx);
                 } else if self.open_kind() == Some(PickerKind::Checkout) {
@@ -2093,39 +2704,120 @@ impl Pickers {
                 } else {
                     self.on_search_submit(cx);
                 }
+                cx.stop_propagation();
             }
             _ => {}
         }
     }
 
+    fn menu_geometry(&self) -> popover::MenuGeometry {
+        self.mounted_kind()
+            .and_then(|kind| self.menu_geometry.get(&kind).copied())
+            .unwrap_or(popover::MenuGeometry {
+                height: 320.0,
+                below: false,
+            })
+    }
+
+    fn list_budget(&self, chrome: f32) -> f32 {
+        (self.menu_geometry().height - chrome).clamp(0.0, 224.0)
+    }
+
+    fn measure_trigger(&self, kind: PickerKind, cx: &Context<Self>) -> impl IntoElement {
+        let entity = cx.entity().downgrade();
+        // New-thread model and workspace menus open down, matching the
+        // centered composer's layout. In-thread menus retain adaptive placement.
+        let below = (self.title.is_some() || self.state.read(cx).selected_chat.is_none())
+            && matches!(
+                kind,
+                PickerKind::HarnessModel | PickerKind::Branch | PickerKind::Checkout
+            );
+        gpui::canvas(
+            move |bounds, window, cx| {
+                let mut geometry = popover::menu_geometry(
+                    f32::from(bounds.top()),
+                    f32::from(bounds.bottom()),
+                    f32::from(window.viewport_size().height),
+                );
+                let space_below = (f32::from(window.viewport_size().height - bounds.bottom())
+                    - 14.0)
+                    .clamp(0.0, 640.0);
+                // Prefer below on the new-chat canvas only when it can fit
+                // useful content. Tall drafts/attachments can put the trigger
+                // near the window bottom; retain adaptive placement there.
+                if below && space_below >= 180.0 {
+                    geometry = popover::MenuGeometry {
+                        height: space_below,
+                        below: true,
+                    };
+                }
+                entity
+                    .update(cx, |this, cx| {
+                        if kind == PickerKind::HarnessModel {
+                            this.model_trigger_bounds = Some(bounds);
+                            if this.mounted_kind() == Some(kind) && this.open_model_width.is_none()
+                            {
+                                this.open_model_width = Some(bounds.size.width);
+                                cx.notify();
+                            }
+                        }
+                        if this.menu_geometry.get(&kind) != Some(&geometry) {
+                            this.menu_geometry.insert(kind, geometry);
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
     // ---- render ----
 
+    #[allow(clippy::too_many_arguments)]
     fn trigger_chip(
         &self,
         kind: PickerKind,
         label: SharedString,
         set: bool,
         chip_icon: Option<(&'static str, Option<gpui::Hsla>)>,
+        // The chip never collapses while identity resolves (user report):
+        // `icon_loading` swaps the brand slot for the pixel-glyph loader
+        // (harness unknown), `label_loading` swaps the text for a ghost bar
+        // (model unknown).
+        icon_loading: bool,
+        label_loading: bool,
         suffix: Option<(SharedString, Option<gpui::Hsla>)>,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let id: &'static str = match kind {
+        let base = match kind {
             PickerKind::Branch => "picker-branch",
             PickerKind::Checkout => "picker-checkout",
             PickerKind::HarnessModel => "picker-model",
-            PickerKind::Traits => "picker-traits",
             PickerKind::Space => "picker-space",
             PickerKind::Device => "picker-device",
         };
+        // Hover state is keyed globally: two composers on screen (main +
+        // side chat) must not light each other's chips, so the key carries
+        // this picker's entity.
+        let id: SharedString = format!("{base}-{}", cx.entity_id()).into();
         let open = self.open_kind() == Some(kind);
         // Ghost pill (zeron composer/styles.tsx `pill`): `h-8 rounded-lg px-2.5
         // gap-1.5 text-[12px] font-medium text-muted-foreground`, icons size-4,
         // hover/open wash — no border, no caret; the actions row stays quiet.
         div()
-            .id(id)
+            .relative()
+            .child(self.measure_trigger(kind, cx))
+            .id(id.clone())
             .h(px(32.0))
-            .max_w(px(208.0))
+            .max_w(px(248.0))
+            .when(
+                kind == PickerKind::HarnessModel && self.mounted_kind() == Some(kind),
+                |chip| chip.when_some(self.open_model_width, |chip, width| chip.w(width)),
+            )
             // Shrinkable under row pressure — four footer chips share one
             // line; without min_w_0 they overflowed and painted overlapped.
             .min_w_0()
@@ -2133,14 +2825,21 @@ impl Pickers {
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .px(px(10.0))
+            // The model trigger sits immediately beside the attachment.
+            // Its own padding participates in that visible gap; footer and
+            // destination triggers keep their wider independent hit areas.
+            .px(px(if kind == PickerKind::HarnessModel {
+                6.0
+            } else {
+                10.0
+            }))
             .rounded(px(8.0))
-            .text_size(px(12.0))
+            .text_size(crate::typography::ui_rems(12.0))
             .font_weight(gpui::FontWeight::MEDIUM)
             // zeron composer/styles.tsx `pill`: `transition-colors` — the wash
             // and text brighten fade over 150ms.
             .text_color(motion::hover_blend(
-                id,
+                &id,
                 if set {
                     theme.text.opacity(0.9)
                 } else {
@@ -2151,9 +2850,9 @@ impl Pickers {
             .bg(if open {
                 theme.element_hover
             } else {
-                motion::hover_blend(id, gpui::transparent_black(), theme.element_hover)
+                motion::hover_blend(&id, gpui::transparent_black(), theme.element_hover)
             })
-            .on_hover(motion::hover_listener(id))
+            .on_hover(motion::hover_listener(id.clone()))
             .cursor_pointer()
             .on_mouse_down(
                 gpui::MouseButton::Left,
@@ -2162,21 +2861,42 @@ impl Pickers {
                 }),
             )
             .on_click(cx.listener(move |this, _, window, cx| this.toggle(kind, window, cx)))
-            .when_some(chip_icon, |el, (path, tint)| {
-                el.child(
-                    crate::icons::icon(path)
-                        .size(px(16.0))
-                        .text_color(tint.unwrap_or(theme.text_muted)),
-                )
+            .when(icon_loading, |el| {
+                el.child(div().flex_none().child(crate::loaders::mini_glyph_spinner(
+                    "picker-chip-loader",
+                    2.0,
+                    theme.glyph,
+                    cx.entity_id(),
+                    cx,
+                )))
             })
-            .child(div().min_w_0().truncate().child(label))
+            .when_some(
+                (!icon_loading).then_some(chip_icon).flatten(),
+                |el, (path, tint)| {
+                    el.child(
+                        crate::icons::icon(path)
+                            .size(px(16.0))
+                            .text_color(tint.unwrap_or(theme.text_muted)),
+                    )
+                },
+            )
+            .when(label_loading, |el| {
+                el.child(popover::skeleton_bar(56.0, cx.entity_id(), cx))
+            })
+            .when(!label_loading, |el| {
+                el.child(div().min_w_0().truncate().child(label))
+            })
             // The effort half of the combined model+effort chip (and the space
             // chip's "@ device" tag): muted, no icon — one button, two tones.
-            // `tint` overrides the muted tone (the offline warning).
+            // `tint` overrides the muted tone (the offline warning). Under row
+            // pressure the suffix yields FIRST (large shrink factor) so the
+            // model name — the run's identity — truncates last.
             .when_some(suffix, |el, (suffix, tint)| {
                 el.child(
                     div()
-                        .flex_none()
+                        .flex_shrink(1000.0)
+                        .min_w_0()
+                        .truncate()
                         .text_color(tint.unwrap_or(theme.text_muted.opacity(0.7)))
                         .child(suffix),
                 )
@@ -2196,8 +2916,12 @@ impl Pickers {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let open = self.open_kind() == Some(kind);
+        // Per-picker hover key, like the trigger chips.
+        let id: SharedString = format!("{id}-{}", cx.entity_id()).into();
         div()
-            .id(id)
+            .relative()
+            .child(self.measure_trigger(kind, cx))
+            .id(id.clone())
             .h(px(20.0))
             .max_w(px(280.0))
             .flex()
@@ -2205,20 +2929,20 @@ impl Pickers {
             .items_center()
             .gap(px(6.0))
             .px(px(8.0))
-            .rounded(px(6.0))
-            .text_size(px(12.0))
+            .rounded(px(FOOTER_CHIP_RADIUS))
+            .text_size(crate::typography::ui_rems(12.0))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(motion::hover_blend(
-                id,
+                &id,
                 theme.text_muted.opacity(0.7),
                 theme.text.opacity(0.8),
             ))
             .bg(if open {
                 theme.element_hover
             } else {
-                motion::hover_blend(id, gpui::transparent_black(), theme.element_hover)
+                motion::hover_blend(&id, gpui::transparent_black(), theme.element_hover)
             })
-            .on_hover(motion::hover_listener(id))
+            .on_hover(motion::hover_listener(id.clone()))
             .cursor_pointer()
             .on_mouse_down(
                 gpui::MouseButton::Left,
@@ -2230,12 +2954,14 @@ impl Pickers {
             .child(
                 crate::icons::icon(icon_path)
                     .size(px(12.0))
+                    .flex_none()
                     .text_color(theme.text_muted.opacity(0.7)),
             )
             .child(div().min_w_0().truncate().child(label))
             .child(
                 crate::icons::icon(crate::icons::ALT_ARROW_DOWN)
                     .size(px(12.0))
+                    .flex_none()
                     .text_color(theme.text_muted.opacity(0.5)),
             )
     }
@@ -2256,7 +2982,7 @@ impl Pickers {
             .items_center()
             .gap(px(6.0))
             .px(px(8.0))
-            .text_size(px(12.0))
+            .text_size(crate::typography::ui_rems(12.0))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(theme.text_muted.opacity(0.6))
             .child(
@@ -2267,13 +2993,11 @@ impl Pickers {
             .child(div().min_w_0().truncate().child(label))
     }
 
-    /// The new-session canvas's target row — device + project selector chips
-    /// under the canvas logo (their popovers anchor BELOW; the composer
-    /// footer carries only checkout + ref now, and sessions show their
-    /// target in the titlebar instead).
-    pub fn render_target_selectors(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// New-session destination controls. Machine and project form the
+    /// original chip-only cluster floating above the composer's trailing edge.
+    pub fn render_new_thread_target_selectors(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).clone();
-        let closing = self.open.closing_since();
+        let closing = (self.open.closing_since(), self.menu_geometry().below);
         let mut overlay: Option<(PickerKind, AnyElement)> = match self.mounted_kind() {
             Some(PickerKind::Space) => {
                 let content = self.render_space_popover(cx);
@@ -2323,18 +3047,19 @@ impl Pickers {
             cx,
         );
         div()
+            .flex_none()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(4.0))
-            .child(attach_overlay_below(
+            .child(attach_overlay_end(
                 device_chip,
                 &mut overlay,
                 PickerKind::Device,
                 "device-popover",
                 closing,
             ))
-            .child(attach_overlay_below(
+            .child(attach_overlay_end(
                 project_chip,
                 &mut overlay,
                 PickerKind::Space,
@@ -2344,42 +3069,105 @@ impl Pickers {
             .into_any_element()
     }
 
+    /// New-session Git controls. Checkout mode and branch form the original
+    /// chip-only cluster floating below the composer's leading edge.
+    pub fn render_new_thread_git_selectors(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let git = self
+            .state
+            .read(cx)
+            .selected_space_row()
+            .is_some_and(|space| space.git_detected);
+        if !git {
+            return None;
+        }
+        self.ensure_refs(false, cx);
+        let theme = Theme::of(cx).clone();
+        let closing = (self.open.closing_since(), self.menu_geometry().below);
+        let mut overlay: Option<(PickerKind, AnyElement)> = match self.mounted_kind() {
+            Some(PickerKind::Branch) => {
+                let content = self.render_branch_popover(cx);
+                Some((PickerKind::Branch, self.popover_frame(320.0, content, cx)))
+            }
+            Some(PickerKind::Checkout) => {
+                let content = self.render_checkout_popover(cx);
+                Some((PickerKind::Checkout, self.popover_frame(224.0, content, cx)))
+            }
+            _ => None,
+        };
+        let kind_icon = match (self.config.checkout, self.selected_ref_worktree().is_some()) {
+            (CheckoutKind::Local, false) => crate::icons::FOLDER,
+            _ => crate::icons::FOLDER_WITH_FILES,
+        };
+        let checkout_chip = self.footer_chip(
+            PickerKind::Checkout,
+            "picker-checkout",
+            kind_icon,
+            SharedString::from(self.checkout_label()),
+            &theme,
+            cx,
+        );
+        let branch_chip = self.footer_chip(
+            PickerKind::Branch,
+            "picker-branch",
+            crate::icons::GIT_BRANCH,
+            self.ref_label(),
+            &theme,
+            cx,
+        );
+        Some(
+            workspace_footer_row()
+                .child(attach_overlay_below(
+                    checkout_chip,
+                    &mut overlay,
+                    PickerKind::Checkout,
+                    "checkout-popover",
+                    closing,
+                ))
+                .child(attach_overlay_below(
+                    branch_chip,
+                    &mut overlay,
+                    PickerKind::Branch,
+                    "branch-popover",
+                    closing,
+                ))
+                .into_any_element(),
+        )
+    }
+
     /// The composer footer row: checkout-kind + ref, LEFT-aligned, only when
-    /// the picked (or session's) project has git. Device + project moved to
-    /// the new-session canvas ([`Self::render_target_selectors`]); sessions
-    /// name their target in the titlebar.
+    /// the picked (or session's) project has git. New sessions use the floating
+    /// chip clusters; sessions name their target in the titlebar.
     pub fn render_footer(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = Theme::of(cx).clone();
         // A selected chat whose workspace row hasn't synced yet (the moment
         // right after send mints it) still renders the DRAFT footer — the
         // values are identical, so the toolbar never blinks through a
         // half-empty locked state.
-        let (space, session) = {
+        let (space, session, change_request) = {
             let state = self.state.read(cx);
             let space = state.selected_space_row().cloned();
             let session = state
                 .selected_chat
                 .as_ref()
                 .and_then(|_| state.selected_chat_row().cloned());
-            (space, session)
+            let change_request = session
+                .as_ref()
+                .and_then(|chat| state.change_request_for_chat(chat).cloned());
+            (space, session, change_request)
         };
         let row = || {
-            // Symmetric: the container's 8px gap sits above the toolbar;
-            // bleeding 8 of the container's 16px bottom padding (mb -8)
-            // leaves 8 below — equal air on both sides of the row.
+            // The composer owns the row's animated reveal and negative bottom
+            // margin. Keeping that geometry outside this reusable content
+            // lets the new-thread route handoff collapse the footer without
+            // clipping its controls or changing its steady-state spacing.
             // `w_full` is load-bearing: without it the canvas layout sizes
             // the row to CONTENT, and the left cluster's flex_1 (basis 0)
             // collapsed to zero width — both clusters painted from the same
             // origin, chips overlapping (user report).
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .px(px(10.0))
-                .mb(px(-8.0))
+            workspace_footer_row().px(px(10.0))
         };
 
         if let Some(chat) = &session {
@@ -2395,8 +3183,7 @@ impl Pickers {
             } else {
                 (crate::icons::FOLDER, "Local checkout")
             };
-            // Mirrors the draft chips: checkout hugs the left edge, ref the
-            // right.
+            // Keep the same reading order and leading edge as the draft.
             let left = div()
                 .flex()
                 .flex_row()
@@ -2411,6 +3198,7 @@ impl Pickers {
                 .flex()
                 .flex_row()
                 .items_center()
+                .gap(px(4.0))
                 .min_w_0()
                 .child(Self::footer_label(
                     crate::icons::GIT_BRANCH,
@@ -2420,18 +3208,37 @@ impl Pickers {
                         .unwrap_or_else(|| SharedString::from("No ref")),
                     &theme,
                 ));
-            return Some(row().child(left).child(right).into_any_element());
+            // Checkout + branch stay together. PR and usage form the trailing
+            // status group, independently of the branch label's length.
+            return Some(
+                row()
+                    .pr_0()
+                    .child(left)
+                    .child(right)
+                    .child(div().flex_1().min_w_0())
+                    .when_some(change_request, |el, summary| {
+                        el.child(div().flex_none().child(
+                            crate::change_requests::pull_request_badge(
+                                "composer-pull-request".into(),
+                                summary,
+                                crate::change_requests::ChangeRequestBadgeSurface::Composer,
+                                &theme,
+                            ),
+                        ))
+                    })
+                    .into_any_element(),
+            );
         }
 
-        // New-session canvas: checkout + ref only, LEFT-aligned (device +
-        // project live under the canvas logo now).
+        // New-session draft: checkout + ref only, LEFT-aligned (device +
+        // project live in the row above the pill now).
         let git = space.as_ref().is_some_and(|s| s.git_detected);
         if !git {
             return None;
         }
         // Refs feed the draft labels — eager + idempotent.
         self.ensure_refs(false, cx);
-        let closing = self.open.closing_since();
+        let closing = (self.open.closing_since(), self.menu_geometry().below);
         let mut overlay: Option<(PickerKind, AnyElement)> = match self.mounted_kind() {
             Some(PickerKind::Branch) => {
                 let content = self.render_branch_popover(cx);
@@ -2441,8 +3248,7 @@ impl Pickers {
                 let content = self.render_checkout_popover(cx);
                 Some((PickerKind::Checkout, self.popover_frame(224.0, content, cx)))
             }
-            // Space/Device popovers mount on the canvas selectors
-            // (`render_target_selectors`), not here.
+            // Space/Device popovers mount in the floating row above the pill.
             _ => None,
         };
 
@@ -2467,8 +3273,8 @@ impl Pickers {
             &theme,
             cx,
         );
-        // Checkout on the left edge, ref on the right — the row's
-        // justify_between splits them (user request).
+        // Match the floating draft's adjacent checkout/ref pair, including
+        // while the newly created session is waiting for its workspace row.
         let left = div()
             .flex()
             .flex_row()
@@ -2486,7 +3292,7 @@ impl Pickers {
             .flex_row()
             .items_center()
             .min_w_0()
-            .child(attach_overlay_end(
+            .child(attach_overlay(
                 ref_chip,
                 &mut overlay,
                 PickerKind::Branch,
@@ -2497,19 +3303,41 @@ impl Pickers {
     }
 
     fn popover_frame(&self, width: f32, content: AnyElement, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::of(cx).clone();
+        let theme = Theme::of(cx).for_popup();
         popover::popover_card(&theme)
             .id("composer-picker")
             .role(gpui::Role::Dialog)
             .aria_label("Choose work settings")
             .w(px(width))
             // zeron caps its tallest picker at min(640px, 75vh).
-            .max_h(px(640.0))
+            .max_h(px(self.menu_geometry().height))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.on_key_down(event, window, cx)
             }))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close(cx)))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if this.is_open() && !this.focus.contains_focused(window, cx) {
+                        window.focus(&this.focus, cx);
+                    }
+                }),
+            )
+            .on_mouse_down_out(
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    if this.setting_menu.is_some()
+                        && this
+                            .setting_bounds
+                            .is_some_and(|bounds| bounds.contains(&event.position))
+                    {
+                        return;
+                    }
+                    this.dismiss(cx);
+                    if this.focus.contains_focused(window, cx) {
+                        window.blur();
+                    }
+                }),
+            )
             .flex()
             .flex_col()
             .child(content)
@@ -2525,17 +3353,40 @@ impl Pickers {
         content: AnyElement,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = Theme::of(cx).clone();
+        let theme = Theme::of(cx).for_popup();
         popover::popover_card_flush(&theme)
             .id("composer-model-picker")
             .role(gpui::Role::Dialog)
             .aria_label("Choose agent and model")
             .w(px(width))
+            .h(px(self.menu_geometry().height.min(self.open_model_height)))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.on_key_down(event, window, cx)
             }))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close(cx)))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if this.is_open() && !this.focus.contains_focused(window, cx) {
+                        window.focus(&this.focus, cx);
+                    }
+                }),
+            )
+            .on_mouse_down_out(
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    if this.setting_menu.is_some()
+                        && this
+                            .setting_bounds
+                            .is_some_and(|bounds| bounds.contains(&event.position))
+                    {
+                        return;
+                    }
+                    this.dismiss(cx);
+                    if this.focus.contains_focused(window, cx) {
+                        window.blur();
+                    }
+                }),
+            )
             .flex()
             .flex_col()
             .child(content)
@@ -2569,9 +3420,11 @@ impl Pickers {
                     .hover(|s| s.bg(theme.element_hover))
                     .on_click(cx.listener(move |this, _, _, cx| match kind {
                         PickerKind::Branch | PickerKind::Checkout => this.ensure_refs(true, cx),
-                        PickerKind::HarnessModel | PickerKind::Traits => {
+                        PickerKind::HarnessModel => {
                             this.harnesses = Loadable::Idle;
                             this.models.clear();
+                            this.model_refresh_errors.clear();
+                            this.catalog_rev += 1;
                             this.ensure_harnesses(false, cx);
                         }
                         // Projects/devices load nothing; no retry surface exists.
@@ -2582,15 +3435,48 @@ impl Pickers {
             .into_any_element()
     }
 
+    /// The virtualized list's plain scroll handle (bounds/offset for the
+    /// floating scrollbar; `UniformList` tracks it internally).
+    fn model_scroll_base(&self) -> gpui::ScrollHandle {
+        self.model_scroll.0.borrow().base_handle.clone()
+    }
+
+    /// The scroll handle of whichever picker menu is mounted. The popups are
+    /// mutually exclusive: the model list owns its virtualized handle, the
+    /// plain-div menus (branch / project / device) share `menu_scroll`.
+    /// Keys on the MOUNTED menu, not `open_kind` — popovers keep rendering
+    /// through the exit animation, and the rail must keep measuring the
+    /// closing menu's own handle, not `menu_scroll`'s idle geometry.
+    fn active_menu_scroll(&self) -> gpui::ScrollHandle {
+        if self.mounted_kind() == Some(PickerKind::HarnessModel) {
+            self.model_scroll_base()
+        } else {
+            self.menu_scroll.clone()
+        }
+    }
+
+    /// The list-hover half of the rail treatment; the strip's own hover,
+    /// press, drag, and mouse-up listeners come from [`popover::rail`].
+    fn on_menu_list_hover(
+        &mut self,
+        hovered: &bool,
+        _window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.menu_bar.set_list_hovered(*hovered) {
+            cx.notify();
+        }
+    }
+
     /// The ref picker (t3code BranchToolbarBranchSelector): search on top,
     /// rows with right-aligned muted `current`/`worktree` tags, and a
     /// "Showing X of Y refs" footer when the list is capped.
     fn render_branch_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::of(cx).clone();
+        let theme = Theme::of(cx).for_popup();
         if self.state.read(cx).selected_space_row().is_none() {
             return div()
                 .p(px(Theme::SPACE_SM))
-                .text_size(px(12.0))
+                .text_size(crate::typography::ui_rems(12.0))
                 .text_color(theme.text_faint)
                 .child(SharedString::from("No project selected"))
                 .into_any_element();
@@ -2607,80 +3493,89 @@ impl Pickers {
             .selected_chat_row()
             .and_then(|c| c.branch.clone());
         let switching = self.switching.clone();
-        let body: AnyElement =
-            match &self.refs {
-                Loadable::Loading | Loadable::Idle => {
-                    popover::skeleton_rows("branch-skeleton", &theme, 4, cx.entity_id(), cx)
-                }
-                Loadable::Error(message) => {
-                    let message = message.clone();
-                    self.retry_row("branch-retry", &message, PickerKind::Branch, &theme, cx)
-                }
-                Loadable::Ready(_) if rows.is_empty() => div()
-                    .p(px(Theme::SPACE_SM))
-                    .text_size(px(12.0))
-                    .text_color(theme.text_faint)
-                    .child(SharedString::from("No refs found."))
-                    .into_any_element(),
-                Loadable::Ready(_) => {
-                    let active = self.active;
-                    let selected = session_branch.or_else(|| self.config.branch.clone());
-                    div()
-                        .id("branch-list")
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .max_h(px(224.0))
-                        .overflow_y_scroll()
-                        .children(rows.into_iter().take(MAX_REF_ROWS).enumerate().map(
-                            |(ix, row)| {
-                                let label: SharedString = row.name.clone().into();
-                                let is_selected = selected.as_deref() == Some(row.name.as_str());
-                                // Right-aligned muted tag (t3code `text-[10px]
-                                // text-muted-foreground/45`): current beats worktree.
-                                let tag: Option<&'static str> = if row.current {
-                                    Some("current")
-                                } else if row.worktree_path.is_some() {
-                                    Some("worktree")
-                                } else {
-                                    None
-                                };
-                                let is_switching = switching.as_deref() == Some(row.name.as_str());
-                                popover::menu_row_nav(
-                                    &theme,
-                                    is_selected,
-                                    ix == active,
-                                    format!("branch-row-{ix}"),
-                                )
-                                .id(("branch-row", ix))
-                                .when(switching.is_some(), |el| el.opacity(0.55))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.pick_ref(row.clone(), cx);
-                                }))
-                                .child(div().flex_1().min_w_0().truncate().child(label))
-                                .when(is_switching, |el| {
-                                    el.child(
-                                        div()
-                                            .flex_none()
-                                            .text_size(px(10.0))
-                                            .text_color(theme.text_muted.opacity(0.6))
-                                            .child(SharedString::from("switching…")),
+        let scrollbar = popover::rail(self, "branch-scrollbar", &theme, cx);
+        let body: AnyElement = match &self.refs {
+            Loadable::Loading | Loadable::Idle => {
+                popover::skeleton_rows("branch-skeleton", &theme, 4, cx.entity_id(), cx)
+            }
+            Loadable::Error(message) => {
+                let message = message.clone();
+                self.retry_row("branch-retry", &message, PickerKind::Branch, &theme, cx)
+            }
+            Loadable::Ready(_) if rows.is_empty() => div()
+                .p(px(Theme::SPACE_SM))
+                .text_size(crate::typography::ui_rems(12.0))
+                .text_color(theme.text_faint)
+                .child(SharedString::from("No refs found."))
+                .into_any_element(),
+            Loadable::Ready(_) => {
+                let active = self.active;
+                let selected = session_branch.or_else(|| self.config.branch.clone());
+                popover::menu_scroll_host("branch-list-host")
+                    .on_hover(cx.listener(Self::on_menu_list_hover))
+                    .child(popover::faded_menu_list(
+                        &self.menu_scroll,
+                        popover::menu_scroll_list("branch-list", &self.menu_scroll)
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .max_h(px(self.list_budget(144.0)))
+                            .children(rows.into_iter().take(MAX_REF_ROWS).enumerate().map(
+                                |(ix, row)| {
+                                    let label: SharedString = row.name.clone().into();
+                                    let is_selected =
+                                        selected.as_deref() == Some(row.name.as_str());
+                                    // Right-aligned muted tag (t3code `text-[10px]
+                                    // text-muted-foreground/45`): current beats worktree.
+                                    let tag: Option<&'static str> = if row.current {
+                                        Some("current")
+                                    } else if row.worktree_path.is_some() {
+                                        Some("worktree")
+                                    } else {
+                                        None
+                                    };
+                                    let is_switching =
+                                        switching.as_deref() == Some(row.name.as_str());
+                                    popover::menu_row_nav(
+                                        &theme,
+                                        is_selected,
+                                        ix == active,
+                                        format!("branch-row-{ix}"),
                                     )
-                                })
-                                .when_some(tag, |el, tag| {
-                                    el.child(
-                                        div()
-                                            .flex_none()
-                                            .text_size(px(10.0))
-                                            .text_color(theme.text_muted.opacity(0.45))
-                                            .child(SharedString::from(tag)),
+                                    .id(("branch-row", ix))
+                                    .when(switching.is_some(), |el| el.opacity(0.55))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.pick_ref(row.clone(), cx);
+                                    }))
+                                    .child(div().flex_1().min_w_0().truncate().child(label))
+                                    .when(is_switching, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_none()
+                                                .text_size(crate::typography::ui_rems(10.0))
+                                                .text_color(theme.text_muted)
+                                                .child(SharedString::from("switching…")),
+                                        )
+                                    })
+                                    .when_some(
+                                        tag,
+                                        |el, tag| {
+                                            el.child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_size(crate::typography::ui_rems(10.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child(SharedString::from(tag)),
+                                            )
+                                        },
                                     )
-                                })
-                            },
-                        ))
-                        .into_any_element()
-                }
-            };
+                                },
+                            )),
+                    ))
+                    .children(scrollbar)
+                    .into_any_element()
+            }
+        };
         let mut popover = div()
             .flex()
             .flex_col()
@@ -2694,7 +3589,7 @@ impl Pickers {
                     div()
                         .px(px(Theme::SPACE_SM))
                         .py(px(4.0))
-                        .text_size(px(11.0))
+                        .text_size(crate::typography::ui_rems(11.0))
                         .text_color(theme.danger.opacity(0.9))
                         .child(SharedString::from(error.clone())),
                 ),
@@ -2706,7 +3601,7 @@ impl Pickers {
                     div()
                         .px(px(Theme::SPACE_SM))
                         .py(px(4.0))
-                        .text_size(px(11.0))
+                        .text_size(crate::typography::ui_rems(11.0))
                         .text_color(theme.text_faint)
                         .child(SharedString::from(format!(
                             "Showing {shown} of {total} refs"
@@ -2720,7 +3615,7 @@ impl Pickers {
     /// The checkout-kind dropdown (t3code BranchToolbarEnvModeSelector): two
     /// rows — "Current checkout"/"Current worktree" (local) and "New worktree".
     fn render_checkout_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::of(cx).clone();
+        let theme = Theme::of(cx).for_popup();
         let has_worktree = self.selected_ref_worktree().is_some();
         let local_label: &'static str = if has_worktree {
             "Current worktree"
@@ -2779,31 +3674,25 @@ impl Pickers {
             .into_any_element()
     }
 
-    /// The combined harness + model switcher (zeron harness-model-picker.tsx):
-    /// a vertical harness rail of square brand-icon tabs on the left, the
-    /// viewed harness's models on the right. On an existing chat the other
-    /// tabs stay visible but disabled — the lock reads as a rule.
-    /// The harness/model picker (t3code ModelPickerContent): an icons-only
-    /// harness rail on the left (favorites star on top), a search box over
-    /// the model list on the right. Rows are two lines — model name over the
-    /// harness icon + name (t3 `showProvider`, replacing the description) —
-    /// with a ⌘N jump chip and a star toggle trailing. Searching hides the
-    /// rail and spans every harness.
+    /// Model picker with favorites and harness tabs above a scoped search.
+    /// Existing chats show only their own harness tab and models.
     fn render_harness_model_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        const HEIGHT: f32 = 346.0; // t3 max-h-86.5
+        let height = self.menu_geometry().height.min(self.open_model_height);
+        let (list_height, tray_height) = model_menu_budgets(height, self.setting_groups(cx).len());
 
-        let theme = Theme::of(cx).clone();
+        let theme = Theme::of(cx).for_popup();
 
-        // Catalog-level loading/error take over the whole card.
+        // Catalog-level loading/error take over the whole card — the tabs ARE
+        // the catalog, so there is nothing stable to draw above the skeleton.
         match &self.harnesses {
             Loadable::Loading | Loadable::Idle => {
                 return div()
-                    .h(px(HEIGHT))
+                    .h(px(list_height))
                     .p(px(8.0))
-                    .child(popover::skeleton_rows(
+                    .child(popover::skeleton_menu_rows(
                         "harness-skeleton",
                         &theme,
-                        4,
+                        5,
                         cx.entity_id(),
                         cx,
                     ))
@@ -2812,7 +3701,7 @@ impl Pickers {
             Loadable::Error(message) => {
                 let message = message.clone();
                 return div()
-                    .h(px(HEIGHT))
+                    .h(px(list_height))
                     .p(px(8.0))
                     .child(self.retry_row(
                         "harness-retry",
@@ -2826,123 +3715,139 @@ impl Pickers {
             Loadable::Ready(_) => {}
         }
 
-        let locked = self.harness_locked(cx);
         let effective = self.effective_harness(cx);
         let model_scroll = self.model_scroll.clone();
         let query = self.search.read(cx).text().trim().to_string();
         let searching = !query.is_empty();
-        let favorites_view = !searching && self.model_rail == ModelRail::Favorites;
+        let favorites_view = self.model_rail == ModelRail::Favorites;
         let descriptors = self.rail_descriptors(cx);
-        let rows = self.visible_model_rows(cx);
-        let active = self.active;
-        let selected_id = self.selected_model(cx).map(|m| m.id.clone());
-
-        // ── rail: icons only (t3 ModelPickerSidebar) — the favorites star,
-        //    a divider, one brand icon per harness. The selected tab wears a
-        //    3px accent bar hugging the rail's right edge. Hidden while a
-        //    search is live (the query spans every harness).
-        let rail: Option<AnyElement> = (!searching).then(|| {
-            let mut column = div()
-                .w(px(44.0))
-                .flex_none()
-                .p(px(4.0))
+        // No-agents empty state: the catalog loaded but offers nothing
+        // runnable (every enabled harness is missing its CLI, or nothing is
+        // enabled) and there's no committed chat harness to force-include —
+        // guidance instead of an empty tab row.
+        if descriptors.is_empty() {
+            return div()
+                .p(px(16.0))
                 .flex()
                 .flex_col()
-                .gap(px(4.0));
-            column = column.child(
-                div()
-                    .id("model-rail-favorites")
-                    .relative()
-                    .w(px(36.0))
-                    .h(px(36.0))
-                    .rounded(px(8.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .when(!favorites_view, |el| {
-                        el.hover(|s| s.bg(crate::theme::ink(0.06)))
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.model_rail = ModelRail::Favorites;
-                        // Anchor on the selected row when it's starred, else
-                        // the top — never a stray second highlight.
-                        this.active = this.selected_model_index(cx);
-                        this.model_scroll.set_offset(gpui::Point::default());
-                        this.model_scroll.scroll_to_item(this.active);
-                        cx.notify();
-                    }))
-                    .child(
-                        crate::icons::icon(crate::icons::STAR_BOLD)
-                            .size(px(17.0))
-                            .text_color(if favorites_view {
-                                theme.text
-                            } else {
-                                theme.text_muted.opacity(0.75)
-                            }),
-                    )
-                    .when(favorites_view, |el| {
-                        el.child(rail_indicator(picker_purple(&theme)))
-                    }),
-            );
-            // Full-bleed divider, aligned with the search row's bottom
-            // hairline (see the height math there) — one line across.
-            column = column.child(
-                div()
-                    .h(px(1.0))
-                    .mx(px(-4.0))
-                    .my(px(1.0))
-                    .bg(crate::theme::hairline(0.08)),
-            );
-            for (ix, descriptor) in descriptors.iter().enumerate() {
-                let harness = descriptor.id;
-                let is_viewed = !favorites_view && effective == Some(harness);
-                let is_disabled = locked && effective != Some(harness);
-                let (icon_path, tint) = harness_brand_icon(harness);
-                column = column.child(
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    crate::icons::icon(crate::icons::TERMINAL)
+                        .size(px(20.0))
+                        .text_color(theme.text_muted),
+                )
+                .child(
+                    div()
+                        .text_size(crate::typography::ui_rems(13.0))
+                        .text_color(theme.text)
+                        .child(SharedString::from("No agents available")),
+                )
+                .child(
+                    div()
+                        .text_size(crate::typography::ui_rems(12.0))
+                        .text_color(theme.text_muted)
+                        .text_center()
+                        .child(SharedString::from(
+                            "Enable an installed agent in Settings → Providers, \
+                             or install an agent CLI.",
+                        )),
+                )
+                .into_any_element();
+        }
+        let rows = self.model_rows(cx);
+
+        // ── tabs: the favorites star, then one brand icon per harness —
+        //    ACROSS THE TOP (user request; was a left rail). The
+        //    viewed tab wears a 2px accent bar sitting on the row's bottom
+        //    hairline. Tabs never hide: a live search only filters the
+        //    viewed tab's list, so switching tabs re-scopes the same query.
+        let mut tabs = div()
+            .flex_none()
+            .h(px(40.0))
+            .px(px(popover::CARD_INSET))
+            .border_b_1()
+            .border_color(crate::theme::hairline(0.08))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0));
+        tabs = tabs.child(
+            div()
+                .id("model-tab-favorites")
+                .relative()
+                .w(px(32.0))
+                .h(px(32.0))
+                .rounded(px(popover::MENU_ITEM_RADIUS))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .when(!favorites_view, |el| {
+                    el.hover(|s| s.bg(crate::theme::ink(0.06)))
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.setting_menu = None;
+                    this.model_rail = ModelRail::Favorites;
+                    // Anchor on the selected row when it's starred, else
+                    // the top — never a stray second highlight.
+                    this.active = this.selected_model_index(cx);
+                    this.model_scroll_base().set_offset(gpui::Point::default());
+                    this.model_scroll
+                        .scroll_to_item(this.active, gpui::ScrollStrategy::Nearest);
+                    cx.notify();
+                }))
+                .child(
+                    crate::icons::icon(crate::icons::STAR_BOLD)
+                        .size(px(15.0))
+                        .text_color(if favorites_view {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        }),
+                )
+                .when(favorites_view, |el| el.child(tab_indicator(theme.accent))),
+        );
+        for (ix, descriptor) in descriptors.iter().enumerate() {
+            let harness = descriptor.id;
+            let is_viewed = !favorites_view && effective == Some(harness);
+            let (icon_path, tint) = harness_brand_icon(harness);
+            tabs =
+                tabs.child(
                     div()
                         .id(("harness-tab", ix))
                         .relative()
-                        .w(px(36.0))
-                        .h(px(36.0))
-                        .rounded(px(8.0))
+                        .w(px(32.0))
+                        .h(px(32.0))
+                        .rounded(px(popover::MENU_ITEM_RADIUS))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .when(is_disabled, |el| el.opacity(0.35))
-                        .when(!is_disabled, |el| el.cursor_pointer())
-                        .when(!is_disabled && !is_viewed, |el| {
-                            el.hover(|s| s.bg(crate::theme::ink(0.06)))
-                        })
+                        .cursor_pointer()
+                        .when(!is_viewed, |el| el.hover(|s| s.bg(crate::theme::ink(0.06))))
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            this.setting_menu = None;
                             this.model_rail = ModelRail::Harness;
                             this.pick_harness(harness, cx);
                             cx.notify();
                         }))
-                        .child(crate::icons::icon(icon_path).size(px(18.0)).text_color(
+                        .child(crate::icons::icon(icon_path).size(px(16.0)).text_color(
                             tint.unwrap_or(if is_viewed {
                                 theme.text
                             } else {
                                 theme.text_muted
                             }),
                         ))
-                        .when(is_viewed, |el| {
-                            el.child(rail_indicator(picker_purple(&theme)))
-                        }),
+                        .when(is_viewed, |el| el.child(tab_indicator(theme.accent))),
                 );
-            }
-            column.into_any_element()
-        });
+        }
 
-        // ── search row: icon + borderless input over a FULL-BLEED hairline
-        //    (it meets the rail's divider at the same y, one line across the
-        //    card — user request; no accent tint). Height matches the rail's
-        //    star tab band exactly: 4px pad + 36px tab + 4px gap + 1px
-        //    divider margin = the hairline at y 45–46, same as this row's
-        //    inside-drawn bottom border at h 46.
+        // ── search row: icon + borderless input over a full-bleed hairline.
+        //    The placeholder names the scope — the query never leaves the
+        //    viewed tab (user request; the old global search hid the rail).
         let search_row = div()
             .flex_none()
-            .h(px(46.0))
+            .h(px(40.0))
             .px(px(10.0))
             .border_b_1()
             .border_color(crate::theme::hairline(0.08))
@@ -2954,182 +3859,50 @@ impl Pickers {
                 crate::icons::icon(crate::icons::MAGNIFER)
                     .size(px(14.0))
                     .flex_none()
-                    .text_color(theme.text_muted.opacity(0.7)),
+                    .text_color(theme.text_muted),
             )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(13.0))
+                    .text_size(crate::typography::ui_rems(13.0))
                     .child(self.search.clone()),
             );
 
-        // ── model rows, flat — the scroll container's direct children so
-        //    keyboard `scroll_to_item(active)` maps 1:1.
+        // ── model rows: a VIRTUALIZED uniform list — only the visible slice
+        //    renders, so a 7k-model catalog scrolls as smoothly as seven
+        //    (field report: the un-virtualized stack was the picker's lag).
+        //    Keyboard nav scrolls via the UniformListScrollHandle.
         let effective_models = effective.and_then(|h| self.models.get(&h));
-        let list_children: Vec<AnyElement> = if !rows.is_empty() {
-            rows.iter()
-                .enumerate()
-                .map(|(ix, row)| {
-                    let is_selected = Some(row.harness) == effective
-                        && selected_id.as_deref() == Some(row.model.id.as_str());
-                    let is_active = ix == active;
-                    let is_fav = self.defaults.is_favorite(row.harness, &row.model.id);
-                    let (icon_path, tint) = harness_brand_icon(row.harness);
-                    let label: SharedString = row.model.label.clone().into();
-                    let harness_name = row.harness_name.clone();
-                    let harness = row.harness;
-                    let star_model = row.model.id.clone();
-                    let is_selectable = row.model.readiness.selectable();
-                    let (readiness_badge, readiness_tone, readiness_detail) =
-                        model_readiness_presentation(&row.model.readiness);
-                    let readiness_color = match readiness_tone {
-                        ReadinessTone::Success => theme.success,
-                        ReadinessTone::Danger => theme.danger,
-                        ReadinessTone::Warning => theme.warning,
-                    };
-                    let mut el = div()
-                        .id(("model-row", ix))
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.0))
-                        .when(is_selectable, |el| el.cursor_pointer())
-                        .when(!is_selectable, |el| el.opacity(0.58));
-                    // ONE moving highlight (t3/Base-UI combobox): hovering
-                    // moves the keyboard cursor instead of painting its own
-                    // wash, so hover + arrow cursor can never wear two
-                    // washes at once. Selection is the distinct stronger
-                    // treatment (wash + ring).
-                    if is_selected {
-                        el = el
-                            .bg(crate::theme::card_selected_bg())
-                            .shadow(crate::theme::card_selected_shadows());
-                    } else if is_active {
-                        el = el.bg(crate::theme::ink(0.05));
-                    }
-                    el = el.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        if *hovered && this.active != ix {
-                            this.active = ix;
-                            cx.notify();
-                        }
-                    }));
-                    el = el
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.activate_model_index(ix, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(px(12.5))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.text)
-                                                .child(label),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .px(px(6.0))
-                                                .py(px(1.0))
-                                                .rounded_full()
-                                                .bg(readiness_color.opacity(0.11))
-                                                .text_size(px(9.5))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(readiness_color)
-                                                .child(readiness_badge),
-                                        ),
-                                )
-                                .child(
-                                    // Harness identity subline (t3
-                                    // `showProvider`) — replaces the model
-                                    // description.
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            crate::icons::icon(icon_path)
-                                                .size(px(11.0))
-                                                .flex_none()
-                                                .text_color(
-                                                    tint.unwrap_or(theme.text_muted.opacity(0.7)),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(px(11.0))
-                                                .text_color(theme.text_muted.opacity(0.7))
-                                                .child(harness_name),
-                                        ),
-                                )
-                                .when_some(readiness_detail, |column, detail| {
-                                    column.child(
-                                        div()
-                                            .w_full()
-                                            .text_size(px(10.5))
-                                            .text_color(readiness_color)
-                                            .child(detail),
-                                    )
-                                }),
-                        );
-                    if is_selectable && ix < 9 {
-                        el = el.child(popover::kbd_hint(&theme, &format!("⌘{}", ix + 1)));
-                    }
-                    el = el.child(
-                        div()
-                            .id(("model-star", ix))
-                            .flex_none()
-                            .w(px(22.0))
-                            .h(px(22.0))
-                            .rounded(px(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(crate::theme::ink(0.08)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_model_favorite(harness, &star_model, cx);
-                            }))
-                            .child(
-                                crate::icons::icon(if is_fav {
-                                    crate::icons::STAR_BOLD
-                                } else {
-                                    crate::icons::STAR
+        let model_list: Option<AnyElement> = if !rows.is_empty() {
+            let entity = cx.entity();
+            let row_data = rows.clone();
+            Some(
+                gpui::uniform_list(
+                    "model-menu-scroll",
+                    rows.len(),
+                    move |range, _window, app| {
+                        entity.update(app, |this, cx| {
+                            range
+                                .filter_map(|ix| {
+                                    row_data
+                                        .get(ix)
+                                        .map(|row| this.render_model_row(ix, row, cx))
                                 })
-                                .size(px(13.0))
-                                .text_color(if is_fav {
-                                    theme.warning
-                                } else {
-                                    theme.text_muted.opacity(0.45)
-                                }),
-                            ),
-                    );
-                    el.into_any_element()
-                })
-                .collect()
+                                .collect::<Vec<AnyElement>>()
+                        })
+                    },
+                )
+                .size_full()
+                .px(px(popover::CARD_INSET))
+                .track_scroll(&model_scroll)
+                .into_any_element(),
+            )
+        } else {
+            None
+        };
+        let list_children: Vec<AnyElement> = if !rows.is_empty() {
+            Vec::new()
         } else if searching {
             vec![empty_list_note(&theme, "No models found")]
         } else if favorites_view {
@@ -3149,201 +3922,1200 @@ impl Pickers {
                         cx,
                     )]
                 }
-                _ => vec![popover::skeleton_rows(
+                _ => vec![popover::skeleton_menu_rows(
                     "model-skeleton",
                     &theme,
-                    4,
+                    5,
                     cx.entity_id(),
                     cx,
                 )],
             }
         };
 
-        let pane = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            // A whisper of wash lifts the pane off the rail (t3
-            // `bg-muted/40` + `border-l border-border/70`).
+        let refresh_error = effective
+            .and_then(|harness| self.model_refresh_errors.get(&harness))
+            .filter(|_| !rows.is_empty())
+            .cloned()
+            .map(|message| {
+                self.retry_row(
+                    "model-refresh-retry",
+                    &message,
+                    PickerKind::HarnessModel,
+                    &theme,
+                    cx,
+                )
+            });
+
+        let model_scrollbar = popover::rail(self, "model-scrollbar", &theme, cx);
+        let list_host = div()
+            .id("model-list-scroll-host")
+            .relative()
+            .flex_none()
+            .h(px(list_height))
+            .py(px(popover::CARD_INSET))
+            // A whisper of wash keeps the scrolling band readable between
+            // the pinned chrome above and the traits tray below.
             .bg(crate::theme::ink(0.02))
-            .when(rail.is_some(), |el| {
-                el.border_l_1().border_color(crate::theme::hairline(0.07))
+            .on_hover(cx.listener(Self::on_menu_list_hover))
+            .child(match model_list {
+                Some(list) => {
+                    popover::faded_menu_list(&self.model_scroll_base(), list).into_any_element()
+                }
+                // Empty/loading/error notes: a plain static stack.
+                None => div()
+                    .id("model-menu-scroll")
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .px(px(popover::CARD_INSET))
+                    .children(list_children)
+                    .into_any_element(),
             })
-            .child(search_row)
-            .child(
-                div().flex_1().min_h_0().py(px(6.0)).child(
-                    div()
-                        .id("model-menu-scroll")
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .px(px(6.0))
-                        .overflow_y_scroll()
-                        .track_scroll(&model_scroll)
-                        .children(list_children),
-                ),
-            );
+            // Absolute child: the hit rail and thumb float above the
+            // scroll content without consuming any list width.
+            .children(model_scrollbar);
+
+        // ── traits tray: the reasoning ladder + model options PINNED under
+        //    the list (the separate Traits popover folded in here — user
+        //    request). Hidden entirely when the selected model has neither.
+        let has_tray = self.title.is_none()
+            && (!self.trait_ladder(cx).is_empty()
+                || self
+                    .selected_model(cx)
+                    .is_some_and(|m| !m.options.is_empty()));
+        let tray: Option<AnyElement> = has_tray.then(|| {
+            let sections = self.render_traits_sections(cx);
+            div()
+                .id("model-traits-tray")
+                .flex_none()
+                .border_t_1()
+                .border_color(crate::theme::hairline(0.08))
+                // Long option stacks scroll inside the tray rather than
+                // growing the card past the viewport.
+                .h(px(tray_height))
+                .overflow_y_scroll()
+                .px(px(popover::CARD_INSET))
+                .child(sections)
+                .into_any_element()
+        });
 
         div()
-            .h(px(HEIGHT))
             .flex()
-            .flex_row()
-            .items_stretch()
-            .children(rail)
-            .child(pane)
+            .flex_col()
+            .child(tabs)
+            .child(search_row)
+            .children(refresh_error)
+            .child(list_host)
+            .children(tray)
             .into_any_element()
     }
 
-    /// The traits dropdown body (t3code TraitsPicker): the reasoning ladder
-    /// plus every advertised model option as headed sections of menu ROWS —
-    /// label, a "Default" badge on the section's default choice, and the
-    /// trailing check on the selected row. Sections split by hairline
-    /// separators. Selecting keeps the menu open for multi-adjust.
-    fn render_traits_sections(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::of(cx).clone();
-        let Some(model) = self.selected_model(cx).cloned() else {
-            return popover::skeleton_rows("traits-skeleton", &theme, 3, cx.entity_id(), cx);
-        };
-        let levels = self.trait_ladder(cx);
-        // Display the effective level (draft pick or the chat's config), so
-        // the ladder check mirrors the chip summary.
-        let current = self.effective_reasoning(cx);
-
-        let mut sections: Vec<AnyElement> = Vec::new();
-        if !levels.is_empty() {
-            let default_level = default_reasoning(&levels);
-            sections.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    // 2px row gap — the menu-column rhythm everywhere else
-                    // (model list, device switcher); without it adjacent
-                    // hover/selected washes fuse into one blob (user report).
-                    .gap(px(2.0))
-                    .child(popover::menu_heading(&theme, "Reasoning"))
-                    .children(levels.into_iter().enumerate().map(|(ix, level)| {
-                        let is_active = current == Some(level);
-                        let is_default = default_level == Some(level);
-                        let mut row =
-                            popover::menu_row(&theme, is_active, format!("trait-reasoning-{ix}"))
-                                .id(("reasoning-row", ix))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.pick_reasoning(level, cx);
-                                }))
-                                .child(SharedString::from(reasoning_label(level)));
-                        row = row.child(div().flex_1());
-                        if is_default {
-                            row = row.child(default_badge(&theme));
-                        }
-                        row
-                    }))
-                    .into_any_element(),
-            );
+    /// One model row for the virtualized list. `ix` is the row's GLOBAL index
+    /// (⌘N chips, hover-cursor, and activation all key on it). The 2px
+    /// inter-row gap is baked into each item's bottom padding so every item
+    /// is the same height (uniform_list measures the first).
+    fn render_model_row(
+        &mut self,
+        ix: usize,
+        row: &ModelRowData,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::of(cx).for_popup();
+        let effective = self.effective_harness(cx);
+        let is_selected = Some(row.harness) == effective
+            && self
+                .effective_model_id(cx)
+                .or_else(|| self.selected_model(cx).map(|m| m.id.as_str()))
+                == Some(row.model.id.as_str());
+        let is_active = ix == self.active;
+        let is_fav = self.defaults.is_favorite(row.harness, &row.model.id);
+        let (icon_path, tint) = harness_brand_icon(row.harness);
+        let label: SharedString = row.model.label.clone().into();
+        let harness_name = row.harness_name.clone();
+        let harness = row.harness;
+        let star_model = row.model.id.clone();
+        // Rows show only the model name. The description appears only to
+        // tell identically-named rows apart (field report: "GLM-5.2" exists
+        // under 64 connected opencode providers, whose driver ships the
+        // provider name in `description`).
+        let attribution: Option<SharedString> = row
+            .model
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| {
+                row.ambiguous && !d.is_empty() && !d.eq_ignore_ascii_case(harness_name.as_ref())
+            })
+            .map(|d| SharedString::from(d.to_owned()));
+        let compact = self.model_rail == ModelRail::Harness;
+        let mut el = div()
+            .id(("model-row", ix))
+            .px(px(8.0))
+            .py(px(if compact { 5.0 } else { 6.0 }))
+            .rounded(px(popover::MENU_ITEM_RADIUS))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .cursor_pointer();
+        // ONE moving highlight (t3/Base-UI combobox): hovering moves the
+        // keyboard cursor instead of painting its own wash, so hover + arrow
+        // cursor can never wear two washes at once. Selection is the
+        // distinct stronger treatment (wash + ring).
+        if is_selected {
+            el = el
+                .bg(crate::theme::card_selected_bg())
+                .shadow(crate::theme::card_selected_shadows());
+        } else if is_active {
+            el = el.bg(crate::theme::ink(0.05));
         }
-
-        let selections = self.explicit_options(cx);
-        for (opt_ix, option) in model.options.iter().enumerate() {
-            if !sections.is_empty() {
-                sections.push(popover::menu_separator().into_any_element());
+        el = el.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            if *hovered && this.active != ix {
+                this.active = ix;
+                cx.notify();
             }
-            let selected_choice = selections
-                .get(&option.id)
-                .and_then(|v| v.as_str())
-                .unwrap_or(&option.default_choice)
-                .to_string();
-            let option_id = option.id.clone();
-            let default_choice = option.default_choice.clone();
-            sections.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0)) // same rhythm as the Reasoning section above
-                    .child(popover::menu_heading(&theme, &option.label))
-                    .children(
-                        option
-                            .choices
-                            .iter()
-                            .enumerate()
-                            .map(|(choice_ix, choice)| {
-                                let is_active = selected_choice == choice.id;
-                                let choice_id = choice.id.clone();
-                                let option_id = option_id.clone();
-                                let is_default = choice.id == default_choice;
-                                let mut row = popover::menu_row(
-                                    &theme,
-                                    is_active,
-                                    format!("trait-choice-{opt_ix}-{choice_ix}"),
-                                )
-                                .id(("trait-choice", opt_ix * 32 + choice_ix))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.pick_option(
-                                        option_id.clone(),
-                                        choice_id.clone(),
-                                        is_default,
-                                        cx,
-                                    );
-                                }))
-                                .child(SharedString::from(choice.label.clone()));
-                                row = row.child(div().flex_1());
-                                if is_default {
-                                    row = row.child(default_badge(&theme));
-                                }
-                                row
-                            }),
+        }));
+        // Compact single-line rows on a harness tab (user request): every
+        // row there shares the tab's harness, so the identity subline is
+        // dead weight — attribution rides inline instead (opencode ships
+        // identically-named models under 64 providers; it must stay
+        // visible). The favorites tab mixes harnesses and keeps the
+        // two-line layout with the brand subline.
+        let body: AnyElement = if compact {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w_full()
+                        .truncate()
+                        .text_size(crate::typography::ui_rems(12.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .child(label),
+                )
+                .when_some(attribution, |el, attribution| {
+                    el.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(crate::typography::ui_rems(11.0))
+                            .text_color(theme.text_muted)
+                            .child(attribution),
                     )
-                    .into_any_element(),
+                })
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_size(crate::typography::ui_rems(12.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .child(label),
+                )
+                .child(
+                    // Harness identity subline (t3 `showProvider`), plus
+                    // the model's own attribution when it carries one.
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            crate::icons::icon(icon_path)
+                                .size(px(11.0))
+                                .flex_none()
+                                .text_color(tint.unwrap_or(theme.text_muted)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(crate::typography::ui_rems(11.0))
+                                .text_color(theme.text_muted)
+                                .child(harness_name),
+                        )
+                        .when_some(attribution, |el, attribution| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(crate::typography::ui_rems(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child(SharedString::from("·")),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(crate::typography::ui_rems(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child(attribution),
+                            )
+                        }),
+                )
+                .into_any_element()
+        };
+        el = el
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.activate_model_index(ix, cx);
+            }))
+            .child(body);
+        if ix < 9 {
+            el = el.child(popover::kbd_hint(&theme, &format!("⌘{}", ix + 1)));
+        }
+        // A model configured in place opens its settings card on hover.
+        // The title picker has no settings, so no card either.
+        let configurable =
+            self.title.is_none() && configured_in_place(&row.model) && !row.selected_only;
+        let card_open = configurable && self.config_row == Some(ix);
+        if configurable {
+            let entity = cx.entity().downgrade();
+            let exit_entity = cx.entity().downgrade();
+            el = el.relative().child(
+                gpui::canvas(
+                    move |bounds, window, cx| {
+                        let left = bounds.right() + px(CONFIG_CARD_WIDTH + 12.0)
+                            > window.viewport_size().width;
+                        let _ = entity.update(cx, |this, cx| {
+                            if this.config_on_left != left {
+                                this.config_on_left = left;
+                                cx.notify();
+                            }
+                        });
+                    },
+                    move |trigger, _, window, _| {
+                        if !card_open {
+                            return;
+                        }
+                        window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                            if phase != gpui::DispatchPhase::Bubble {
+                                return;
+                            }
+                            let _ = exit_entity.update(cx, |this, cx| {
+                                if this.config_row != Some(ix) {
+                                    return;
+                                }
+                                let pointer = event.position;
+                                // An open card choice list — including the cone
+                                // from its trigger row toward it — is inside the card.
+                                let in_choices = this.setting_scope == SettingScope::Card
+                                    && this.setting_menu.is_some()
+                                    && this.setting_hover.contains_pointer(
+                                        gpui::Bounds::default(),
+                                        this.setting_bounds,
+                                        pointer,
+                                        this.setting_on_left,
+                                    );
+                                if this.config_bounds.is_some_and(|b| b.contains(&pointer)) {
+                                    this.config_grace = None;
+                                }
+                                let in_grace =
+                                    this.config_grace.is_some_and(|b| b.contains(&pointer));
+                                if in_choices
+                                    || in_grace
+                                    || this.config_hover.contains_pointer(
+                                        trigger,
+                                        this.config_bounds,
+                                        pointer,
+                                        this.config_on_left,
+                                    )
+                                {
+                                    return;
+                                }
+                                this.close_config();
+                                cx.notify();
+                            });
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+            if card_open {
+                let card = self.render_config_card(cx);
+                el = el.child(popover::nested_menu(
+                    format!("model-config-{ix}"),
+                    card,
+                    self.config_on_left,
+                ));
+            }
+        }
+        el = el.child(
+            div()
+                .id(("model-star", ix))
+                .flex_none()
+                .w(px(22.0))
+                .h(px(22.0))
+                .rounded(px(popover::MENU_ITEM_RADIUS))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(crate::theme::ink(0.08)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_model_favorite(harness, &star_model, cx);
+                }))
+                .child(
+                    crate::icons::icon(if is_fav {
+                        crate::icons::STAR_BOLD
+                    } else {
+                        crate::icons::STAR
+                    })
+                    .size(px(13.0))
+                    .text_color(if is_fav {
+                        theme.warning
+                    } else {
+                        theme.text_muted
+                    }),
+                ),
+        );
+        if !configurable {
+            return div().pb(px(2.0)).child(el).into_any_element();
+        }
+        // Hover intent on a stable wrapper, as for the setting triggers.
+        div()
+            .id(("model-config-hover", ix))
+            .pb(px(2.0))
+            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                if *hovered {
+                    let pointer = window.mouse_position();
+                    let action = this.config_hover.enter(
+                        this.config_row.as_ref(),
+                        &ix,
+                        pointer,
+                        this.config_bounds,
+                        this.config_on_left,
+                    );
+                    this.apply_config_hover(action, ix, pointer, cx);
+                } else {
+                    this.config_hover.leave(&ix);
+                }
+            }))
+            .on_mouse_move(
+                cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                    let action = this.config_hover.moved(
+                        this.config_row.as_ref(),
+                        &ix,
+                        event.position,
+                        this.config_bounds,
+                        this.config_on_left,
+                    );
+                    this.apply_config_hover(action, ix, event.position, cx);
+                }),
+            )
+            .child(el)
+            .into_any_element()
+    }
+
+    /// The hover card of a model configured in place: its setting triggers
+    /// (each with nested choices) and its switches.
+    fn render_config_card(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::of(cx).for_popup();
+        let Some(row) = self.card_row(cx) else {
+            return div().into_any_element();
+        };
+        let settings = self.render_setting_rows(SettingScope::Card, cx);
+        let toggles: Vec<AnyElement> = self
+            .card_groups(cx)
+            .into_iter()
+            .filter(is_toggle)
+            .enumerate()
+            .map(|(i, group)| {
+                let on = group.choices.iter().any(|c| c.selected && !c.default);
+                let label = SharedString::from(group.label.clone());
+                popover::menu_row_nav(&theme, false, false, format!("card-toggle-{i}"))
+                    .id(("card-toggle", i))
+                    .h(px(30.0))
+                    .py(px(0.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_card_option(group.clone(), cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(div().flex_1().child(label))
+                    .child(crate::settings::widgets::toggle_switch(
+                        &theme,
+                        on,
+                        format!("model-card-{i}"),
+                    ))
+                    .into_any_element()
+            })
+            .collect();
+        let entity = cx.entity().downgrade();
+        popover::popover_card(&theme)
+            .w(px(CONFIG_CARD_WIDTH))
+            .relative()
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pt(px(6.0))
+                    .text_size(crate::typography::ui_rems(12.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child(SharedString::from(row.model.label.clone())),
+            )
+            .child(settings)
+            .when(!toggles.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .pb(px(popover::CARD_INSET))
+                        .children(toggles),
+                )
+            })
+            .child(
+                gpui::canvas(
+                    move |bounds, _, cx| {
+                        let _ = entity.update(cx, |this, _| this.config_bounds = Some(bounds));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .into_any_element()
+    }
+
+    /// The tray's settings. A model configured in place keeps them in its
+    /// hover card only.
+    fn setting_groups(&self, cx: &App) -> Vec<SettingGroup> {
+        // Titles always run at minimal reasoning with no model options.
+        if self.title.is_some() || self.selected_model(cx).is_some_and(configured_in_place) {
+            return Vec::new();
+        }
+        self.live_groups(cx)
+    }
+
+    /// The selected model's settings with the current picks.
+    fn live_groups(&self, cx: &App) -> Vec<SettingGroup> {
+        build_setting_groups(
+            self.trait_ladder(cx),
+            self.effective_reasoning(cx),
+            self.selected_model(cx),
+            &self.explicit_options(cx),
+        )
+    }
+
+    fn scope_groups(&self, scope: SettingScope, cx: &App) -> Vec<SettingGroup> {
+        match scope {
+            SettingScope::Tray => self.setting_groups(cx),
+            SettingScope::Card => self.card_groups(cx),
+        }
+    }
+
+    /// The row whose settings card is open, while it still lists a model
+    /// configured in place.
+    fn card_row(&self, cx: &App) -> Option<ModelRowData> {
+        self.config_row
+            .and_then(|ix| self.model_rows(cx).get(ix).cloned())
+            .filter(|row| {
+                self.title.is_none() && !row.selected_only && configured_in_place(&row.model)
+            })
+    }
+
+    fn row_is_selected(&self, row: &ModelRowData, cx: &App) -> bool {
+        Some(row.harness) == self.effective_harness(cx)
+            && self
+                .effective_model_id(cx)
+                .or_else(|| self.selected_model(cx).map(|m| m.id.as_str()))
+                == Some(row.model.id.as_str())
+    }
+
+    /// The card's settings: the live ones when its model is the selected
+    /// one, otherwise what picking it would start from (the remembered
+    /// options, the current effort clamped to its ladder).
+    fn card_groups(&self, cx: &App) -> Vec<SettingGroup> {
+        let Some(row) = self.card_row(cx) else {
+            return Vec::new();
+        };
+        if self.row_is_selected(&row, cx) {
+            return card_order(self.live_groups(cx));
+        }
+        let levels = if row.model.reasoning_levels.is_empty() {
+            self.harnesses
+                .ready()
+                .and_then(|list| list.iter().find(|d| d.id == row.harness))
+                .map(|d| d.reasoning_levels.clone())
+                .unwrap_or_default()
+        } else {
+            row.model.reasoning_levels.clone()
+        };
+        let reasoning = clamp_reasoning(self.effective_reasoning(cx), &levels);
+        let selections = offered_options(
+            &row.model,
+            self.defaults
+                .model_options_for(row.harness, &row.model.id)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        card_order(build_setting_groups(
+            levels,
+            reasoning,
+            Some(&row.model),
+            &selections,
+        ))
+    }
+
+    /// A choice made in the card selects its model first.
+    fn select_card_model(&mut self, cx: &mut Context<Self>) {
+        if let Some(ix) = self.config_row
+            && let Some(row) = self.card_row(cx)
+            && !self.row_is_selected(&row, cx)
+        {
+            self.activate_model_index(ix, cx);
+        }
+    }
+
+    fn open_config(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.config_hover.cancel();
+        self.config_hover.reset();
+        if self.setting_scope == SettingScope::Card {
+            self.setting_menu = None;
+            self.setting_bounds = None;
+        }
+        self.config_row = Some(ix);
+        self.config_bounds = None;
+        cx.notify();
+    }
+
+    fn close_config(&mut self) {
+        self.config_hover.cancel();
+        self.config_hover.reset();
+        self.config_row = None;
+        self.config_bounds = None;
+        self.config_grace = None;
+        if self.setting_scope == SettingScope::Card {
+            self.setting_menu = None;
+            self.setting_bounds = None;
+        }
+    }
+
+    fn apply_config_hover(
+        &mut self,
+        action: popover::HoverAction,
+        ix: usize,
+        pointer: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            popover::HoverAction::None => {}
+            popover::HoverAction::Open => {
+                self.open_config(ix, cx);
+                self.config_hover.record_origin(pointer);
+            }
+            popover::HoverAction::Defer => {
+                let source = self.config_row;
+                self.config_hover.defer(cx, move |this, cx| {
+                    if this.is_open()
+                        && this.config_row == source
+                        && this.config_hover.pending() == Some(&ix)
+                    {
+                        this.open_config(ix, cx);
+                        this.config_hover.record_origin(pointer);
+                    }
+                });
+            }
+        }
+    }
+
+    fn cancel_setting_hover(&mut self) {
+        self.setting_hover.cancel();
+    }
+
+    fn hover_setting(
+        &mut self,
+        scope: SettingScope,
+        id: ModelSetting,
+        index: usize,
+        pointer: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self
+            .setting_menu
+            .as_ref()
+            .filter(|_| self.setting_scope == scope);
+        let action = self.setting_hover.enter(
+            current,
+            &id,
+            pointer,
+            self.setting_bounds,
+            self.setting_on_left,
+        );
+        self.apply_setting_hover(scope, action, id, index, pointer, cx);
+    }
+
+    fn apply_setting_hover(
+        &mut self,
+        scope: SettingScope,
+        action: popover::HoverAction,
+        id: ModelSetting,
+        index: usize,
+        pointer: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            popover::HoverAction::None => {}
+            popover::HoverAction::Open => {
+                if scope == SettingScope::Tray {
+                    self.active = index;
+                }
+                self.open_setting(scope, id, cx);
+                self.setting_hover.record_origin(pointer);
+            }
+            popover::HoverAction::Defer => {
+                let source = self.setting_menu.clone();
+                self.setting_hover.defer(cx, move |this, cx| {
+                    if this.is_open()
+                        && this.setting_menu == source
+                        && this.setting_hover.pending() == Some(&id)
+                    {
+                        if scope == SettingScope::Tray {
+                            this.active = index;
+                        }
+                        this.open_setting(scope, id, cx);
+                        this.setting_hover.record_origin(pointer);
+                    }
+                });
+            }
+        }
+    }
+
+    fn open_setting(&mut self, scope: SettingScope, id: ModelSetting, cx: &mut Context<Self>) {
+        self.cancel_setting_hover();
+        self.setting_hover.reset();
+        self.setting_active = self
+            .scope_groups(scope, cx)
+            .iter()
+            .find(|g| g.id == id)
+            .and_then(|g| g.choices.iter().position(|c| c.selected))
+            .unwrap_or(0);
+        self.setting_scope = scope;
+        self.setting_menu = Some(id);
+        self.setting_bounds = None;
+        self.setting_scroll = gpui::ScrollHandle::new();
+        self.setting_scroll.scroll_to_item(self.setting_active);
+        cx.notify();
+    }
+
+    fn activate_setting_choice(&mut self, cx: &mut Context<Self>) {
+        let scope = self.setting_scope;
+        let Some(group) = self
+            .scope_groups(scope, cx)
+            .into_iter()
+            .find(|g| Some(&g.id) == self.setting_menu.as_ref())
+        else {
+            return;
+        };
+        let Some(choice) = group.choices.get(self.setting_active) else {
+            return;
+        };
+        if scope == SettingScope::Card {
+            // Keep the card: the pointer rests where this list was.
+            self.config_grace = self.setting_bounds;
+            self.select_card_model(cx);
+        }
+        match group.id {
+            ModelSetting::Reasoning => {
+                if let Some(level) = choice.reasoning {
+                    self.pick_reasoning(level, cx);
+                }
+            }
+            ModelSetting::Option(id) => {
+                self.pick_option(id, choice.value.clone(), choice.default, cx)
+            }
+        }
+        self.setting_menu = None;
+        self.setting_bounds = None;
+        cx.notify();
+    }
+
+    /// Flip a card switch (Fast Mode): selects the card's model first.
+    fn toggle_card_option(&mut self, group: SettingGroup, cx: &mut Context<Self>) {
+        let ModelSetting::Option(id) = group.id else {
+            return;
+        };
+        let Some(next) = group.choices.into_iter().find(|c| !c.selected) else {
+            return;
+        };
+        self.select_card_model(cx);
+        self.pick_option(id, next.value, next.default, cx);
+    }
+
+    /// Each model setting gets a compact trigger and its own nested choices.
+    fn render_traits_sections(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.render_setting_rows(SettingScope::Tray, cx)
+    }
+
+    /// Setting triggers for the tray or a hover card. Card rows stay out of
+    /// the keyboard cursor, and its switches render separately.
+    fn render_setting_rows(&mut self, scope: SettingScope, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::of(cx).for_popup();
+        let tray = scope == SettingScope::Tray;
+        let base_index = if tray {
+            self.model_rows_len(cx)
+        } else {
+            NO_ACTIVE_ROW / 2
+        };
+        let (row_id, hover_id, choice_id, key) = if tray {
+            (
+                "model-setting",
+                "model-setting-hover",
+                "setting-choice",
+                "model",
+            )
+        } else {
+            (
+                "card-setting",
+                "card-setting-hover",
+                "card-setting-choice",
+                "card",
+            )
+        };
+        let mut rows = Vec::new();
+        let groups = self
+            .scope_groups(scope, cx)
+            .into_iter()
+            .filter(|g| tray || !is_toggle(g));
+        for (ix, group) in groups.enumerate() {
+            let open = self.setting_scope == scope && self.setting_menu.as_ref() == Some(&group.id);
+            let value = group
+                .choices
+                .iter()
+                .find(|c| c.selected)
+                .map(|c| c.label.clone())
+                .unwrap_or_default();
+            let id = group.id.clone();
+            let outside_id = id.clone();
+            let move_id = id.clone();
+            let exit_id = id.clone();
+            let exit_entity = cx.entity().downgrade();
+            let entity = cx.entity().downgrade();
+            let mut row = popover::menu_row(
+                &theme,
+                open || (tray && self.active == base_index + ix),
+                format!("{key}-setting-{ix}"),
+            )
+            .id((row_id, ix))
+            .relative()
+            .h(px(30.0))
+            .py(px(0.0))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if tray {
+                    this.active = base_index + ix;
+                }
+                this.cancel_setting_hover();
+                this.setting_menu = None;
+                this.setting_bounds = None;
+                window.focus(&this.focus, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .on_mouse_down_out(
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    // The trigger dismisses its own child. Elsewhere in the parent,
+                    // close this child during capture and let that control receive
+                    // the same click. Clicks inside the floating child stay local.
+                    if this.setting_scope == scope
+                        && this.setting_menu.as_ref() == Some(&outside_id)
+                        && !this
+                            .setting_bounds
+                            .is_some_and(|bounds| bounds.contains(&event.position))
+                    {
+                        this.cancel_setting_hover();
+                        this.setting_menu = None;
+                        this.setting_bounds = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(
+                gpui::canvas(
+                    move |bounds, window, cx| {
+                        let left = bounds.right() + px(244.0) > window.viewport_size().width;
+                        let _ = entity.update(cx, |this, cx| {
+                            if this.setting_on_left != left {
+                                this.setting_on_left = left;
+                                cx.notify();
+                            }
+                        });
+                    },
+                    move |trigger, _, window, _| {
+                        if !open {
+                            return;
+                        }
+                        window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                            if phase != gpui::DispatchPhase::Bubble {
+                                return;
+                            }
+                            let _ = exit_entity.update(cx, |this, cx| {
+                                if this.setting_scope != scope
+                                    || this.setting_menu.as_ref() != Some(&exit_id)
+                                {
+                                    return;
+                                }
+                                if this.setting_hover.contains_pointer(
+                                    trigger,
+                                    this.setting_bounds,
+                                    event.position,
+                                    this.setting_on_left,
+                                ) {
+                                    return;
+                                }
+                                this.cancel_setting_hover();
+                                this.setting_menu = None;
+                                this.setting_bounds = None;
+                                this.setting_hover.reset();
+                                // Do not leave a keyboard-style selection on the
+                                // trigger after pointer navigation dismisses it.
+                                if tray {
+                                    this.active = 0;
+                                }
+                                cx.notify();
+                            });
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(SharedString::from(group.label.clone())),
+            )
+            .child(
+                div()
+                    .max_w(px(100.0))
+                    .truncate()
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(value)),
+            )
+            .child(
+                crate::icons::icon(crate::icons::ALT_ARROW_RIGHT)
+                    .size(px(12.0))
+                    .text_color(theme.text_muted),
+            );
+            if open {
+                let entity = cx.entity().downgrade();
+                let menu = popover::popover_card(&theme)
+                    .w(px(232.0))
+                    .relative()
+                    .child(
+                        div()
+                            .id("model-setting-choices")
+                            .max_h(px(240.0))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.setting_scroll)
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .children(group.choices.into_iter().enumerate().map(
+                                |(choice_ix, choice)| {
+                                    popover::menu_row(
+                                        &theme,
+                                        choice_ix == self.setting_active,
+                                        format!("{key}-setting-choice-{ix}-{choice_ix}"),
+                                    )
+                                    .id((choice_id, choice_ix))
+                                    .h(px(30.0))
+                                    .py(px(0.0))
+                                    .flex_none()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.setting_active = choice_ix;
+                                        this.activate_setting_choice(cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .child(SharedString::from(choice.label))
+                                    .child(div().flex_1())
+                                    .when(choice.default, |el| el.child(default_badge(&theme)))
+                                    .when(
+                                        choice.selected,
+                                        |el| {
+                                            el.child(
+                                                crate::icons::icon(crate::icons::CHECK)
+                                                    .size(px(14.0))
+                                                    .text_color(theme.text),
+                                            )
+                                        },
+                                    )
+                                },
+                            )),
+                    )
+                    .child(
+                        gpui::canvas(
+                            move |bounds, _, cx| {
+                                let _ =
+                                    entity.update(cx, |this, _| this.setting_bounds = Some(bounds));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    );
+                row = row.child(popover::nested_menu(
+                    format!("{key}-setting-menu-{ix}"),
+                    menu.into_any_element(),
+                    self.setting_on_left,
+                ));
+            }
+            // Keep hover ownership on a stable wrapper: menu_row already
+            // owns its hover animation, and changing the open row's styling
+            // must not reopen a child just dismissed by clicking its trigger.
+            rows.push(
+                div()
+                    .id((hover_id, ix))
+                    .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                        if *hovered {
+                            this.hover_setting(
+                                scope,
+                                id.clone(),
+                                base_index + ix,
+                                window.mouse_position(),
+                                cx,
+                            );
+                        } else {
+                            this.setting_hover.leave(&id);
+                        }
+                    }))
+                    .on_mouse_move(
+                        cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                            let current = this
+                                .setting_menu
+                                .as_ref()
+                                .filter(|_| this.setting_scope == scope);
+                            let action = this.setting_hover.moved(
+                                current,
+                                &move_id,
+                                event.position,
+                                this.setting_bounds,
+                                this.setting_on_left,
+                            );
+                            this.apply_setting_hover(
+                                scope,
+                                action,
+                                move_id.clone(),
+                                base_index + ix,
+                                event.position,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(row),
             );
         }
-
         div()
             .flex()
             .flex_col()
-            .pb(px(2.0))
-            .children(sections)
+            .gap(px(2.0))
+            .py(px(popover::CARD_INSET))
+            .children(rows)
             .into_any_element()
+    }
+}
+
+/// The floating-scrollbar treatment for every picker list
+/// ([`popover::rail`] folds the note/hide/metrics/render + pointer listeners
+/// into one call): one shared rail state, fed by whichever handle
+/// [`Pickers::active_menu_scroll`] resolves for the mounted menu.
+impl popover::ScrollRailHost for Pickers {
+    fn rail_bar(&mut self) -> &mut popover::MenuScrollbarState {
+        &mut self.menu_bar
+    }
+
+    fn rail_scroll(&self) -> Option<gpui::ScrollHandle> {
+        Some(self.active_menu_scroll())
     }
 }
 
 /// The "Default" marker beside a section's default choice: a ghost badge —
 /// bare muted text, no border or fill (user request; t3code draws an outline
 /// pill here).
+/// Reasoning plus each offered option, with the current picks marked.
+fn build_setting_groups(
+    levels: Vec<ReasoningLevel>,
+    reasoning: Option<ReasoningLevel>,
+    model: Option<&Model>,
+    selections: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<SettingGroup> {
+    let mut groups = Vec::new();
+    if !levels.is_empty() {
+        let default = default_reasoning(&levels);
+        groups.push(SettingGroup {
+            id: ModelSetting::Reasoning,
+            label: "Reasoning".into(),
+            choices: levels
+                .into_iter()
+                .map(|level| SettingChoice {
+                    label: reasoning_label(level).into(),
+                    value: String::new(),
+                    reasoning: Some(level),
+                    selected: reasoning == Some(level),
+                    default: default == Some(level),
+                })
+                .collect(),
+        });
+    }
+    for option in model.map(|m| m.options.as_slice()).unwrap_or_default() {
+        if option.choices.is_empty() {
+            continue;
+        }
+        let selected = selections
+            .get(&option.id)
+            .and_then(|v| v.as_str())
+            .unwrap_or(&option.default_choice);
+        groups.push(SettingGroup {
+            id: ModelSetting::Option(option.id.clone()),
+            label: option.label.clone(),
+            choices: option
+                .choices
+                .iter()
+                .map(|choice| SettingChoice {
+                    label: choice.label.clone(),
+                    value: choice.id.clone(),
+                    reasoning: None,
+                    selected: selected == choice.id,
+                    default: option.default_choice == choice.id,
+                })
+                .collect(),
+        });
+    }
+    groups
+}
+
 fn default_badge(theme: &Theme) -> gpui::Div {
     div()
         .flex_none()
-        .text_size(px(10.0))
+        .text_size(crate::typography::ui_rems(10.0))
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(theme.text_muted.opacity(0.6))
+        .text_color(theme.for_popup().text_muted)
         .child(SharedString::from("Default"))
 }
 
 /// Brand mark + optional tint for a harness (the Claude mark keeps its brand
 /// orange even on the monochrome surface; the mock harness scripts
 /// Claude-flavoured runs, so it wears the Claude mark).
-/// The 3px bar marking the selected rail tab (t3 ModelPickerSidebar
-/// `SELECTED_INDICATOR_CLASS`, `rounded-l-full`): LEFT half-capsule only —
-/// the flat right edge presses against the rail/pane border it hugs.
-fn rail_indicator(tint: gpui::Hsla) -> gpui::Div {
+/// The 2px underline marking the viewed top tab: sits on the tab row's
+/// bottom hairline (the tab is 32px tall inside a 40px row, so -4px lands
+/// exactly on the border), rounded like a capsule.
+fn tab_indicator(tint: gpui::Hsla) -> gpui::Div {
     div()
         .absolute()
-        .right(px(-4.0))
-        .top(px(8.0))
-        .w(px(3.0))
-        .h(px(20.0))
-        .rounded_tl(px(3.0))
-        .rounded_bl(px(3.0))
+        .bottom(px(-4.0))
+        .left(px(6.0))
+        .right(px(6.0))
+        .h(px(2.0))
+        .rounded(px(1.0))
         .bg(tint)
 }
 
-/// The picker's selection purple — the app's violet identity (the "nice
-/// purple" family inline code wears), NOT the indigo `accent`: the indigo
-/// bar read blue against the glass (user request). violet-400 on dark,
-/// violet-600 on light (AA against white).
-fn picker_purple(theme: &Theme) -> gpui::Hsla {
-    match theme.appearance {
-        crate::theme::Appearance::Dark => crate::theme::oklch(0.702, 0.183, 293.541),
-        crate::theme::Appearance::Light => crate::theme::oklch(0.541, 0.281, 293.009),
+/// Flatten the picker's visible rows for one tab. The QUERY NEVER LEAVES THE
+/// VIEWED TAB (user request; the old global search spanned every harness and
+/// hid the rail): on a harness tab it ranks that harness's models only, on
+/// the favorites tab it ranks the starred set. Without a query, a harness
+/// tab lists its catalog stars-first and the favorites tab lists every star.
+fn scoped_model_rows<'a>(
+    query: &str,
+    rail: ModelRail,
+    effective: Option<HarnessId>,
+    descriptors: &[HarnessDescriptor],
+    models_for: impl Fn(HarnessId) -> Option<&'a [Model]>,
+    is_favorite: impl Fn(HarnessId, &str) -> bool,
+) -> Vec<ModelRowData> {
+    let row = |descriptor: &HarnessDescriptor, model: &Model| ModelRowData {
+        harness: descriptor.id,
+        harness_name: SharedString::from(descriptor.name.clone()),
+        model: model.clone(),
+        selected_only: false,
+        ambiguous: false,
+    };
+    let in_scope = |descriptor: &HarnessDescriptor, model: &Model| match rail {
+        ModelRail::Favorites => is_favorite(descriptor.id, &model.id),
+        ModelRail::Harness => Some(descriptor.id) == effective,
+    };
+    if !query.is_empty() {
+        // Rank: label prefix < label substring < description hit; stars,
+        // then input order, break ties (t3 modelPickerSearch's field ladder
+        // + favorite boost, collapsed to our ranks). The description stays
+        // in the haystack — opencode's provider attribution ("anthropic")
+        // must find its models even inside one tab.
+        let mut ranked: Vec<(usize, usize, usize, ModelRowData)> = Vec::new();
+        let mut input_ix = 0usize;
+        for descriptor in descriptors {
+            let Some(models) = models_for(descriptor.id) else {
+                continue;
+            };
+            for model in models {
+                if !in_scope(descriptor, model) {
+                    continue;
+                }
+                let by_label = popover::match_rank(query, &model.label);
+                let by_description = popover::match_rank(
+                    query,
+                    &format!(
+                        "{} {}",
+                        model.description.as_deref().unwrap_or(""),
+                        model.label
+                    ),
+                )
+                .map(|rank| rank + 2);
+                if let Some(rank) = by_label.into_iter().chain(by_description).min() {
+                    let starred = !is_favorite(descriptor.id, &model.id);
+                    ranked.push((rank, starred as usize, input_ix, row(descriptor, model)));
+                }
+                input_ix += 1;
+            }
+        }
+        ranked.sort_by_key(|(rank, unstarred, ix, _)| (*rank, *unstarred, *ix));
+        return ranked.into_iter().map(|(_, _, _, row)| row).collect();
+    }
+    match rail {
+        ModelRail::Favorites => {
+            let mut rows = Vec::new();
+            for descriptor in descriptors {
+                let Some(models) = models_for(descriptor.id) else {
+                    continue;
+                };
+                for model in models {
+                    if is_favorite(descriptor.id, &model.id) {
+                        rows.push(row(descriptor, model));
+                    }
+                }
+            }
+            rows
+        }
+        ModelRail::Harness => {
+            let Some(descriptor) = descriptors.iter().find(|d| Some(d.id) == effective) else {
+                return Vec::new();
+            };
+            let Some(models) = models_for(descriptor.id) else {
+                return Vec::new();
+            };
+            let (starred, rest): (Vec<&Model>, Vec<&Model>) = models
+                .iter()
+                .partition(|m| is_favorite(descriptor.id, &m.id));
+            starred
+                .into_iter()
+                .chain(rest)
+                .map(|model| row(descriptor, model))
+                .collect()
+        }
     }
 }
 
@@ -3352,8 +5124,8 @@ fn empty_list_note(theme: &Theme, copy: &str) -> AnyElement {
     div()
         .px(px(8.0))
         .py(px(24.0))
-        .text_size(px(12.0))
-        .text_color(theme.text_muted.opacity(0.6))
+        .text_size(crate::typography::ui_rems(12.0))
+        .text_color(theme.for_popup().text_muted)
         .text_center()
         .child(SharedString::from(copy.to_string()))
         .into_any_element()
@@ -3364,7 +5136,7 @@ fn empty_list_note(theme: &Theme, copy: &str) -> AnyElement {
 /// space's device may run any version): the `default` alias row drops when a
 /// real row exists, an orphan `<model>[1m]` variant presents as its base id
 /// with the Context Window trait pinned to 1M, and Claude rows adopt the
-/// curated catalog's labels so the version number always shows ("Opus 5",
+/// curated catalog's labels so the version number always shows ("Opus 5.5",
 /// not the wire's terse "Opus" alias — user request). Idempotent over
 /// already-clean lists. The send path recomposes the advertised id from the
 /// base + trait (`pick_model_value`), so a folded pick still runs.
@@ -3454,6 +5226,8 @@ pub(crate) fn harness_brand_icon(harness: HarnessId) -> (&'static str, Option<gp
         ),
         HarnessId::Codex => (crate::icons::OPENAI_MARK, None),
         HarnessId::Cursor => (crate::icons::CURSOR_MARK, None),
+        // Cognition's mark (the Devin product icon), monochrome.
+        HarnessId::Devin => (crate::icons::DEVIN_MARK, None),
         // Monochrome mark, tinted by the surface like OpenAI's.
         HarnessId::Grok => (crate::icons::GROK_MARK, None),
         // Nous Research's mark (the Hermes product icon), monochrome.
@@ -3462,6 +5236,9 @@ pub(crate) fn harness_brand_icon(harness: HarnessId) -> (&'static str, Option<gp
         HarnessId::Omp => (crate::icons::PI_MARK, None),
         HarnessId::OpenRouter => (crate::icons::OPENAI_MARK, None),
         HarnessId::Local => (crate::icons::WIDGET, None),
+        // The pixel-"o" from opencode's wordmark (their favicon), monochrome.
+        HarnessId::Opencode => (crate::icons::OPENCODE_MARK, None),
+        HarnessId::Antigravity => (crate::icons::ANTIGRAVITY_MARK, None),
     }
 }
 
@@ -3522,75 +5299,106 @@ fn visible_harnesses_impl(list: &[HarnessDescriptor], allow_mock: bool) -> Vec<H
 }
 
 /// What the composer actually offers: [`visible_harnesses`] narrowed to the
-/// catalog device's enabled set (Settings → Agents — per-device state, so a
-/// space on another device follows THAT device's toggles). The dev-rig mock
-/// opt-in survives the filter, and a catalog where nothing is enabled (or
-/// that predates the flag entirely and defaults empty) falls back to
-/// everything visible rather than an empty rail.
+/// catalog device's enabled set AND installed CLIs (Settings → Providers is
+/// per-device state, so a space on another device follows THAT device's
+/// toggles; a default-enabled agent whose CLI is missing would only
+/// manufacture NotInstalled errors at send). The dev-rig mock opt-in
+/// survives the filter. There is NO fallback: a catalog where nothing is
+/// both enabled and installed offers nothing, and the composer surfaces the
+/// no-agents empty state + blocks new sends — resurrecting descriptors that
+/// can only fail with NotInstalled is the #128 bug.
 pub fn offered_harnesses(list: &[HarnessDescriptor]) -> Vec<HarnessDescriptor> {
     offered_harnesses_impl(list, mock_harness_enabled())
 }
 
 fn offered_harnesses_impl(list: &[HarnessDescriptor], allow_mock: bool) -> Vec<HarnessDescriptor> {
-    let visible = visible_harnesses_impl(list, allow_mock);
-    let offered: Vec<HarnessDescriptor> = visible
-        .iter()
+    visible_harnesses_impl(list, allow_mock)
+        .into_iter()
         .filter(|d| {
-            zeron_engine::registry::descriptor_enabled(d) || (allow_mock && d.id == HarnessId::Mock)
+            d.installed
+                && (zeron_engine::registry::descriptor_enabled(d)
+                    || (allow_mock && d.id == HarnessId::Mock))
         })
-        .cloned()
-        .collect();
-    if offered.is_empty() { visible } else { offered }
+        .collect()
 }
 
-/// Attach the (single) open popover overlay to its trigger chip.
+// Tabs and search consume 80px, with 2px reserved for the card border.
+// Keep one model row where possible; long option stacks scroll in the tray.
+fn model_menu_height(setting_count: usize) -> f32 {
+    let tray = if setting_count == 0 {
+        0.0
+    } else {
+        (setting_count as f32 * 32.0 + 7.0).min(236.0)
+    };
+    82.0 + 216.0 + tray
+}
+
+fn model_menu_budgets(height: f32, setting_count: usize) -> (f32, f32) {
+    let body = (height - 82.0).max(0.0);
+    let desired_tray = if setting_count == 0 {
+        0.0
+    } else {
+        (setting_count as f32 * 32.0 + 7.0).min(236.0)
+    };
+    let tray = desired_tray.min((body - 30.0).max(0.0));
+    // The list absorbs changes in tray height, keeping the card's top edge
+    // and search field stationary while choosing models and options.
+    (body - tray, tray)
+}
+
+/// Attach the (single) open popover above a selector trigger.
 fn attach_overlay(
     chip: gpui::Stateful<gpui::Div>,
     overlay: &mut Option<(PickerKind, AnyElement)>,
     kind: PickerKind,
     id: &'static str,
-    closing: Option<std::time::Instant>,
+    closing: (Option<std::time::Instant>, bool),
 ) -> gpui::Stateful<gpui::Div> {
     if overlay.as_ref().is_some_and(|(k, _)| *k == kind)
         && let Some((_, element)) = overlay.take()
     {
-        return chip.child(popover::anchored_menu_above(id, element, closing));
+        return chip.child(if closing.1 {
+            popover::anchored_menu_below(id, element, closing.0)
+        } else {
+            popover::anchored_menu_above(id, element, closing.0)
+        });
     }
     chip
 }
 
-/// [`attach_overlay`] opening DOWNWARD — the canvas target selectors sit
-/// mid-screen, so their menus drop below the chips.
+/// Attach the (single) open popover below a selector trigger.
 fn attach_overlay_below(
     chip: gpui::Stateful<gpui::Div>,
     overlay: &mut Option<(PickerKind, AnyElement)>,
     kind: PickerKind,
     id: &'static str,
-    closing: Option<std::time::Instant>,
+    closing: (Option<std::time::Instant>, bool),
 ) -> gpui::Stateful<gpui::Div> {
     if overlay.as_ref().is_some_and(|(k, _)| *k == kind)
         && let Some((_, element)) = overlay.take()
     {
-        return chip.child(popover::anchored_menu_below(id, element, closing));
+        return chip.child(popover::anchored_menu_below(id, element, closing.0));
     }
     chip
 }
 
-/// [`attach_overlay`] with the menu RIGHT-ALIGNED to the trigger (t3code
-/// `align="end"` — right-edge triggers like the ref picker open leftward).
+/// Attach the menu ABOVE and RIGHT-ALIGNED to the trigger (t3code
+/// `align="end"` — right-edge controls like the model picker open leftward).
 fn attach_overlay_end(
     chip: gpui::Stateful<gpui::Div>,
     overlay: &mut Option<(PickerKind, AnyElement)>,
     kind: PickerKind,
     id: &'static str,
-    closing: Option<std::time::Instant>,
+    closing: (Option<std::time::Instant>, bool),
 ) -> gpui::Stateful<gpui::Div> {
     if overlay.as_ref().is_some_and(|(k, _)| *k == kind)
         && let Some((_, element)) = overlay.take()
     {
-        return chip
-            .relative()
-            .child(popover::anchored_menu_above_end(id, element, closing));
+        return chip.relative().child(if closing.1 {
+            popover::anchored_menu_below_end(id, element, closing.0)
+        } else {
+            popover::anchored_menu_above_end(id, element, closing.0)
+        });
     }
     chip
 }
@@ -3625,11 +5433,34 @@ impl Render for Pickers {
             }
         }
 
+        let focus_on_mount = std::mem::take(&mut self.focus_on_mount) && self.is_open();
+        if focus_on_mount {
+            // The frame exists even when loading/error/empty content omits
+            // the input. Claim it during mount, after any pre-frame shell
+            // recovery has handled the old dispatch tree.
+            window.focus(&self.focus, cx);
+        }
+        if self.is_open() {
+            let search = self.search.focus_handle(cx);
+            let frame = self.focus.clone();
+            window.defer(cx, move |window, cx| {
+                let has_search = frame.contains(&search, window);
+                if focus_on_mount && frame.is_focused(window) && has_search {
+                    // Transfer to the filter only once it is actually mounted.
+                    window.focus(&search, cx);
+                } else if search.is_focused(window) && !has_search {
+                    // Loading, empty, and error states can omit the search box.
+                    // Keep Escape/arrow keys on the mounted menu in those states.
+                    window.focus(&frame, cx);
+                }
+            });
+        }
+
         // Eager-load the harness catalog + every offered harness's models so
         // the chip reads "Fable 5" (a concrete pick) before any popover
         // opens, and rail switches inside the picker are instant.
         self.ensure_harnesses(false, cx);
-        self.prefetch_models(cx);
+        self.prefetch_models(false, cx);
         // A popover opened data-side (ZERON_OPEN_PICKER) never went through
         // `toggle`, so kick its loads here (all ensure_* are idempotent).
         if matches!(
@@ -3643,53 +5474,70 @@ impl Render for Pickers {
         // harness reads from the brand mark beside it. Never "Default model":
         // before the catalog lands the remembered label (or the configured id)
         // names the pick; the loaded list then resolves it to a concrete row.
-        let model_label: SharedString = {
-            let loaded = self.selected_model(cx).map(|m| m.label.clone());
-            let label = loaded.or_else(|| {
-                let remembered = self
-                    .effective_harness(cx)
-                    .and_then(|h| self.defaults.model_for(h));
-                match self.effective_model_id(cx) {
-                    Some(id) => Some(
-                        remembered
-                            .filter(|m| m.id == id)
-                            .map(|m| m.label.clone())
-                            .or_else(|| self.defaults.label_for(id).map(str::to_string))
-                            .unwrap_or_else(|| id.to_string()),
-                    ),
-                    None => remembered.map(|m| m.label.clone()),
-                }
-            });
+        // No-agents state: nothing runnable resolved (and the catalog is
+        // loaded, so that's a conclusion, not a loading gap) — the chip says
+        // so instead of wearing a brand mark for an agent that can't run.
+        let no_agents = self.no_agents_available() && self.effective_harness(cx).is_none();
+        let model_label: SharedString = if let Some(title) = &self.title {
+            // The saved choice, not the tab being browsed.
+            match (title.harness, title.model.as_deref()) {
+                (None, _) => "Session agent".into(),
+                (Some(_), None) => "Automatic".into(),
+                (Some(harness), Some(id)) => self
+                    .models
+                    .get(&harness)
+                    .and_then(Loadable::ready)
+                    .and_then(|models| models.iter().find(|m| m.id == id))
+                    .map(|m| m.label.clone())
+                    .or_else(|| self.defaults.label_for(id).map(str::to_owned))
+                    .unwrap_or_else(|| id.to_owned())
+                    .into(),
+            }
+        } else if no_agents {
+            SharedString::from("No agents available")
+        } else {
+            let label = self.selected_model_label(cx);
             label.map(SharedString::from).unwrap_or_default()
         };
-        let harness_icon: (&'static str, Option<gpui::Hsla>) = self
-            .effective_harness(cx)
-            .map(harness_brand_icon)
-            .unwrap_or((
+        let catalog_loading = matches!(self.harnesses, Loadable::Idle | Loadable::Loading);
+        let models_loading = self.effective_harness(cx).is_some_and(|harness| {
+            !matches!(
+                self.models.get(&harness),
+                Some(Loadable::Ready(_)) | Some(Loadable::Error(_))
+            )
+        });
+        // Harness unknown while the catalog resolves: the pixel-glyph loader
+        // instead of guessing a brand mark.
+        let chip_icon_loading = self.title.is_none()
+            && self.effective_harness(cx).is_none()
+            && !no_agents
+            && catalog_loading;
+        // Harness known but nothing names the model yet (fresh install, no
+        // remembered pick): a ghost label instead of a bare icon.
+        let chip_label_loading =
+            !no_agents && model_label.is_empty() && (catalog_loading || models_loading);
+        let chip_harness = match &self.title {
+            Some(title) => title.harness,
+            None => self.effective_harness(cx),
+        };
+        let harness_icon: (&'static str, Option<gpui::Hsla>) = match chip_harness {
+            Some(harness) => harness_brand_icon(harness),
+            None if self.title.is_some() => (crate::icons::CHAT_ROUND_LINE, Some(theme.text_muted)),
+            None if no_agents => (crate::icons::TERMINAL, Some(theme.text_muted)),
+            None => (
                 crate::icons::CLAUDE_MARK,
                 Some(crate::icons::claude_brand()),
-            ));
-        let explicit_options = self.explicit_options(cx);
-        let traits_set = traits_summary(
-            self.selected_model(cx),
-            self.effective_reasoning(cx),
-            &explicit_options,
-        );
-        let traits_active = traits_customized(
-            self.selected_model(cx),
-            self.effective_reasoning(cx),
-            &self.trait_ladder(cx),
-            &explicit_options,
-        );
-        let traits_label: SharedString = traits_set
-            .clone()
-            .map(SharedString::from)
-            .unwrap_or_else(|| SharedString::from("Traits"));
-
+            ),
+        };
+        // The chip names the model and its effort only; the other options
+        // (context, fast mode, ...) live in the popover. The effort brightens
+        // when it departs from the model's default.
+        let effort = self.effective_reasoning(cx);
+        let effort_customized = effort != default_reasoning(&self.trait_ladder(cx));
         // Render the open popover's body first (mutable borrow), then the
         // chips. Branch/Checkout render in the composer FOOTER row (see
         // `render_footer`), not here.
-        let closing = self.open.closing_since();
+        let closing = (self.open.closing_since(), self.menu_geometry().below);
         let mut overlay: Option<(PickerKind, AnyElement)> = match self.mounted_kind() {
             // Footer-row pickers — their popovers mount down there.
             Some(PickerKind::Branch)
@@ -3700,111 +5548,54 @@ impl Render for Pickers {
                 let content = self.render_harness_model_popover(cx);
                 Some((
                     PickerKind::HarnessModel,
-                    // t3 ModelPickerContent `max-w-90` — 360px.
-                    self.popover_frame_flush(360.0, content, cx),
-                ))
-            }
-            Some(PickerKind::Traits) => {
-                let content = div()
-                    .p(px(4.0))
-                    .child(self.render_traits_sections(cx))
-                    .into_any_element();
-                Some((
-                    PickerKind::Traits,
-                    self.popover_frame_flush(240.0, content, cx),
+                    // Compact single-harness pane (t3 ModelPickerContent
+                    // shrunk to its tabbed layout).
+                    self.popover_frame_flush(304.0, content, cx),
                 ))
             }
             None => None,
         };
 
-        // Left cluster: the context-window gauge, when the harness reports
-        // one. It lives opposite the model chip because it qualifies the same
-        // thing the model does — what this run is carrying — and it must stay
-        // readable between turns, which the working strip (transcript-bound,
-        // live-only) is not.
-        // Right cluster: agent+model and traits — the composer appends
-        // attach + send after this element (zeron composer-actions.tsx
-        // arrangement).
-        let context_gauge = {
-            let state = self.state.read(cx);
-            let session = state
-                .selected_chat
-                .as_ref()
-                .and_then(|chat_id| state.session_for(chat_id));
-            zeron_proto::view::context_gauge(session)
-        };
-        let left = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .min_w_0()
-            .gap(px(4.0))
-            .children(crate::gauge::context_chip(context_gauge, &theme, cx));
-        // Model chip (brand icon + model name) beside a separate Traits chip
-        // (t3code TraitsPicker arrangement): the trigger label is the joined
-        // effective summary ("High · 1M · Fast", "Agent · Balance") so the
-        // run's traits read without opening; it brightens only when something
-        // departs from its default. No chip at all when the model has neither
-        // a ladder nor options (e.g. Hermes today) — a dead trigger reads as
-        // broken.
+        // The composer places this model chip beside the attachment button:
+        // brand icon + model name, then the effort as the chip's muted second
+        // tone. No suffix when the model has no reasoning ladder, nor for the
+        // title picker (titles always run at minimal reasoning).
+        let chip_suffix = effort.filter(|_| self.title.is_none()).map(|level| {
+            (
+                SharedString::from(reasoning_label(level)),
+                effort_customized.then(|| theme.text.opacity(0.85)),
+            )
+        });
         let model_chip = self.trigger_chip(
             PickerKind::HarnessModel,
             model_label,
             true,
             Some(harness_icon),
-            None,
+            chip_icon_loading,
+            chip_label_loading,
+            chip_suffix,
             &theme,
             cx,
         );
-        let has_traits = !self.trait_ladder(cx).is_empty()
-            || self
-                .selected_model(cx)
-                .is_some_and(|m| !m.options.is_empty());
-        let traits_chip = has_traits.then(|| {
-            self.trigger_chip(
-                PickerKind::Traits,
-                traits_label,
-                traits_active,
-                None,
-                None,
-                &theme,
-                cx,
-            )
-        });
-        let right = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_none()
-            .gap(px(4.0))
-            // End-anchored: the menu's right edge sits flush with the chip's
-            // right edge (user request), same as the footer's ref popover.
-            .child(attach_overlay_end(
-                model_chip,
-                &mut overlay,
-                PickerKind::HarnessModel,
-                "model-popover",
-                closing,
-            ))
-            .children(traits_chip.map(|chip| {
-                attach_overlay_end(
-                    chip,
-                    &mut overlay,
-                    PickerKind::Traits,
-                    "traits-popover",
-                    closing,
-                )
-            }));
+        let model_chip = attach_overlay_end(
+            model_chip,
+            &mut overlay,
+            PickerKind::HarnessModel,
+            "model-popover",
+            closing,
+        );
         div()
-            .w_full()
-            .min_w_0()
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
-            .gap(px(Theme::SPACE_SM))
-            .child(left)
-            .child(right)
+            // Shrinkable under row pressure, like the footer chips: the chip's
+            // own `min_w_0().truncate()` label/suffix only engage when this
+            // cluster is allowed to give up width — `flex_none` here let the
+            // labels paint over the attach/send buttons at narrow widths
+            // instead of truncating (user report).
+            .min_w_0()
+            .gap(px(4.0))
+            .child(model_chip)
     }
 }
 
@@ -3812,6 +5603,852 @@ impl Render for Pickers {
 mod tests {
     use super::*;
     use zeron_proto::{FolderEntry, Model, ModelOption, ModelOptionChoice};
+
+    struct ModelShortcutHost {
+        focus_sub: Option<gpui::Subscription>,
+        root: FocusHandle,
+        editor: FocusHandle,
+        neutral: FocusHandle,
+        pickers: Entity<Pickers>,
+    }
+
+    impl Render for ModelShortcutHost {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if self.focus_sub.is_none() {
+                self.focus_sub = Some(cx.on_focus_lost(window, |this: &mut Self, window, cx| {
+                    let root = this.root.clone();
+                    let editor = this.editor.clone();
+                    let neutral = this.neutral.clone();
+                    window.on_next_frame(move |window, cx| {
+                        crate::shell::restore_mounted_focus(&root, &editor, &neutral, window, cx);
+                    });
+                    cx.notify();
+                }));
+            }
+            let root = self.root.clone();
+            let editor = self.editor.clone();
+            let neutral = self.neutral.clone();
+            window.defer(cx, move |window, cx| {
+                crate::shell::restore_mounted_focus(&root, &editor, &neutral, window, cx);
+            });
+            div()
+                .size_full()
+                .track_focus(&self.root)
+                .on_action(
+                    cx.listener(|this, _: &crate::shell::OpenModelPicker, window, cx| {
+                        this.pickers
+                            .update(cx, |pickers, cx| pickers.open_model_menu(window, cx));
+                        cx.notify();
+                    }),
+                )
+                .child(div().track_focus(&self.editor))
+                .child(div().track_focus(&self.neutral))
+                .child(self.pickers.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn saved_model_survives_a_fresh_catalog_without_becoming_a_new_choice(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        for had_disk_catalog in [false, true] {
+            let state = cx.new(|_| {
+                let mut state = AppState::new();
+                state.chats.push(serde_json::from_value(serde_json::json!({
+                    "id":"saved-chat", "deviceId":"device", "archived":false, "createdAt":"2026-09-01T00:00:00Z",
+                    "config":{"harness":"codex", "model":"saved-model", "reasoning":"high", "sandbox":"workspace-write", "modelOptions":{"serviceTier":"fast"}}
+                })).unwrap());
+                state.selected_chat = Some("saved-chat".into()); state
+            });
+            let pickers = cx.new(|cx| Pickers::new(state, cx));
+            pickers.update(cx, |pickers, cx| {
+                pickers.defaults = ComposerDefaults::default();
+                pickers.harnesses = Loadable::Ready(vec![descriptor(HarnessId::Codex, "Codex")]);
+                if had_disk_catalog {
+                    pickers.apply_model_catalog(
+                        HarnessId::Codex,
+                        Loadable::Ready(vec![bare_model("saved-model", "Remembered model")]),
+                        cx,
+                    );
+                }
+                pickers.apply_model_catalog(
+                    HarnessId::Codex,
+                    Loadable::Ready(vec![bare_model("fresh-default", "Fresh default")]),
+                    cx,
+                );
+                assert_eq!(pickers.resolved(cx).model.as_deref(), Some("saved-model"));
+                assert_eq!(pickers.resolved(cx).reasoning, Some(ReasoningLevel::High));
+                assert_eq!(pickers.resolved(cx).model_options["serviceTier"], "fast");
+                assert_eq!(
+                    pickers.selected_model_label(cx).as_deref(),
+                    Some(if had_disk_catalog {
+                        "Remembered model"
+                    } else {
+                        "saved-model"
+                    })
+                );
+                let rows = pickers.model_rows(cx);
+                assert_eq!(rows[0].model.id, "saved-model");
+                assert!(rows[0].selected_only);
+                assert_eq!(pickers.selected_model_index(cx), 0);
+                assert_eq!(pickers.models[&HarnessId::Codex].ready().unwrap().len(), 1);
+                pickers.activate_model_index(0, cx);
+                assert_eq!(pickers.resolved(cx).model.as_deref(), Some("saved-model"));
+                // Changing selection also invalidates the row cache; the
+                // unlisted ID does not remain available as a new choice.
+                pickers.config.model = Some("fresh-default".into());
+                let rows = pickers.model_rows(cx);
+                assert_eq!(rows.len(), 1);
+                assert!(!rows[0].selected_only);
+                assert_eq!(
+                    pickers.selected_model_label(cx).as_deref(),
+                    Some("Fresh default")
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn explicit_missing_model_does_not_resolve_to_the_catalog_default() {
+        let rows = vec![bare_model("first", "First")];
+        assert_eq!(selected_catalog_model(&rows, None).unwrap().id, "first");
+        assert!(selected_catalog_model(&rows, Some("saved")).is_none());
+    }
+
+    fn side_chat_picker(unsaved: bool, cx: &mut App) -> (Entity<AppState>, Entity<Pickers>) {
+        let parent = cx.new(|_| AppState::new());
+        let chat = serde_json::from_value(serde_json::json!({
+            "id": "side", "parentChatId": "main", "deviceId": "local",
+            "cwd": "/tmp/main", "branch": "main", "archived": false,
+            "createdAt": chrono::Utc::now(),
+            "config": {
+                "harness": "claude-code", "model": "parent-model", "reasoning": "high",
+                "modelOptions": { "context": "1m" }, "sandbox": "read-only"
+            }
+        }))
+        .unwrap();
+        let state = cx.new(|cx| AppState::side_chat_state(&parent, chat, unsaved, cx));
+        let pickers = cx.new(|cx| Pickers::new(state.clone(), cx));
+        pickers.update(cx, |pickers, _| {
+            pickers.harnesses = Loadable::Ready(vec![
+                descriptor(HarnessId::ClaudeCode, "Claude Code"),
+                descriptor(HarnessId::Codex, "Codex"),
+            ]);
+            pickers.models.insert(
+                HarnessId::ClaudeCode,
+                Loadable::Ready(vec![bare_model("parent-model", "Parent model")]),
+            );
+        });
+        (state, pickers)
+    }
+
+    #[gpui::test]
+    fn unsaved_side_chat_can_pick_another_harness_before_catalog_load(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            let (state, pickers) = side_chat_picker(true, cx);
+            pickers.update(cx, |pickers, cx| {
+                assert!(!pickers.harness_locked(cx));
+                assert_eq!(pickers.rail_descriptors(cx).len(), 2);
+                pickers.pick_harness(HarnessId::Codex, cx);
+                let resolved = pickers.resolved(cx);
+                assert_eq!(resolved.harness, Some(HarnessId::Codex));
+                assert_eq!(resolved.model, None);
+                assert_eq!(resolved.reasoning, None);
+                assert!(resolved.model_options.is_empty());
+                let create = state.read(cx).unsaved_side_chat_create("side").unwrap();
+                assert_eq!(create["config"]["harness"], "codex");
+                assert_eq!(create["config"]["model"], serde_json::Value::Null);
+                assert_eq!(create["config"]["sandbox"], "read-only");
+                assert_eq!(create["parentChatId"], "main");
+                assert_eq!(create["cwd"], "/tmp/main");
+                assert_eq!(create["branch"], "main");
+
+                pickers.apply_model_catalog(
+                    HarnessId::Codex,
+                    Loadable::Ready(vec![bare_model("codex-model", "Codex model")]),
+                    cx,
+                );
+                assert_eq!(pickers.resolved(cx).model.as_deref(), Some("codex-model"));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn side_chat_favorites_switch_harness_locally_and_lock_after_creation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let (out, mut requests) = tokio::sync::mpsc::channel::<String>(256);
+        let (_replies, inbound) = tokio::sync::mpsc::channel::<String>(256);
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            let (state, pickers) = side_chat_picker(true, cx);
+            state.update(cx, |state, _| {
+                state.set_test_engine(EngineHandle::from_test_client(zeron_rpc::RpcClient::new(
+                    out, inbound,
+                )));
+            });
+            pickers.update(cx, |pickers, cx| {
+                let mut model = bare_model("codex-model", "Codex model");
+                model.reasoning_levels = vec![ReasoningLevel::Low, ReasoningLevel::Medium];
+                pickers
+                    .models
+                    .insert(HarnessId::Codex, Loadable::Ready(vec![model]));
+                pickers
+                    .defaults
+                    .toggle_favorite(HarnessId::Codex, "codex-model");
+                pickers.model_rail = ModelRail::Favorites;
+                let rows = pickers.model_rows(cx);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].harness, HarnessId::Codex);
+                pickers.activate_model_index(0, cx);
+                pickers.pick_reasoning(ReasoningLevel::Low, cx);
+                let create = state.read(cx).unsaved_side_chat_create("side").unwrap();
+                assert_eq!(create["config"]["harness"], "codex");
+                assert_eq!(create["config"]["model"], "codex-model");
+                assert_eq!(create["config"]["reasoning"], "low");
+                assert_eq!(create["config"]["modelOptions"], serde_json::json!({}));
+                assert!(pickers.mutate_task.is_none());
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            requests.try_recv().is_err(),
+            "draft choices must not send RPCs"
+        );
+
+        cx.update(|cx| {
+            // Forks are already persisted when opened, even before their first
+            // own message. Saved empty side chats must have the same lock.
+            let (_, fork) = side_chat_picker(false, cx);
+            fork.update(cx, |pickers, cx| {
+                assert!(pickers.harness_locked(cx));
+                assert_eq!(pickers.rail_descriptors(cx).len(), 1);
+                pickers.pick_harness(HarnessId::Codex, cx);
+                assert_eq!(pickers.resolved(cx).harness, Some(HarnessId::ClaudeCode));
+            });
+            let (state, pickers) = side_chat_picker(true, cx);
+            state.update(cx, |state, _| {
+                state.begin_pending_send("side", "first", chrono::Utc::now());
+            });
+            pickers.update(cx, |pickers, cx| {
+                assert!(
+                    pickers.harness_locked(cx),
+                    "first send fixes the harness before the RPC finishes"
+                );
+                pickers.pick_harness(HarnessId::Codex, cx);
+                assert_eq!(pickers.resolved(cx).harness, Some(HarnessId::ClaudeCode));
+            });
+            state.update(cx, |state, _| state.end_pending_send("side", "first"));
+            assert!(
+                !pickers.read(cx).harness_locked(cx),
+                "failed creation remains editable"
+            );
+            state.update(cx, |state, cx| state.side_chat_saved("side", cx));
+            pickers.update(cx, |pickers, cx| {
+                assert!(pickers.harness_locked(cx));
+                pickers.pick_harness(HarnessId::Codex, cx);
+                assert_eq!(pickers.resolved(cx).harness, Some(HarnessId::ClaudeCode));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn missing_selected_harness_is_not_reintroduced_into_the_rail(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            let state = cx.new(|_| AppState::new());
+            let pickers = cx.new(|cx| Pickers::new(state, cx));
+            pickers.update(cx, |pickers, cx| {
+                pickers.config.harness = Some(HarnessId::Codex);
+                let mut missing = descriptor(HarnessId::Codex, "Codex");
+                missing.installed = false;
+                pickers.harnesses = Loadable::Ready(vec![missing]);
+                assert!(pickers.rail_descriptors(cx).is_empty());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn refresh_failure_keeps_rows_and_catalog_change_reanchors_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let handle = cx.add_window(|_, cx| {
+            let state = cx.new(|_| AppState::new());
+            let mut pickers = Pickers::new(state, cx);
+            pickers.config.harness = Some(HarnessId::ClaudeCode);
+            pickers.config.model = Some("chosen".into());
+            pickers.harnesses =
+                Loadable::Ready(vec![descriptor(HarnessId::ClaudeCode, "Claude Code")]);
+            pickers
+        });
+        handle
+            .update(cx, |pickers, window, cx| {
+                let rows = vec![bare_model("chosen", "Chosen"), bare_model("other", "Other")];
+                pickers.apply_model_catalog(
+                    HarnessId::ClaudeCode,
+                    Loadable::Ready(rows.clone()),
+                    cx,
+                );
+                pickers.open_model_menu(window, cx);
+                assert_eq!(pickers.active, 0);
+                pickers.apply_model_catalog(
+                    HarnessId::ClaudeCode,
+                    Loadable::Error("refresh failed".into()),
+                    cx,
+                );
+                assert_eq!(
+                    pickers.models[&HarnessId::ClaudeCode],
+                    Loadable::Ready(rows.clone())
+                );
+                assert_eq!(
+                    pickers
+                        .model_refresh_errors
+                        .get(&HarnessId::ClaudeCode)
+                        .map(String::as_str),
+                    Some("refresh failed")
+                );
+                pickers.apply_model_catalog(
+                    HarnessId::ClaudeCode,
+                    Loadable::Ready(rows.into_iter().rev().collect()),
+                    cx,
+                );
+                assert_eq!(pickers.active, 1);
+                assert!(
+                    !pickers
+                        .model_refresh_errors
+                        .contains_key(&HarnessId::ClaudeCode)
+                );
+                pickers.apply_model_catalog(
+                    HarnessId::Codex,
+                    Loadable::Error("cold failure".into()),
+                    cx,
+                );
+                assert!(matches!(
+                    pickers.models[&HarnessId::Codex],
+                    Loadable::Error(_)
+                ));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn model_shortcut_focuses_mounted_picker_and_routes_navigation(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            crate::composer::init(cx, Default::default());
+            cx.bind_keys([gpui::KeyBinding::new(
+                "cmd-/",
+                crate::shell::OpenModelPicker,
+                None,
+            )]);
+        });
+        let handle = cx.add_window(|_, cx| ModelShortcutHost {
+            focus_sub: None,
+            root: cx.focus_handle(),
+            editor: cx.focus_handle(),
+            neutral: cx.focus_handle(),
+            pickers: cx.new(|cx| {
+                let state = cx.new(|_| AppState::new());
+                let mut pickers = Pickers::new(state, cx);
+                pickers.config.harness = Some(HarnessId::ClaudeCode);
+                pickers.config.model = Some("first".into());
+                pickers.harnesses =
+                    Loadable::Ready(vec![descriptor(HarnessId::ClaudeCode, "Claude Code")]);
+                pickers.models.insert(
+                    HarnessId::ClaudeCode,
+                    Loadable::Ready(vec![
+                        bare_model("first", "First"),
+                        bare_model("second", "Second"),
+                    ]),
+                );
+                pickers
+            }),
+        });
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear())
+            .unwrap();
+        handle
+            .update(cx, |host, window, cx| window.focus(&host.editor, cx))
+            .unwrap();
+        cx.simulate_keystrokes(handle.into(), "cmd-/");
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear())
+            .unwrap();
+        handle
+            .update(cx, |host, window, cx| {
+                host.pickers.read_with(cx, |pickers, cx| {
+                    assert!(pickers.is_open());
+                    assert!(
+                        pickers.focus.contains_focused(window, cx),
+                        "shortcut must transfer focus into the mounted picker"
+                    );
+                });
+            })
+            .unwrap();
+        cx.simulate_keystrokes(handle.into(), "down");
+        handle
+            .read_with(cx, |host, cx| assert_eq!(host.pickers.read(cx).active, 1))
+            .unwrap();
+        cx.simulate_keystrokes(handle.into(), "up");
+        handle
+            .read_with(cx, |host, cx| assert_eq!(host.pickers.read(cx).active, 0))
+            .unwrap();
+        cx.simulate_keystrokes(handle.into(), "escape");
+        handle
+            .read_with(cx, |host, cx| assert!(!host.pickers.read(cx).is_open()))
+            .unwrap();
+
+        // Catalog loading/error/empty cards omit the input but still need
+        // immediate keyboard focus on their mounted frame for Escape.
+        for catalog in [
+            Loadable::Loading,
+            Loadable::Error("offline".into()),
+            Loadable::Ready(vec![]),
+        ] {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            handle
+                .update(cx, |host, window, cx| {
+                    host.pickers.update(cx, |pickers, cx| {
+                        pickers.config.harness = None;
+                        pickers.defaults.harness = None;
+                        pickers.harnesses = catalog;
+                        cx.notify();
+                    });
+                    window.focus(&host.editor, cx);
+                })
+                .unwrap();
+            cx.simulate_keystrokes(handle.into(), "cmd-/");
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+            handle
+                .update(cx, |host, window, cx| {
+                    assert!(host.pickers.read(cx).focus.contains_focused(window, cx));
+                })
+                .unwrap();
+            cx.simulate_keystrokes(handle.into(), "escape");
+            handle
+                .read_with(cx, |host, cx| assert!(!host.pickers.read(cx).is_open()))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn model_menu_height_tracks_both_sides_and_long_settings() {
+        for (top, bottom, viewport, below) in [
+            (80.0, 112.0, 500.0, true),
+            (430.0, 462.0, 500.0, false),
+            (190.0, 222.0, 360.0, false),
+        ] {
+            let geometry = popover::menu_geometry(top, bottom, viewport);
+            assert_eq!(geometry.below, below);
+            for settings in [0, 1, 3, 20] {
+                let height = geometry.height.min(model_menu_height(settings));
+                let (list, tray) = model_menu_budgets(height, settings);
+                assert!(list + tray + 82.0 <= geometry.height);
+                assert!((0.0..=216.0).contains(&list));
+                assert!((0.0..=236.0).contains(&tray));
+                if settings == 0 {
+                    assert_eq!(tray, 0.0);
+                }
+            }
+        }
+        assert!(model_menu_budgets(180.0, 2).0 < model_menu_budgets(400.0, 2).0);
+    }
+
+    #[gpui::test]
+    fn new_thread_model_menu_prefers_below_but_retains_room_for_choices(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Fixture(Entity<Pickers>, bool);
+        impl Render for Fixture {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let top = if self.1 {
+                    window.viewport_size().height - px(50.0)
+                } else {
+                    px(300.0)
+                };
+                div().size_full().relative().child(
+                    div()
+                        .absolute()
+                        .top(top)
+                        .left(px(200.0))
+                        .child(self.0.clone()),
+                )
+            }
+        }
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let handle = cx.add_window(|_, cx| {
+            let state = cx.new(|_| AppState::new());
+            Fixture(cx.new(|cx| Pickers::new(state, cx)), false)
+        });
+        for (new_thread, near_bottom) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            handle
+                .update(cx, |fixture, _, cx| {
+                    fixture.1 = near_bottom;
+                    fixture.0.update(cx, |picker, cx| {
+                        picker.state.update(cx, |state, cx| {
+                            state.selected_chat = (!new_thread).then(|| "thread".into());
+                            cx.notify();
+                        });
+                        cx.notify();
+                    });
+                    cx.notify();
+                })
+                .unwrap();
+            cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+            handle
+                .read_with(cx, |fixture, cx| {
+                    let picker = fixture.0.read(cx);
+                    let geometry = picker.menu_geometry[&PickerKind::HarnessModel];
+                    assert_eq!(geometry.below, new_thread && !near_bottom);
+                    assert!(geometry.height > 180.0);
+                    assert!(
+                        model_menu_budgets(geometry.height.min(model_menu_height(2)), 2).0 >= 30.0
+                    );
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn open_model_trigger_keeps_its_width_across_model_and_option_changes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let handle = cx.add_window(|_, cx| {
+            let state = cx.new(|_| AppState::new());
+            let mut pickers = Pickers::new(state, cx);
+            pickers.config.harness = Some(HarnessId::Codex);
+            pickers.config.model = Some("short".into());
+            pickers.harnesses = Loadable::Ready(vec![descriptor(HarnessId::Codex, "Codex")]);
+            let mut long = bare_model("long", "A much longer model name");
+            long.reasoning_levels = vec![ReasoningLevel::Low, ReasoningLevel::High];
+            long.options.push(ModelOption {
+                id: "serviceTier".into(),
+                label: "Service tier".into(),
+                default_choice: "default".into(),
+                choices: vec![
+                    ModelOptionChoice {
+                        id: "default".into(),
+                        label: "Standard".into(),
+                    },
+                    ModelOptionChoice {
+                        id: "fast".into(),
+                        label: "Fast".into(),
+                    },
+                ],
+            });
+            pickers.models.insert(
+                HarnessId::Codex,
+                Loadable::Ready(vec![bare_model("short", "Short"), long]),
+            );
+            pickers
+        });
+        let draw = |cx: &mut gpui::TestAppContext| {
+            cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+            handle
+                .read_with(cx, |pickers, _| pickers.model_trigger_bounds.unwrap())
+                .unwrap()
+        };
+        let before = draw(cx);
+        handle
+            .update(cx, |pickers, window, cx| {
+                pickers.open_model_menu(window, cx)
+            })
+            .unwrap();
+        for (model, fast) in [("long", false), ("long", true), ("short", false)] {
+            handle
+                .update(cx, |pickers, _, cx| {
+                    pickers.config.model = Some(model.into());
+                    pickers
+                        .defaults
+                        .model_options_mut(HarnessId::Codex, model)
+                        .insert(
+                            "serviceTier".into(),
+                            if fast { "fast" } else { "default" }.into(),
+                        );
+                    cx.notify();
+                })
+                .unwrap();
+            assert_eq!(
+                draw(cx),
+                before,
+                "open trigger moved for {model}, fast={fast}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn open_model_card_keeps_height_when_options_change(cx: &mut gpui::TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+        struct Fixture {
+            pickers: Entity<Pickers>,
+            bounds: Rc<Cell<gpui::Bounds<gpui::Pixels>>>,
+        }
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let measured = self.bounds.clone();
+                let menu = self.pickers.update(cx, |pickers, cx| {
+                    let content = pickers.render_harness_model_popover(cx);
+                    pickers.popover_frame_flush(304.0, content, cx)
+                });
+                div().size_full().relative().child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(px(304.0))
+                        .child(menu)
+                        .child(
+                            gpui::canvas(move |bounds, _, _| measured.set(bounds), |_, _, _, _| {})
+                                .absolute()
+                                .inset_0(),
+                        ),
+                )
+            }
+        }
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let bounds = Rc::new(Cell::new(gpui::Bounds::default()));
+        let handle = cx.add_window(|_, cx| {
+            let state = cx.new(|_| AppState::new());
+            let pickers = cx.new(|cx| {
+                let mut pickers = Pickers::new(state, cx);
+                pickers.config.harness = Some(HarnessId::Codex);
+                pickers.config.model = Some("model".into());
+                pickers.harnesses = Loadable::Ready(vec![descriptor(HarnessId::Codex, "Codex")]);
+                pickers.open_model_height = model_menu_height(2);
+                pickers.menu_geometry.insert(
+                    PickerKind::HarnessModel,
+                    popover::MenuGeometry {
+                        height: 500.0,
+                        below: false,
+                    },
+                );
+                pickers.open.open(PickerKind::HarnessModel);
+                pickers
+            });
+            Fixture {
+                pickers,
+                bounds: bounds.clone(),
+            }
+        });
+        for available in [500.0, 200.0, 500.0] {
+            for settings in [0, 1, 3, 0] {
+                handle
+                    .update(cx, |fixture, _, cx| {
+                        fixture.pickers.update(cx, |pickers, cx| {
+                            let mut model = bare_model("model", "Model");
+                            model.options = (0..settings)
+                                .map(|i| ModelOption {
+                                    id: format!("option-{i}"),
+                                    label: format!("Option {i}"),
+                                    default_choice: "on".into(),
+                                    choices: vec![
+                                        ModelOptionChoice {
+                                            id: "on".into(),
+                                            label: "On".into(),
+                                        },
+                                        ModelOptionChoice {
+                                            id: "off".into(),
+                                            label: "Off".into(),
+                                        },
+                                    ],
+                                })
+                                .collect();
+                            pickers
+                                .models
+                                .insert(HarnessId::Codex, Loadable::Ready(vec![model]));
+                            pickers
+                                .menu_geometry
+                                .get_mut(&PickerKind::HarnessModel)
+                                .unwrap()
+                                .height = available;
+                            cx.notify();
+                        });
+                        cx.notify();
+                    })
+                    .unwrap();
+                cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear())
+                    .unwrap();
+                assert!(
+                    (f32::from(bounds.get().size.height) - available.min(model_menu_height(2)))
+                        .abs()
+                        < 0.1,
+                    "settings={settings}, available={available}, bounds={:?}",
+                    bounds.get()
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn workspace_footer_pair_keeps_its_leading_edge_and_gap(cx: &mut gpui::TestAppContext) {
+        struct Fixture {
+            width: f32,
+            bounds: std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<gpui::Pixels>>>>,
+        }
+        impl gpui::Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let chip = |width| {
+                    let measured = self.bounds.clone();
+                    gpui::canvas(
+                        move |bounds, _, _| measured.borrow_mut().push(bounds),
+                        |_, _, _, _| {},
+                    )
+                    .w(px(width))
+                    .h(px(20.0))
+                    .flex_none()
+                };
+                div().w(px(self.width)).child(
+                    workspace_footer_row()
+                        .px(px(10.0))
+                        .child(chip(120.0))
+                        .child(chip(90.0))
+                        .child(div().flex_1().min_w_0())
+                        .child(chip(60.0)),
+                )
+            }
+        }
+        let bounds = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let handle = cx.add_window(|_, _| Fixture {
+            width: 320.0,
+            bounds: bounds.clone(),
+        });
+        let mut first_left = None;
+        for width in [320.0, 680.0, 1000.0, 320.0] {
+            handle
+                .update(cx, |fixture, _, cx| {
+                    fixture.width = width;
+                    cx.notify();
+                })
+                .unwrap();
+            bounds.borrow_mut().clear();
+            cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+            let measured = bounds.borrow();
+            let pair = &measured[measured.len() - 3..];
+            assert_eq!(pair[0].left(), *first_left.get_or_insert(pair[0].left()));
+            assert!((f32::from(pair[1].left() - pair[0].right()) - 4.0).abs() < 0.1);
+            assert_eq!(pair[0].top(), pair[1].top());
+            assert!((f32::from(pair[2].right() - pair[0].left()) - (width - 20.0)).abs() < 0.1);
+        }
+    }
+
+    #[gpui::test]
+    fn picker_completion_and_dismissal_have_distinct_focus_behavior(cx: &mut gpui::TestAppContext) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let handle = cx.add_window(|_, cx| {
+            let state = cx.new(|_| AppState::new());
+            Pickers::new(state, cx)
+        });
+        let returned = Rc::new(Cell::new(0));
+        let observed = returned.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(
+                &handle.entity(cx).unwrap(),
+                move |_, _: &ReturnComposerFocus, _| observed.set(observed.get() + 1),
+            )
+        });
+        handle
+            .update(cx, |pickers, _, cx| {
+                pickers.open.open(PickerKind::Checkout);
+                pickers.pick_checkout(CheckoutKind::Local, cx);
+            })
+            .unwrap();
+        assert_eq!(returned.get(), 1);
+        handle
+            .update(cx, |pickers, _, cx| {
+                pickers.open.open(PickerKind::HarnessModel);
+                pickers.pick_model("test-model".into(), cx);
+                assert!(
+                    pickers.is_open(),
+                    "model options remain available after a selection"
+                );
+                pickers.dismiss(cx);
+            })
+            .unwrap();
+        assert_eq!(
+            returned.get(),
+            1,
+            "outside clicks must not request composer focus"
+        );
+        handle
+            .update(cx, |pickers, window, cx| {
+                pickers.open.open(PickerKind::Checkout);
+                pickers.open.note_trigger_press();
+                pickers.dismiss(cx); // Capture closes before the trigger's click.
+                pickers.toggle(PickerKind::Checkout, window, cx);
+            })
+            .unwrap();
+        assert_eq!(
+            returned.get(),
+            2,
+            "closing via the trigger returns to the composer"
+        );
+    }
+
+    #[gpui::test]
+    fn projectless_picker_clears_checkout_and_supports_keyboard_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.local_device_id = Some("local".into());
+            state.apply_spaces(vec![Space {
+                id: "repo".into(),
+                device_id: "local".into(),
+                path: "/repo".into(),
+                name: None,
+                git_detected: true,
+                git_checked_at: None,
+                checkout_id: None,
+                created_at: chrono::Utc::now(),
+            }]);
+            state
+        });
+        let pickers = cx.new(|cx| Pickers::new(state.clone(), cx));
+        pickers.update(cx, |pickers, cx| {
+            pickers.config.branch = Some("old-branch".into());
+            pickers.config.checkout = CheckoutKind::NewWorktree;
+            pickers.open.open(PickerKind::Space);
+            pickers.active = 1; // project row followed by the projectless row
+            pickers.on_search_submit(cx);
+        });
+        cx.run_until_parked();
+        pickers.update(cx, |pickers, cx| {
+            assert!(pickers.config.branch.is_none());
+            assert_eq!(pickers.config.checkout, CheckoutKind::default());
+            assert!(pickers.defaults.no_project);
+            assert!(pickers.state.read(cx).auto_selected);
+            assert!(pickers.defaults.project.is_none());
+            assert_eq!(pickers.selected_space_index(cx), 1);
+        });
+        state.update(cx, |state, cx| state.select_device("remote".into(), cx));
+        cx.run_until_parked();
+        pickers.update(cx, |pickers, cx| {
+            assert_eq!(pickers.space_target(cx).as_deref(), Some("remote"));
+            assert_eq!(pickers.selected_space_index(cx), 0); // empty device
+            assert!(pickers.target_generation >= 2);
+        });
+    }
 
     fn bare_model(id: &str, label: &str) -> Model {
         Model {
@@ -3822,6 +6459,1036 @@ mod tests {
             options: Vec::new(),
             readiness: ModelReadiness::Ready,
         }
+    }
+
+    #[gpui::test]
+    fn nested_model_settings_navigate_and_preserve_independent_choices(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            crate::composer::init(cx, Default::default());
+        });
+        let handle = cx.add_window(|_, cx| {
+            let state = cx.new(|_| AppState::new());
+            Pickers::new(state, cx)
+        });
+        handle
+            .update(cx, |pickers, window, cx| {
+                let mut model = bare_model("opus", "Opus");
+                model.reasoning_levels = vec![ReasoningLevel::Low, ReasoningLevel::High];
+                model.options = ["contextWindow", "serviceTier"]
+                    .map(|id| ModelOption {
+                        id: id.into(),
+                        label: id.into(),
+                        default_choice: "standard".into(),
+                        choices: ["standard", "extended"]
+                            .map(|id| ModelOptionChoice {
+                                id: id.into(),
+                                label: id.into(),
+                            })
+                            .into(),
+                    })
+                    .into();
+                pickers.config.harness = Some(HarnessId::ClaudeCode);
+                pickers.harnesses =
+                    Loadable::Ready(vec![descriptor(HarnessId::ClaudeCode, "Claude Code")]);
+                pickers.models.insert(
+                    HarnessId::ClaudeCode,
+                    Loadable::Ready(vec![model, bare_model("haiku", "Haiku")]),
+                );
+                pickers.pick_model("opus".into(), cx);
+                pickers.open.open(PickerKind::HarnessModel);
+                window.focus(&pickers.focus, cx);
+                assert_eq!(pickers.setting_groups(cx).len(), 3);
+                let key = |key: &str| KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse(key).unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                pickers.active = pickers.model_rows_len(cx);
+                pickers.on_key_down(&key("right"), window, cx);
+                assert_eq!(pickers.setting_menu, Some(ModelSetting::Reasoning));
+                pickers.on_key_down(&key("up"), window, cx);
+                pickers.on_key_down(&key("enter"), window, cx);
+                assert_eq!(pickers.effective_reasoning(cx), Some(ReasoningLevel::Low));
+                assert!(pickers.setting_menu.is_none());
+                assert!(pickers.is_open());
+                for id in ["contextWindow", "serviceTier"] {
+                    pickers.open_setting(SettingScope::Tray, ModelSetting::Option(id.into()), cx);
+                    assert_eq!(pickers.setting_active, 0);
+                    pickers.on_key_down(&key("down"), window, cx);
+                    pickers.on_key_down(&key("enter"), window, cx);
+                    assert_eq!(pickers.resolved(cx).model_options[id], "extended");
+                }
+                // Returning to one setting keeps its choice, and restoring its
+                // default does not reset a sibling option or close the picker.
+                pickers.open_setting(
+                    SettingScope::Tray,
+                    ModelSetting::Option("contextWindow".into()),
+                    cx,
+                );
+                assert_eq!(pickers.setting_active, 1);
+                pickers.on_key_down(&key("up"), window, cx);
+                pickers.on_key_down(&key("enter"), window, cx);
+                assert!(
+                    !pickers
+                        .resolved(cx)
+                        .model_options
+                        .contains_key("contextWindow")
+                );
+                assert_eq!(
+                    pickers.resolved(cx).model_options["serviceTier"],
+                    "extended"
+                );
+                pickers.open_setting(SettingScope::Tray, ModelSetting::Reasoning, cx);
+                pickers.on_key_down(&key("escape"), window, cx);
+                assert!(pickers.is_open());
+                assert!(pickers.setting_menu.is_none());
+                pickers.open_setting(SettingScope::Tray, ModelSetting::Reasoning, cx);
+                pickers.pick_model("haiku".into(), cx);
+                assert!(pickers.setting_menu.is_none());
+                assert!(pickers.setting_groups(cx).is_empty());
+            })
+            .unwrap();
+        for setting in [
+            ModelSetting::Reasoning,
+            ModelSetting::Option("contextWindow".into()),
+            ModelSetting::Option("serviceTier".into()),
+        ] {
+            handle
+                .update(cx, |pickers, _, cx| {
+                    pickers.pick_model("opus".into(), cx);
+                    pickers.open_setting(SettingScope::Tray, setting, cx);
+                })
+                .unwrap();
+            cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+        }
+        handle
+            .update(cx, |pickers, window, cx| {
+                pickers.setting_menu = None;
+                pickers.active = 0;
+                window.focus(&pickers.search.read(cx).focus_handle(cx), cx);
+            })
+            .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear())
+            .unwrap();
+        cx.simulate_keystrokes(handle.into(), "down down right");
+        handle
+            .read_with(cx, |pickers, _| {
+                assert_eq!(pickers.setting_menu, Some(ModelSetting::Reasoning))
+            })
+            .unwrap();
+        cx.simulate_keystrokes(handle.into(), "down enter");
+        handle
+            .read_with(cx, |pickers, cx| {
+                assert_eq!(pickers.effective_reasoning(cx), Some(ReasoningLevel::High));
+                assert!(pickers.setting_menu.is_none());
+                assert!(pickers.is_open());
+            })
+            .unwrap();
+    }
+
+    /// Devin Fusion: one row configured in place. Its hover card lists Lead,
+    /// Effort, Sidekick and a Fast Mode switch; any choice made there selects
+    /// Fusion and applies to it.
+    #[gpui::test]
+    fn fusion_card_configures_and_selects_the_model(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            crate::composer::init(cx, Default::default());
+        });
+        let handle = cx.add_window(|_, cx| {
+            let state = cx.new(|_| AppState::new());
+            Pickers::new(state, cx)
+        });
+        let option = |id: &str, label: &str, choices: &[(&str, &str)]| ModelOption {
+            id: id.into(),
+            label: label.into(),
+            default_choice: choices[0].0.into(),
+            choices: choices
+                .iter()
+                .map(|(id, label)| ModelOptionChoice {
+                    id: (*id).into(),
+                    label: (*label).into(),
+                })
+                .collect(),
+        };
+        handle
+            .update(cx, |pickers, window, cx| {
+                let mut fusion = bare_model("fusion", "Fusion");
+                fusion.reasoning_levels = vec![
+                    ReasoningLevel::Low,
+                    ReasoningLevel::Medium,
+                    ReasoningLevel::High,
+                    ReasoningLevel::XHigh,
+                ];
+                fusion.options = vec![
+                    option(
+                        "lead",
+                        "Lead",
+                        &[
+                            ("claude-fable-5-1", "Claude Fable 5.1"),
+                            ("gpt-6-sol", "GPT-6 Sol"),
+                        ],
+                    ),
+                    option(
+                        "sidekick",
+                        "Sidekick",
+                        &[
+                            ("swe-2-medium", "SWE-2 Medium"),
+                            ("swe-2-high", "SWE-2 High"),
+                        ],
+                    ),
+                    option(
+                        "speed",
+                        "Fast Mode",
+                        &[("standard", "Standard"), ("fast", "Fast")],
+                    ),
+                ];
+                pickers.config.harness = Some(HarnessId::Devin);
+                pickers.harnesses = Loadable::Ready(vec![descriptor(HarnessId::Devin, "Devin")]);
+                pickers.models.insert(
+                    HarnessId::Devin,
+                    Loadable::Ready(vec![
+                        bare_model("adaptive", "Adaptive"),
+                        fusion,
+                        bare_model("swe-2-high", "SWE-2"),
+                    ]),
+                );
+                pickers.pick_model("adaptive".into(), cx);
+                pickers.open.open(PickerKind::HarnessModel);
+                window.focus(&pickers.focus, cx);
+                // Only Fusion is configured in place.
+                let rows = pickers.model_rows(cx);
+                let configured: Vec<_> =
+                    rows.iter().map(|r| configured_in_place(&r.model)).collect();
+                assert_eq!(configured, [false, true, false]);
+
+                pickers.open_config(1, cx);
+                let labels: Vec<_> = pickers
+                    .card_groups(cx)
+                    .iter()
+                    .map(|g| g.label.clone())
+                    .collect();
+                assert_eq!(labels, ["Lead", "Effort", "Sidekick", "Fast Mode"]);
+                // Nothing is picked just by looking.
+                assert_eq!(pickers.resolved(cx).model.as_deref(), Some("adaptive"));
+
+                pickers.open_setting(SettingScope::Card, ModelSetting::Option("lead".into()), cx);
+                pickers.setting_active = 1;
+                pickers.activate_setting_choice(cx);
+                assert_eq!(pickers.resolved(cx).model.as_deref(), Some("fusion"));
+                assert_eq!(pickers.resolved(cx).model_options["lead"], "gpt-6-sol");
+
+                pickers.open_setting(SettingScope::Card, ModelSetting::Reasoning, cx);
+                pickers.setting_active = 3;
+                pickers.activate_setting_choice(cx);
+                assert_eq!(pickers.effective_reasoning(cx), Some(ReasoningLevel::XHigh));
+
+                let fast = pickers
+                    .card_groups(cx)
+                    .into_iter()
+                    .find(|g| g.label == "Fast Mode")
+                    .unwrap();
+                assert!(is_toggle(&fast));
+                pickers.toggle_card_option(fast, cx);
+                let resolved = pickers.resolved(cx);
+                assert_eq!(resolved.model_options["speed"], "fast");
+                assert_eq!(resolved.model_options["lead"], "gpt-6-sol");
+
+                // A card flyout is not the tray's: the tray row with the same
+                // setting stays closed while the card's is open.
+                pickers.open_setting(
+                    SettingScope::Card,
+                    ModelSetting::Option("sidekick".into()),
+                    cx,
+                );
+                assert_eq!(pickers.setting_scope, SettingScope::Card);
+                pickers.close_config();
+                assert!(pickers.setting_menu.is_none());
+                assert!(pickers.config_row.is_none());
+            })
+            .unwrap();
+        // Both the card and its choice list render.
+        handle
+            .update(cx, |pickers, _, cx| {
+                pickers.open_config(1, cx);
+            })
+            .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear())
+            .unwrap();
+        handle
+            .update(cx, |pickers, _, cx| {
+                pickers.open_setting(SettingScope::Card, ModelSetting::Option("lead".into()), cx);
+            })
+            .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear())
+            .unwrap();
+        handle
+            .read_with(cx, |pickers, _| {
+                assert_eq!(pickers.config_row, Some(1));
+                assert_eq!(
+                    pickers.setting_menu,
+                    Some(ModelSetting::Option("lead".into()))
+                );
+            })
+            .unwrap();
+    }
+
+    /// Pointer paths through the Fusion card: the cone toward a card row's
+    /// choice list keeps both open, a pick keeps the card, and the selected
+    /// Fusion's settings live only in its card (not the tray).
+    #[gpui::test]
+    fn fusion_card_mouse_paths(cx: &mut gpui::TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+        struct CardFixture {
+            pickers: Entity<Pickers>,
+            bounds: Rc<Cell<gpui::Bounds<gpui::Pixels>>>,
+        }
+        impl Render for CardFixture {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let measured = self.bounds.clone();
+                let menu = self.pickers.update(cx, |pickers, cx| {
+                    let content = pickers.render_harness_model_popover(cx);
+                    pickers.popover_frame_flush(304.0, content, cx)
+                });
+                div().size_full().relative().child(
+                    div()
+                        .absolute()
+                        .top(px(60.0))
+                        .left(px(32.0))
+                        .w(px(304.0))
+                        .child(menu)
+                        .child(
+                            gpui::canvas(move |bounds, _, _| measured.set(bounds), |_, _, _, _| {})
+                                .absolute()
+                                .inset_0(),
+                        ),
+                )
+            }
+        }
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let measured = Rc::new(Cell::new(gpui::Bounds::default()));
+        let handle = cx.add_window(|_, cx| {
+            let state = cx.new(|_| AppState::new());
+            let pickers = cx.new(|cx| Pickers::new(state, cx));
+            pickers.update(cx, |pickers, cx| {
+                let option = |id: &str, label: &str, choices: &[(&str, &str)]| ModelOption {
+                    id: id.into(),
+                    label: label.into(),
+                    default_choice: choices[0].0.into(),
+                    choices: choices
+                        .iter()
+                        .map(|(id, label)| ModelOptionChoice {
+                            id: (*id).into(),
+                            label: (*label).into(),
+                        })
+                        .collect(),
+                };
+                let mut fusion = bare_model("fusion", "Fusion");
+                fusion.reasoning_levels = vec![ReasoningLevel::Medium, ReasoningLevel::High];
+                fusion.options = vec![
+                    option(
+                        "lead",
+                        "Lead",
+                        &[("a", "Lead A"), ("b", "Lead B"), ("c", "Lead C")],
+                    ),
+                    option("sidekick", "Sidekick", &[("x", "Side X"), ("y", "Side Y")]),
+                    option(
+                        "speed",
+                        "Fast Mode",
+                        &[("standard", "Standard"), ("fast", "Fast")],
+                    ),
+                ];
+                pickers.config.harness = Some(HarnessId::Devin);
+                pickers.harnesses = Loadable::Ready(vec![descriptor(HarnessId::Devin, "Devin")]);
+                pickers.models.insert(
+                    HarnessId::Devin,
+                    Loadable::Ready(vec![bare_model("adaptive", "Adaptive"), fusion]),
+                );
+                pickers.open.open(PickerKind::HarnessModel);
+                pickers.pick_model("adaptive".into(), cx);
+            });
+            CardFixture {
+                pickers,
+                bounds: measured.clone(),
+            }
+        });
+        let pickers = handle
+            .read_with(cx, |fixture, _| fixture.pickers.clone())
+            .unwrap();
+        let hover = |window: &mut Window, cx: &mut App, position| {
+            window.dispatch_event(
+                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.draw(cx).clear();
+            window.draw(cx).clear();
+        };
+        let click = |window: &mut Window, cx: &mut App, position| {
+            for input in [
+                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    button: gpui::MouseButton::Left,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                    button: gpui::MouseButton::Left,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+            ] {
+                window.dispatch_event(input, cx);
+            }
+            window.draw(cx).clear();
+            window.draw(cx).clear();
+        };
+        cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear())
+            .unwrap();
+        let parent = measured.get();
+        // Find the Fusion row by hovering down the list.
+        let mut row = None;
+        for step in 0..60 {
+            let at = gpui::point(
+                parent.left() + px(60.0),
+                parent.top() + px(4.0 * step as f32),
+            );
+            cx.update_window(handle.into(), |_, window, cx| hover(window, cx, at))
+                .unwrap();
+            if pickers.read_with(cx, |p, _| p.config_row) == Some(1) {
+                row = Some(at);
+                break;
+            }
+        }
+        row.expect("hovering the Fusion row opens its card");
+        let card = pickers
+            .read_with(cx, |p, _| p.config_bounds)
+            .expect("card measured");
+        assert!(card.left() > parent.right(), "card opens beside the menu");
+        // Find the Lead trigger inside the card.
+        let mut lead = None;
+        for step in 0..40 {
+            let at = gpui::point(card.left() + px(40.0), card.top() + px(3.0 * step as f32));
+            cx.update_window(handle.into(), |_, window, cx| hover(window, cx, at))
+                .unwrap();
+            if pickers.read_with(cx, |p, _| p.setting_menu.clone())
+                == Some(ModelSetting::Option("lead".into()))
+            {
+                lead = Some(at);
+                break;
+            }
+        }
+        let lead = lead.expect("hovering Lead opens its choices");
+        let list = pickers
+            .read_with(cx, |p, _| p.setting_bounds)
+            .expect("choices measured");
+        assert!(list.left() > card.right());
+        // Diagonal path from the Lead row to the bottom of its list: through
+        // the gap and below the Lead row — inside the cone, not the card.
+        let target = gpui::point(list.left() + px(12.0), list.bottom() - px(10.0));
+        for t in 1..=10 {
+            let f = t as f32 / 10.0;
+            let at = gpui::point(
+                lead.x + (target.x - lead.x) * f,
+                lead.y + (target.y - lead.y) * f,
+            );
+            cx.update_window(handle.into(), |_, window, cx| hover(window, cx, at))
+                .unwrap();
+            pickers.read_with(cx, |p, _| {
+                assert_eq!(p.config_row, Some(1), "card closed at step {t}");
+                assert_eq!(
+                    p.setting_menu,
+                    Some(ModelSetting::Option("lead".into())),
+                    "choices closed at step {t}"
+                );
+            });
+        }
+        // Pick the last choice: Fusion is selected, the list closes, the
+        // card stays — also while the pointer rests where the list was.
+        cx.update_window(handle.into(), |_, window, cx| {
+            click(window, cx, target);
+            hover(window, cx, target + gpui::point(px(3.0), px(-2.0)));
+        })
+        .unwrap();
+        pickers.read_with(cx, |p, cx| {
+            assert_eq!(p.resolved(cx).model.as_deref(), Some("fusion"));
+            assert_eq!(p.resolved(cx).model_options["lead"], "c");
+            assert!(p.setting_menu.is_none());
+            assert_eq!(p.config_row, Some(1), "a pick keeps the card open");
+            // Selected Fusion keeps its settings out of the tray.
+            assert!(p.setting_groups(cx).is_empty());
+            assert!(!p.card_groups(cx).is_empty());
+        });
+        // Back into the card, then far away: the card closes.
+        cx.update_window(handle.into(), |_, window, cx| {
+            hover(window, cx, card.center());
+            hover(window, cx, gpui::point(px(4.0), px(4.0)));
+        })
+        .unwrap();
+        pickers.read_with(cx, |p, _| assert!(p.config_row.is_none()));
+    }
+
+    #[gpui::test]
+    fn nested_model_menu_mouse_paths_work_on_both_sides(cx: &mut gpui::TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+        struct MouseFixture {
+            pickers: Entity<Pickers>,
+            on_left: bool,
+            bounds: Rc<Cell<gpui::Bounds<gpui::Pixels>>>,
+        }
+        impl Render for MouseFixture {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let measured = self.bounds.clone();
+                let menu = self.pickers.update(cx, |pickers, cx| {
+                    let content = pickers.render_harness_model_popover(cx);
+                    pickers.popover_frame_flush(304.0, content, cx)
+                });
+                div().size_full().relative().child(
+                    div()
+                        .absolute()
+                        .top(px(100.0))
+                        .w(px(304.0))
+                        .when(self.on_left, |el| el.right(px(32.0)))
+                        .when(!self.on_left, |el| el.left(px(32.0)))
+                        .child(menu)
+                        .child(
+                            gpui::canvas(move |bounds, _, _| measured.set(bounds), |_, _, _, _| {})
+                                .absolute()
+                                .inset_0(),
+                        ),
+                )
+            }
+        }
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        for on_left in [false, true] {
+            let measured = Rc::new(Cell::new(gpui::Bounds::default()));
+            let handle = cx.add_window(|_, cx| {
+                let state = cx.new(|_| AppState::new());
+                let pickers = cx.new(|cx| Pickers::new(state, cx));
+                pickers.update(cx, |pickers, cx| {
+                    let mut model = bare_model("test", "Test model");
+                    model.reasoning_levels = vec![ReasoningLevel::Low, ReasoningLevel::High];
+                    model.options.push(ModelOption {
+                        id: "contextWindow".into(),
+                        label: "Context window".into(),
+                        choices: ["200k", "1m"]
+                            .map(|id| ModelOptionChoice {
+                                id: id.into(),
+                                label: id.into(),
+                            })
+                            .into(),
+                        default_choice: "200k".into(),
+                    });
+                    pickers.config.harness = Some(HarnessId::ClaudeCode);
+                    pickers.harnesses =
+                        Loadable::Ready(vec![descriptor(HarnessId::ClaudeCode, "Claude Code")]);
+                    pickers
+                        .models
+                        .insert(HarnessId::ClaudeCode, Loadable::Ready(vec![model]));
+                    pickers.open.open(PickerKind::HarnessModel);
+                    pickers.pick_model("test".into(), cx);
+                });
+                MouseFixture {
+                    pickers,
+                    on_left,
+                    bounds: measured.clone(),
+                }
+            });
+            let pickers = handle
+                .read_with(cx, |fixture, _| fixture.pickers.clone())
+                .unwrap();
+            cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+            let parent = measured.get();
+            let trigger = gpui::point(
+                parent.center().x,
+                parent.bottom() - px(popover::CARD_INSET + 30.0 + popover::MENU_GAP + 15.0),
+            );
+            let click = |window: &mut Window, cx: &mut App, position| {
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                        position,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                        button: gpui::MouseButton::Left,
+                        position,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                        button: gpui::MouseButton::Left,
+                        position,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            };
+            let hover = |window: &mut Window, cx: &mut App, position| {
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                        position,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.draw(cx).clear();
+                window.draw(cx).clear();
+            };
+            cx.update_window(handle.into(), |_, window, cx| {
+                hover(window, cx, trigger);
+                window.draw(cx).clear();
+                window.draw(cx).clear();
+            })
+            .unwrap();
+            let submenu = pickers.read_with(cx, |pickers, _| {
+                assert_eq!(pickers.setting_menu, Some(ModelSetting::Reasoning));
+                assert_eq!(pickers.setting_on_left, on_left);
+                pickers
+                    .setting_bounds
+                    .expect("submenu measured after opening")
+            });
+            if on_left {
+                assert!(submenu.right() < parent.left());
+            } else {
+                assert!(submenu.left() > parent.right());
+            }
+            // Clicking the hovered trigger dismisses its child and keeps it closed.
+            cx.update_window(handle.into(), |_, window, cx| {
+                click(window, cx, trigger);
+                window.draw(cx).clear();
+            })
+            .unwrap();
+            pickers.read_with(cx, |pickers, _| {
+                assert!(
+                    pickers.setting_menu.is_none(),
+                    "trigger click dismisses the hovered submenu"
+                );
+                assert!(pickers.is_open());
+            });
+            cx.update_window(handle.into(), |_, window, cx| {
+                // Moving inside the same hovered row must not reopen it.
+                hover(window, cx, trigger + gpui::point(px(2.0), px(0.0)));
+                assert!(pickers.read(cx).setting_menu.is_none());
+                hover(window, cx, gpui::point(px(8.0), px(8.0)));
+                hover(window, cx, trigger);
+            })
+            .unwrap();
+            // Cross the neighboring trigger diagonally toward the open child.
+            // It must not steal the menu while the pointer is inside the cone.
+            let diagonal = gpui::point(
+                if on_left {
+                    parent.left() + px(8.0)
+                } else {
+                    parent.right() - px(8.0)
+                },
+                trigger.y + px(32.0),
+            );
+            cx.update_window(handle.into(), |_, window, cx| {
+                hover(window, cx, diagonal);
+                assert_eq!(pickers.read(cx).setting_menu, Some(ModelSetting::Reasoning));
+                assert!(pickers.read(cx).setting_hover.pending().is_some());
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(200));
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, window, cx| {
+                hover(
+                    window,
+                    cx,
+                    diagonal + gpui::point(px(if on_left { -3.0 } else { 3.0 }), px(0.0)),
+                );
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(200));
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, window, cx| {
+                assert_eq!(
+                    pickers.read(cx).setting_menu,
+                    Some(ModelSetting::Reasoning),
+                    "forward progress renews grace"
+                );
+                hover(window, cx, submenu.center());
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(400));
+            cx.run_until_parked();
+            pickers.read_with(cx, |pickers, _| {
+                assert_eq!(pickers.setting_menu, Some(ModelSetting::Reasoning));
+                assert!(pickers.setting_hover.pending().is_none());
+            });
+            // Resting on the sibling expresses intent to switch after grace.
+            cx.update_window(handle.into(), |_, window, cx| {
+                hover(window, cx, trigger);
+                hover(window, cx, diagonal);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(350));
+            cx.run_until_parked();
+            pickers.read_with(cx, |pickers, _| {
+                assert_eq!(
+                    pickers.setting_menu,
+                    Some(ModelSetting::Option("contextWindow".into()))
+                );
+            });
+            // Moving away from the cone switches immediately. A click during
+            // the grace period dismisses instead, with no delayed reopening.
+            cx.update_window(handle.into(), |_, window, cx| {
+                hover(window, cx, trigger);
+                hover(window, cx, diagonal);
+                hover(window, cx, trigger + gpui::point(px(0.0), px(32.0)));
+                assert_eq!(
+                    pickers.read(cx).setting_menu,
+                    Some(ModelSetting::Option("contextWindow".into()))
+                );
+                hover(window, cx, trigger);
+                hover(window, cx, diagonal);
+                click(window, cx, diagonal);
+                window.draw(cx).clear();
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(400));
+            cx.run_until_parked();
+            pickers.read_with(cx, |pickers, _| {
+                assert!(pickers.setting_menu.is_none());
+                assert!(pickers.setting_hover.pending().is_none());
+                assert!(pickers.is_open());
+            });
+            cx.update_window(handle.into(), |_, window, cx| hover(window, cx, trigger))
+                .unwrap();
+            let gap_x = if on_left {
+                (submenu.right() + parent.left()) / 2.0
+            } else {
+                (parent.right() + submenu.left()) / 2.0
+            };
+            // Leaving the safe corridor closes the child and clears its
+            // trigger selection, while preserving the parent picker.
+            for outside in [
+                gpui::point(gap_x, submenu.bottom() + px(20.0)),
+                gpui::point(parent.center().x, parent.top() + px(60.0)),
+                gpui::point(px(8.0), px(8.0)),
+            ] {
+                cx.update_window(handle.into(), |_, window, cx| {
+                    hover(window, cx, outside);
+                    assert!(pickers.read(cx).setting_menu.is_none());
+                    assert_eq!(pickers.read(cx).active, 0);
+                    assert!(pickers.read(cx).is_open());
+                    hover(window, cx, trigger);
+                    assert_eq!(pickers.read(cx).setting_menu, Some(ModelSetting::Reasoning));
+                })
+                .unwrap();
+            }
+            // Moving through the gap into the child remains safe.
+            let target = gpui::point(
+                submenu.left() + px(30.0),
+                submenu.bottom() - px(popover::CARD_INSET + 30.0 + popover::MENU_GAP + 15.0),
+            );
+            for position in [gpui::point(gap_x, trigger.y + px(16.0)), target] {
+                cx.update_window(handle.into(), |_, window, cx| {
+                    window.dispatch_event(
+                        gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                            position,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+                cx.executor().advance_clock(Duration::from_secs(2));
+                cx.run_until_parked();
+                pickers.read_with(cx, |pickers, _| {
+                    assert!(pickers.is_open());
+                    assert_eq!(pickers.setting_menu, Some(ModelSetting::Reasoning));
+                });
+            }
+            cx.update_window(handle.into(), |_, window, cx| click(window, cx, target))
+                .unwrap();
+            pickers.read_with(cx, |pickers, cx| {
+                assert_eq!(pickers.effective_reasoning(cx), Some(ReasoningLevel::Low));
+                assert!(pickers.setting_menu.is_none());
+                assert!(pickers.is_open());
+            });
+            // Hover switches directly between sibling triggers without clicking.
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.draw(cx).clear();
+                hover(window, cx, trigger);
+                hover(window, cx, trigger + gpui::point(px(0.0), px(32.0)));
+                window.draw(cx).clear();
+                window.draw(cx).clear();
+            })
+            .unwrap();
+            pickers.read_with(cx, |pickers, _| {
+                assert_eq!(
+                    pickers.setting_menu,
+                    Some(ModelSetting::Option("contextWindow".into()))
+                );
+                assert!(pickers.is_open());
+            });
+            // Clicking the parent's search closes only the child and focuses
+            // the input on that same click, rather than swallowing the press.
+            cx.update_window(handle.into(), |_, window, cx| {
+                click(
+                    window,
+                    cx,
+                    gpui::point(parent.center().x, parent.top() + px(60.0)),
+                );
+                pickers.read_with(cx, |pickers, cx| {
+                    assert!(pickers.setting_menu.is_none());
+                    assert!(pickers.is_open());
+                    assert!(pickers.search.read(cx).focus_handle(cx).is_focused(window));
+                });
+                window.draw(cx).clear();
+                hover(window, cx, trigger);
+                window.draw(cx).clear();
+                window.draw(cx).clear();
+            })
+            .unwrap();
+            pickers.read_with(cx, |pickers, _| assert!(pickers.setting_menu.is_some()));
+            cx.update_window(handle.into(), |_, window, cx| {
+                click(window, cx, gpui::point(px(8.0), px(8.0)))
+            })
+            .unwrap();
+            pickers.read_with(cx, |pickers, _| assert!(!pickers.is_open()));
+        }
+    }
+
+    #[gpui::test]
+    fn remembered_options_stay_valid_for_the_sent_model_without_a_catalog(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let one_m = serde_json::Value::String("1m".into());
+        let mut opus = bare_model("opus", "Opus");
+        opus.options.push(ModelOption {
+            id: "contextWindow".into(),
+            label: "Context window".into(),
+            choices: ["200k", "1m"]
+                .map(|id| ModelOptionChoice {
+                    id: id.into(),
+                    label: id.into(),
+                })
+                .into(),
+            default_choice: "200k".into(),
+        });
+        let state = cx.new(|_| AppState::new());
+        let pickers = cx.new(|cx| Pickers::new(state, cx));
+        pickers.update(cx, |pickers, cx| {
+            pickers.defaults.harness = Some(HarnessId::ClaudeCode);
+            pickers.models.insert(
+                HarnessId::ClaudeCode,
+                Loadable::Ready(vec![opus.clone(), bare_model("haiku", "Haiku")]),
+            );
+            pickers.pick_model("opus".into(), cx);
+            pickers.pick_option("contextWindow".into(), "1m".into(), false, cx);
+            let resolved = pickers.resolved(cx);
+            assert_eq!(resolved.model.as_deref(), Some("opus"));
+            assert_eq!(resolved.model_options.get("contextWindow"), Some(&one_m));
+
+            pickers.pick_model("haiku".into(), cx);
+            assert!(pickers.resolved(cx).model_options.is_empty());
+
+            // Restart (draft cleared) and send before the catalog is usable.
+            for catalog in [
+                Loadable::Idle,
+                Loadable::Loading,
+                Loadable::Error("down".into()),
+            ] {
+                pickers.config = DraftConfig::default();
+                pickers.models.insert(HarnessId::ClaudeCode, catalog);
+                let resolved = pickers.resolved(cx);
+                assert_eq!(resolved.model.as_deref(), Some("haiku"));
+                assert!(
+                    resolved.model_options.is_empty(),
+                    "Opus's 1M pick must not ride along with Haiku"
+                );
+            }
+
+            // The Opus memory itself survives for when Opus is picked again.
+            pickers.pick_model("opus".into(), cx);
+            let resolved = pickers.resolved(cx);
+            assert_eq!(resolved.model.as_deref(), Some("opus"));
+            assert_eq!(resolved.model_options.get("contextWindow"), Some(&one_m));
+        });
+    }
+
+    fn descriptor(id: HarnessId, name: &str) -> HarnessDescriptor {
+        HarnessDescriptor {
+            id,
+            name: name.into(),
+            installed: true,
+            can_install: false,
+            enabled: Some(true),
+            reasoning_levels: Vec::new(),
+            steering_mode: zeron_proto::SteeringMode::StepBoundary,
+            supports_steering: false,
+        }
+    }
+
+    #[test]
+    fn tab_search_never_leaves_the_viewed_harness() {
+        let descriptors = vec![
+            descriptor(HarnessId::ClaudeCode, "Claude Code"),
+            descriptor(HarnessId::Codex, "Codex"),
+        ];
+        let claude = vec![bare_model("fable-5", "Fable 5")];
+        let codex = vec![bare_model("gpt-fable", "Fable (Codex)")];
+        let models_for = |harness: HarnessId| -> Option<&[Model]> {
+            match harness {
+                HarnessId::ClaudeCode => Some(claude.as_slice()),
+                HarnessId::Codex => Some(codex.as_slice()),
+                _ => None,
+            }
+        };
+        // Both catalogs match "fable", but the viewed tab is Claude — the
+        // Codex hit must not appear.
+        let rows = scoped_model_rows(
+            "fable",
+            ModelRail::Harness,
+            Some(HarnessId::ClaudeCode),
+            &descriptors,
+            models_for,
+            |_, _| false,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].harness, HarnessId::ClaudeCode);
+        assert_eq!(rows[0].model.id, "fable-5");
+    }
+
+    #[test]
+    fn favorites_tab_search_ranks_only_starred_rows() {
+        let descriptors = vec![
+            descriptor(HarnessId::ClaudeCode, "Claude Code"),
+            descriptor(HarnessId::Codex, "Codex"),
+        ];
+        let claude = vec![bare_model("fable-5", "Fable 5")];
+        let codex = vec![bare_model("gpt-fable", "Fable (Codex)")];
+        let models_for = |harness: HarnessId| -> Option<&[Model]> {
+            match harness {
+                HarnessId::ClaudeCode => Some(claude.as_slice()),
+                HarnessId::Codex => Some(codex.as_slice()),
+                _ => None,
+            }
+        };
+        let starred =
+            |harness: HarnessId, model: &str| harness == HarnessId::Codex && model == "gpt-fable";
+        let rows = scoped_model_rows(
+            "fable",
+            ModelRail::Favorites,
+            Some(HarnessId::ClaudeCode),
+            &descriptors,
+            models_for,
+            starred,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].harness, HarnessId::Codex);
+
+        // Empty query on the favorites tab: the starred set, nothing else.
+        let rows = scoped_model_rows(
+            "",
+            ModelRail::Favorites,
+            Some(HarnessId::ClaudeCode),
+            &descriptors,
+            models_for,
+            starred,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model.id, "gpt-fable");
+    }
+
+    #[test]
+    fn harness_tab_lists_stars_first_and_description_still_matches() {
+        let descriptors = vec![descriptor(HarnessId::Opencode, "opencode")];
+        let mut provider_a = bare_model("glm-5.2-a", "GLM-5.2");
+        provider_a.description = Some("Anthropic".into());
+        let mut provider_b = bare_model("glm-5.2-b", "GLM-5.2");
+        provider_b.description = Some("Baseten".into());
+        let models = vec![provider_a, provider_b];
+        let models_for = |harness: HarnessId| -> Option<&[Model]> {
+            (harness == HarnessId::Opencode).then_some(models.as_slice())
+        };
+        let starred = |harness: HarnessId, model: &str| {
+            harness == HarnessId::Opencode && model == "glm-5.2-b"
+        };
+        // No query: catalog order with the star floated to the top.
+        let rows = scoped_model_rows(
+            "",
+            ModelRail::Harness,
+            Some(HarnessId::Opencode),
+            &descriptors,
+            models_for,
+            starred,
+        );
+        assert_eq!(rows[0].model.id, "glm-5.2-b");
+        assert_eq!(rows[1].model.id, "glm-5.2-a");
+        // Provider attribution stays searchable inside the tab.
+        let rows = scoped_model_rows(
+            "baseten",
+            ModelRail::Harness,
+            Some(HarnessId::Opencode),
+            &descriptors,
+            models_for,
+            starred,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model.id, "glm-5.2-b");
+    }
+
+    /// Rows show descriptions only to tell same-named models apart.
+    #[test]
+    fn only_same_named_rows_are_ambiguous() {
+        let descriptors = vec![
+            descriptor(HarnessId::Opencode, "opencode"),
+            descriptor(HarnessId::Devin, "Devin"),
+        ];
+        let mut glm_a = bare_model("glm-a", "GLM-5.2");
+        glm_a.description = Some("Anthropic".into());
+        let mut glm_b = bare_model("glm-b", "GLM-5.2");
+        glm_b.description = Some("Baseten".into());
+        let opencode = vec![glm_a, glm_b, bare_model("kimi", "Kimi")];
+        let devin = vec![bare_model("glm", "GLM-5.2")];
+        let mut rows = scoped_model_rows(
+            "",
+            ModelRail::Favorites,
+            None,
+            &descriptors,
+            |harness| match harness {
+                HarnessId::Opencode => Some(opencode.as_slice()),
+                HarnessId::Devin => Some(devin.as_slice()),
+                _ => None,
+            },
+            |_, _| true,
+        );
+        mark_ambiguous(&mut rows);
+        let flags: Vec<_> = rows
+            .iter()
+            .map(|r| (r.model.id.as_str(), r.ambiguous))
+            .collect();
+        assert!(flags.contains(&("glm-a", true)));
+        assert!(flags.contains(&("glm-b", true)));
+        assert!(flags.contains(&("kimi", false)));
+        assert!(
+            flags.contains(&("glm", false)),
+            "other harness: not a clash"
+        );
     }
 
     #[test]
@@ -3894,7 +7561,7 @@ mod tests {
         );
         assert_eq!(
             models.iter().map(|m| m.label.as_str()).collect::<Vec<_>>(),
-            vec!["Opus 5", "Fable 5", "Sonnet 5", "Haiku 4.5", "Nova 1"]
+            vec!["Opus 5.5", "Fable 5", "Sonnet 5", "Haiku 4.5", "Nova 1"]
         );
         assert_eq!(
             models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
@@ -3903,117 +7570,32 @@ mod tests {
     }
 
     #[test]
-    fn traits_summary_formats_non_defaults() {
-        let model = Model {
-            id: "opus".into(),
-            label: "Opus".into(),
-            description: None,
-            reasoning_levels: vec![ReasoningLevel::Medium, ReasoningLevel::High],
-            options: vec![
-                ModelOption {
-                    id: "context".into(),
-                    label: "Context window".into(),
-                    choices: vec![
-                        ModelOptionChoice {
-                            id: "standard".into(),
-                            label: "Standard".into(),
-                        },
-                        ModelOptionChoice {
-                            id: "1m".into(),
-                            label: "1M".into(),
-                        },
-                    ],
-                    default_choice: "standard".into(),
+    fn remembered_picks_keep_only_offered_options() {
+        let mut model = bare_model("opus", "Opus");
+        model.options = vec![ModelOption {
+            id: "context".into(),
+            label: "Context window".into(),
+            choices: vec![
+                ModelOptionChoice {
+                    id: "standard".into(),
+                    label: "Standard".into(),
                 },
-                ModelOption {
-                    id: "speed".into(),
-                    label: "Speed".into(),
-                    choices: vec![
-                        ModelOptionChoice {
-                            id: "normal".into(),
-                            label: "Normal".into(),
-                        },
-                        ModelOptionChoice {
-                            id: "fast".into(),
-                            label: "Fast".into(),
-                        },
-                    ],
-                    default_choice: "normal".into(),
+                ModelOptionChoice {
+                    id: "1m".into(),
+                    label: "1M".into(),
                 },
             ],
-            readiness: ModelReadiness::Ready,
-        };
-        let mut selections = serde_json::Map::new();
-        selections.insert("context".into(), serde_json::Value::String("1m".into()));
-        selections.insert("speed".into(), serde_json::Value::String("fast".into()));
-        assert_eq!(
-            traits_summary(Some(&model), Some(ReasoningLevel::High), &selections),
-            Some("High · 1M · Fast".to_string())
-        );
-        // All defaults: the effective choices still read on the trigger.
-        assert_eq!(
-            traits_summary(Some(&model), None, &serde_json::Map::new()),
-            Some("Standard · Normal".to_string())
-        );
-        // A saved choice the option no longer offers falls back to the default
-        // label rather than vanishing or echoing a stale id.
-        let mut stale = serde_json::Map::new();
-        stale.insert(
-            "speed".into(),
-            serde_json::Value::String("ludicrous".into()),
-        );
-        assert_eq!(
-            traits_summary(Some(&model), None, &stale),
-            Some("Standard · Normal".to_string())
-        );
-        // Reasoning shows without a model too.
-        assert_eq!(
-            traits_summary(
-                None,
-                Some(ReasoningLevel::Ultrathink),
-                &serde_json::Map::new()
-            ),
-            Some("Ultrathink".to_string())
-        );
-        // Nothing to describe → "Traits" fallback upstream.
-        assert_eq!(traits_summary(None, None, &serde_json::Map::new()), None);
-
-        // Customized (bright trigger) only when something departs from its
-        // default: default-choice selections and the default reasoning level
-        // don't count; stale ids don't either.
-        let ladder = model.reasoning_levels.clone();
-        assert!(traits_customized(
-            Some(&model),
-            Some(ReasoningLevel::High),
-            &ladder,
-            &selections
-        ));
-        assert!(!traits_customized(
-            Some(&model),
-            default_reasoning(&ladder),
-            &ladder,
-            &serde_json::Map::new()
-        ));
-        let mut defaults = serde_json::Map::new();
-        defaults.insert("speed".into(), serde_json::Value::String("normal".into()));
-        assert!(!traits_customized(
-            Some(&model),
-            default_reasoning(&ladder),
-            &ladder,
-            &defaults
-        ));
-        assert!(!traits_customized(
-            Some(&model),
-            default_reasoning(&ladder),
-            &ladder,
-            &stale
-        ));
-        assert!(traits_customized(
-            Some(&model),
-            Some(ReasoningLevel::Medium),
-            &ladder,
-            &serde_json::Map::new()
-        ));
+            default_choice: "standard".into(),
+        }];
+        let mut remembered = serde_json::Map::new();
+        remembered.insert("context".into(), serde_json::Value::String("1m".into()));
+        remembered.insert("fastMode".into(), serde_json::Value::String("on".into()));
+        let mut stale = remembered.clone();
+        stale.insert("context".into(), serde_json::Value::String("2m".into()));
+        let mut want = serde_json::Map::new();
+        want.insert("context".into(), serde_json::Value::String("1m".into()));
+        assert_eq!(offered_options(&model, remembered), want);
+        assert!(offered_options(&model, stale).is_empty());
     }
 
     #[test]
@@ -4059,6 +7641,29 @@ mod tests {
         assert_eq!(segment_target(&names, "work"), Some(2));
         assert_eq!(segment_target(&names, "g"), None);
         assert_eq!(segment_target(&names, "x"), None);
+    }
+
+    #[test]
+    fn typed_path_target_expands_absolute_and_home_paths() {
+        let home = Some("/home/wing");
+        assert_eq!(typed_path_target("/disk2/", home), Some("/disk2".into()));
+        assert_eq!(
+            typed_path_target("/disk2/projects", home),
+            Some("/disk2/projects".into())
+        );
+        assert_eq!(typed_path_target("/", home), Some("/".into()));
+        assert_eq!(typed_path_target("~", home), Some("/home/wing".into()));
+        assert_eq!(typed_path_target("~/", home), Some("/home/wing".into()));
+        assert_eq!(
+            typed_path_target("~/github/", home),
+            Some("/home/wing/github".into())
+        );
+        // `~x` is a folder name; relative queries are searches, not paths.
+        assert_eq!(typed_path_target("~x", home), None);
+        assert_eq!(typed_path_target("src", home), None);
+        // `~` can't expand before the device's home is known.
+        assert_eq!(typed_path_target("~/github", None), None);
+        assert_eq!(typed_path_target("/disk2", None), Some("/disk2".into()));
     }
 
     #[test]
@@ -4250,6 +7855,7 @@ mod tests {
             steering_mode: zeron_proto::SteeringMode::StepBoundary,
             reasoning_levels: vec![],
             installed: true,
+            can_install: false,
             enabled: None,
         };
         let mixed = vec![
@@ -4276,6 +7882,7 @@ mod tests {
             steering_mode: zeron_proto::SteeringMode::StepBoundary,
             reasoning_levels: vec![],
             installed: true,
+            can_install: false,
             enabled,
         };
         let catalog = |company_os: Option<bool>,
@@ -4290,12 +7897,12 @@ mod tests {
                 descriptor(HarnessId::Grok, "Grok", grok),
             ]
         };
-        // A catalog from an engine predating the flag (all None) falls back
-        // to default-set membership: Company OS only.
+        // A catalog from an engine predating the flag (all None) follows its
+        // installed probes, so every detected real harness is offered.
         let offered = offered_harnesses_impl(&catalog(None, None, None, None), false);
         assert_eq!(
             offered.iter().map(|d| d.id).collect::<Vec<_>>(),
-            vec![HarnessId::CompanyOs]
+            vec![HarnessId::ClaudeCode, HarnessId::Codex, HarnessId::Grok]
         );
         // The device's flags win: Grok on, Codex off; catalog order holds.
         let offered = offered_harnesses_impl(
@@ -4306,34 +7913,89 @@ mod tests {
             offered.iter().map(|d| d.id).collect::<Vec<_>>(),
             vec![HarnessId::ClaudeCode, HarnessId::Grok]
         );
-        // The dev-rig mock opt-in survives the enabled filter.
+        // The dev-rig mock opt-in survives the enabled filter (and Grok's
+        // unknown flag still resolves through its installed probe).
+        let offered = offered_harnesses_impl(&catalog(Some(true), Some(false), None, None), true);
+        assert_eq!(
+            offered.iter().map(|d| d.id).collect::<Vec<_>>(),
+            vec![HarnessId::Mock, HarnessId::ClaudeCode, HarnessId::Grok]
+        );
+        // Nothing enabled offers nothing — the composer renders the
+        // no-agents empty state instead of resurrecting disabled agents.
         let offered =
-            offered_harnesses_impl(&catalog(Some(false), Some(true), Some(false), None), true);
-        assert_eq!(
-            offered.iter().map(|d| d.id).collect::<Vec<_>>(),
-            vec![HarnessId::Mock, HarnessId::ClaudeCode]
-        );
-        // Nothing enabled falls back to the visible list, not an empty rail.
-        let offered = offered_harnesses_impl(
-            &catalog(Some(false), Some(false), Some(false), Some(false)),
-            false,
-        );
-        assert_eq!(offered.len(), 4);
+            offered_harnesses_impl(&catalog(Some(false), Some(false), Some(false), None), false);
+        assert!(offered.is_empty());
+        // So does a legacy catalog whose installed probes all failed: never
+        // resurface unrunnable agents just to avoid an empty picker.
+        let mut missing = catalog(None, None, None, None);
+        missing.iter_mut().for_each(|d| d.installed = false);
+        assert!(offered_harnesses_impl(&missing, false).is_empty());
+    }
 
-        // The production registry stamps installed runtimes on by default,
-        // so the picker rail exposes every installed choice immediately.
-        let offered = offered_harnesses_impl(
-            &catalog(Some(true), Some(true), Some(true), Some(true)),
-            false,
-        );
+    #[test]
+    fn offered_harnesses_require_an_installed_cli() {
+        let descriptor =
+            |id: HarnessId, name: &str, enabled: Option<bool>, installed: bool| HarnessDescriptor {
+                id,
+                name: name.into(),
+                supports_steering: true,
+                steering_mode: zeron_proto::SteeringMode::StepBoundary,
+                reasoning_levels: vec![],
+                installed,
+                can_install: false,
+                enabled,
+            };
+        // Enabled-but-missing-CLI agents stay out of the rail; an installed
+        // enabled one rides along. A live engine no longer stamps that
+        // combination (enablement follows detection), but a catalog from an
+        // older engine still can — the filter is the cross-version defense.
+        let catalog = vec![
+            descriptor(HarnessId::ClaudeCode, "Claude Code", Some(true), false),
+            descriptor(HarnessId::Codex, "Codex", Some(true), false),
+            descriptor(HarnessId::Grok, "Grok", Some(true), true),
+        ];
+        let offered = offered_harnesses_impl(&catalog, false);
         assert_eq!(
             offered.iter().map(|d| d.id).collect::<Vec<_>>(),
-            vec![
-                HarnessId::CompanyOs,
-                HarnessId::ClaudeCode,
-                HarnessId::Codex,
-                HarnessId::Grok
-            ]
+            vec![HarnessId::Grok]
         );
+        // Nothing enabled AND installed: an empty offered set — the fresh
+        // machine where the default-enabled Claude/Codex have no CLIs (#128).
+        // No fallback: offering them again would only manufacture
+        // NotInstalled errors at send; the composer shows the no-agents
+        // state and blocks new sends instead.
+        let catalog = vec![
+            descriptor(HarnessId::ClaudeCode, "Claude Code", Some(true), false),
+            descriptor(HarnessId::Codex, "Codex", Some(false), false),
+            descriptor(HarnessId::Grok, "Grok", Some(false), true),
+        ];
+        let offered = offered_harnesses_impl(&catalog, false);
+        assert!(offered.is_empty());
+    }
+}
+
+/// Catalog for the isolated native screenshot fixture; never used by the app.
+#[cfg(feature = "project-palette-fixture")]
+impl Pickers {
+    pub(crate) fn fixture_model_catalog(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.models.get(&HarnessId::Codex), Some(Loadable::Ready(_))) {
+            return;
+        }
+        self.config.harness = Some(HarnessId::Codex);
+        self.config.model = Some("gpt-5.4".into());
+        self.harnesses = Loadable::Ready(serde_json::from_value(serde_json::json!([
+            {"id":"codex","name":"Codex","supportsSteering":true,"steeringMode":"step-boundary","reasoningLevels":[]}
+        ])).unwrap());
+        self.models.insert(HarnessId::Codex, Loadable::Ready(serde_json::from_value(serde_json::json!([
+            {"id":"gpt-5.4","label":"GPT-5.4","description":"For complex coding and reasoning", "reasoningLevels":["low","medium","high","xhigh"], "options":[
+                {"id":"context-window","label":"Context window","defaultChoice":"standard","choices":[{"id":"standard","label":"Standard"},{"id":"1m","label":"1M tokens"}]},
+                {"id":"service-tier","label":"Service tier","defaultChoice":"auto","choices":[{"id":"auto","label":"Standard"},{"id":"fast","label":"Fast"}]}
+            ]},
+            {"id":"gpt-5.3-codex","label":"GPT-5.3 Codex","description":"Optimized for agentic coding"},
+            {"id":"gpt-5.2","label":"GPT-5.2","description":"General purpose reasoning"},
+            {"id":"gpt-5.1-codex-mini","label":"GPT-5.1 Codex Mini","description":"Fast, efficient coding"}
+        ])).unwrap()));
+        self.catalog_rev += 1;
+        cx.notify();
     }
 }

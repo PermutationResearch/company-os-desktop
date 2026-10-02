@@ -923,6 +923,8 @@ impl CompanyOsEvent {
                         "Cancel governed work".to_owned(),
                     ],
                     multi_select: false,
+                    multiline: false,
+                    prefill: None,
                 }],
             }],
             Self::Evidence {

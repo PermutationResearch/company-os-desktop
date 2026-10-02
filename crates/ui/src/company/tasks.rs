@@ -560,7 +560,7 @@ fn detail_line(label: &'static str, value: &str, theme: &Theme) -> AnyElement {
 fn specification_tree(source: &str) -> BlockTree {
     let mut tree = parse_full(source);
     for top in &mut tree.blocks {
-        plain_document_block(&mut top.block);
+        plain_document_block(&mut std::sync::Arc::make_mut(top).block);
     }
     tree
 }

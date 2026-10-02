@@ -20,16 +20,23 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use zeron_proto::{Chat, ChatConfig, Device, Session, Space};
+use zeron_proto::{Chat, ChatConfig, Device, MAX_SIDEBAR_PINS, Session, SidebarPreferences, Space};
 
 use crate::schema::DocError;
 use crate::workspace::{DeletedSpace, WorkspaceState};
 
-/// Row kinds — the four sidebar tables.
+/// Row kinds — synced sidebar entities plus user preferences.
 pub const KIND_DEVICES: &str = "devices";
 pub const KIND_SPACES: &str = "spaces";
 pub const KIND_CHATS: &str = "chats";
 pub const KIND_SESSIONS: &str = "sessions";
+pub const KIND_PREFERENCES: &str = "preferences";
+
+/// Readiness only; membership and order live on individual pins.
+pub const SIDEBAR_PINS_STATE_ID: &str = "sidebarPins";
+pub const KIND_SIDEBAR_PINS: &str = "sidebarPins";
+mod sidebar_pins;
+mod sidebar_sections;
 
 /// Snapshot row id in the local `DocsStore` for the persisted registry state.
 pub const REGISTRY_DOC_ID: &str = "registry1";
@@ -311,10 +318,21 @@ pub enum StateOutcome {
     Reseeded,
 }
 
+/// Bump to force every client ONE full resync on its next boot (persisted
+/// snapshots below this epoch zero their cursor on load). 1 = the
+/// cursor-jump healing (ack/gap fixes below).
+const CURRENT_RESYNC_EPOCH: u32 = 1;
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedState {
     v: u32,
+    /// Cursor-integrity epoch: bumping [`CURRENT_RESYNC_EPOCH`] forces every
+    /// client one full resync on its first load after upgrading (heals
+    /// snapshots whose cursor jumped past unapplied rows). Additive —
+    /// pre-epoch snapshots default to 0.
+    #[serde(default)]
+    resync_epoch: u32,
     device_id: String,
     server_seq: u64,
     gc_floor: u64,
@@ -371,6 +389,8 @@ impl RegistryDoc {
 
     // ── persistence ─────────────────────────────────────────────────────────
 
+    // (see PersistedState::resync_epoch)
+
     pub fn to_bytes(&self) -> Result<Vec<u8>, DocError> {
         let rows = self
             .authoritative
@@ -379,6 +399,7 @@ impl RegistryDoc {
             .collect();
         let state = PersistedState {
             v: 1,
+            resync_epoch: CURRENT_RESYNC_EPOCH,
             device_id: self.device_id.clone(),
             server_seq: self.server_seq,
             gc_floor: self.gc_floor,
@@ -398,7 +419,17 @@ impl RegistryDoc {
             )));
         }
         let mut doc = Self::new(device_id);
-        doc.server_seq = state.server_seq;
+        // One-shot healing resync: snapshots from before a cursor-integrity
+        // fix may have a cursor that JUMPED past rows this replica never
+        // applied (the ack/gap bugs above) — those rows are invisible and no
+        // amount of ordinary syncing refetches them. Zeroing the cursor once
+        // forces the next hello/pull to return full state; local rows are
+        // kept (and local-only ones re-seed through apply_state's full path).
+        if state.resync_epoch < CURRENT_RESYNC_EPOCH {
+            doc.server_seq = 0;
+        } else {
+            doc.server_seq = state.server_seq;
+        }
         doc.gc_floor = state.gc_floor;
         doc.clock = state.clock;
         doc.pending = state.pending;
@@ -478,23 +509,42 @@ impl RegistryDoc {
     }
 
     /// Apply a `rows` broadcast (merged truth for the touched rows).
-    pub fn apply_rows(&mut self, seq: u64, rows: Vec<RegistryRow>) {
+    /// Apply one broadcast batch. Returns `false` on a SEQ GAP — frames
+    /// between the cursor and this batch were missed (a hibernating DO, a
+    /// half-dead socket): the rows still apply (fresh data), but the cursor
+    /// holds so the caller can resync (reconnect → hello/pull from the true
+    /// cursor backfills the window). Advancing across a gap made the missed
+    /// rows permanently invisible.
+    #[must_use]
+    pub fn apply_rows(&mut self, seq: u64, rows: Vec<RegistryRow>) -> bool {
         self.generation += 1;
         for row in rows {
             self.put_authoritative(row);
         }
+        if seq > self.server_seq + 1 {
+            return false;
+        }
         if seq > self.server_seq {
             self.server_seq = seq;
         }
+        true
     }
 
     /// Retire an acked batch; returns whether it existed.
-    pub fn ack_batch(&mut self, batch: &str, seq: u64) -> bool {
+    ///
+    /// Deliberately does NOT advance the sync cursor: the ack's `seq` is OUR
+    /// batch's position, and other devices' batches may sit between the
+    /// cursor and it. Jumping the cursor skipped those forever — on the
+    /// HTTPS transport the very next pull used the jumped cursor, so a
+    /// device that pushed anything (a seen-marker was enough) while behind
+    /// permanently missed every row its peers wrote since its last sync
+    /// (field incident: new sessions never appeared in a laptop's sidebar
+    /// while updates to already-known rows kept flowing). The cursor only
+    /// advances with actual row payloads (state/pull/contiguous broadcasts);
+    /// re-pulling our own batch is an idempotent LWW no-op.
+    pub fn ack_batch(&mut self, batch: &str, _seq: u64) -> bool {
         let before = self.pending.len();
         self.pending.retain(|b| b.batch != batch);
-        if seq > self.server_seq {
-            self.server_seq = seq;
-        }
         if self.pending.len() != before {
             self.generation += 1;
             true
@@ -670,6 +720,12 @@ impl RegistryDoc {
             ("lastSeenAt", opt_ms(device.last_seen_at)),
             ("createdAt", opt_ms(device.created_at)),
             ("version", opt_str(device.version.as_deref())),
+            (
+                "cursorSdkVersion",
+                opt_str(device.cursor_sdk_version.as_deref()),
+            ),
+            ("cursorSdkEngineVersion", opt_str(device.version.as_deref())),
+            ("capabilities", json!(device.capabilities)),
         ]);
         self.write(KIND_DEVICES, &device.id.clone(), OpKind::Upsert, set);
         Ok(())
@@ -829,6 +885,14 @@ impl RegistryDoc {
             ("cwd", opt_str(chat.cwd.as_deref())),
             ("branch", opt_str(chat.branch.as_deref())),
             ("checkoutId", opt_str(chat.checkout_id.as_deref())),
+            (
+                "sourceContext",
+                chat.source_context
+                    .as_ref()
+                    .map(serde_json::to_value)
+                    .transpose()?
+                    .unwrap_or(Value::Null),
+            ),
             ("config", config),
             (
                 "lastMessagePreview",
@@ -845,11 +909,13 @@ impl RegistryDoc {
                 opt_str(chat.harness_session_cwd.as_deref()),
             ),
             ("spaceId", opt_str(chat.space_id.as_deref())),
+            ("parentChatId", opt_str(chat.parent_chat_id.as_deref())),
             ("lastSeenAt", opt_ms(chat.last_seen_at)),
             (
                 "roomGen",
                 chat.room_gen.map(|g| json!(g)).unwrap_or(Value::Null),
             ),
+            ("parentChatId", opt_str(chat.parent_chat_id.as_deref())),
         ]);
         self.write(KIND_CHATS, &chat.id.clone(), OpKind::Upsert, set);
         Ok(())
@@ -973,6 +1039,27 @@ impl RegistryDoc {
         Ok(true)
     }
 
+    pub fn set_chat_source_context(
+        &mut self,
+        chat_id: &str,
+        context: &zeron_proto::ConversationSourceContext,
+    ) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_CHATS, chat_id) {
+            return Ok(false);
+        }
+        self.write(
+            KIND_CHATS,
+            chat_id,
+            OpKind::Update,
+            fields([
+                ("sourceContext", serde_json::to_value(context)?),
+                ("branch", json!(context.branch)),
+                ("checkoutId", json!(context.checkout_id)),
+            ]),
+        );
+        Ok(true)
+    }
+
     /// Retarget the chat onto another folder — the mid-session "switch to an
     /// existing worktree" move. Harness resume is cwd-scoped, so the next run
     /// in the new folder starts a fresh harness conversation by design.
@@ -1086,6 +1173,7 @@ impl RegistryDoc {
             ("chatId", json!(session.chat_id)),
             ("deviceId", json!(session.device_id)),
             ("status", serde_json::to_value(session.status)?),
+            ("lastCompletedTurn", json!(session.last_completed_turn)),
             ("startedAt", opt_ms(session.started_at)),
             ("updatedAt", json!(session.updated_at.timestamp_millis())),
         ]);
@@ -1111,6 +1199,39 @@ impl RegistryDoc {
     }
 
     // ── whole-doc read ──────────────────────────────────────────────────────
+
+    pub fn sidebar_preferences(&self) -> Option<SidebarPreferences> {
+        self.sidebar_pins_initialized().then(|| SidebarPreferences {
+            sections: self.sidebar_sections(),
+            pinned_session_ids: self
+                .ordered_sidebar_pins()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect(),
+        })
+    }
+
+    /// Initialize readiness and clean deleted pins from one authoritative snapshot.
+    pub fn reconcile_sidebar_pins(&mut self, authoritative: bool) -> Result<bool, DocError> {
+        if !authoritative {
+            return Ok(false);
+        }
+        let initialized = self.sidebar_pins_initialized();
+        self.initialize_sidebar_pins();
+        let known: std::collections::HashSet<_> =
+            self.read_chats()?.into_iter().map(|c| c.id).collect();
+        let removed: Vec<_> = self
+            .ordered_sidebar_pins()
+            .into_iter()
+            .filter(|(id, _)| !known.contains(id))
+            .collect();
+        for (id, _) in &removed {
+            self.change_sidebar_pin(&zeron_proto::SidebarPinChange::Unpin {
+                session_id: id.clone(),
+            })?;
+        }
+        Ok(!initialized || !removed.is_empty())
+    }
 
     pub fn read_all(&self) -> Result<WorkspaceState, DocError> {
         Ok(WorkspaceState {
@@ -1154,6 +1275,12 @@ impl RegistryDoc {
                     ("lastSeenAt", opt_ms(device.last_seen_at)),
                     ("createdAt", opt_ms(device.created_at)),
                     ("version", opt_str(device.version.as_deref())),
+                    (
+                        "cursorSdkVersion",
+                        opt_str(device.cursor_sdk_version.as_deref()),
+                    ),
+                    ("cursorSdkEngineVersion", opt_str(device.version.as_deref())),
+                    ("capabilities", json!(device.capabilities)),
                 ]),
             );
         }
@@ -1213,7 +1340,9 @@ impl RegistryDoc {
                         opt_str(chat.harness_session_cwd.as_deref()),
                     ),
                     ("spaceId", opt_str(chat.space_id.as_deref())),
+                    ("parentChatId", opt_str(chat.parent_chat_id.as_deref())),
                     ("lastSeenAt", opt_ms(chat.last_seen_at)),
+                    ("parentChatId", opt_str(chat.parent_chat_id.as_deref())),
                 ]),
             );
         }
@@ -1227,6 +1356,7 @@ impl RegistryDoc {
                     ("chatId", json!(session.chat_id)),
                     ("deviceId", json!(session.device_id)),
                     ("status", serde_json::to_value(session.status)?),
+                    ("lastCompletedTurn", json!(session.last_completed_turn)),
                     ("startedAt", opt_ms(session.started_at)),
                     ("updatedAt", json!(session.updated_at.timestamp_millis())),
                 ]),

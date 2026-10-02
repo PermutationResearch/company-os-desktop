@@ -1,18 +1,21 @@
 //! AcpHarness integration tests against the fake ACP agent in
 //! `tests/fixtures/fake-acp.sh` (no real `grok` binary involved).
 
+#![cfg(unix)]
+
 use std::path::PathBuf;
 use std::time::Duration;
 
 use futures::StreamExt;
 use tokio::sync::{mpsc, oneshot};
 
+use zeron_harness::acp::SignInProgress;
 use zeron_harness::{
     AcpHarness, CancellationToken, Harness, HarnessError, HarnessExecutionLane, RunControls,
     SteerMessage,
 };
 use zeron_proto::{
-    AgentEvent, DoneStatus, HarnessId, ProviderErrorClass, RunRequest, SandboxLevel, SteeringMode,
+    AgentEvent, DoneStatus, HarnessId, ProviderErrorClass, ReasoningLevel, RunRequest, SandboxLevel, SteeringMode,
     TodoItem, ToolCall, UserInputAnswer,
 };
 
@@ -106,6 +109,7 @@ fn direct_codex_and_omp_constructors_remain_local_only() {
 
 fn request(prompt: &str) -> RunRequest {
     RunRequest {
+        mcp: None,
         prompt: prompt.into(),
         harness: None,
         model: Some("grok-4.5".into()),
@@ -115,6 +119,7 @@ fn request(prompt: &str) -> RunRequest {
         sandbox: SandboxLevel::WorkspaceWrite,
         auto_approve: true,
         attachments: Vec::new(),
+        worktree: None,
         resume: None,
     }
 }
@@ -123,6 +128,7 @@ fn controls() -> (RunControls, mpsc::Sender<SteerMessage>, CancellationToken) {
     let (steer_tx, steer_rx) = mpsc::channel(8);
     let token = CancellationToken::new();
     let controls = RunControls {
+        execution_lease: None,
         request_input: Box::new(move |questions| {
             let (tx, rx) = oneshot::channel();
             let answers: Vec<UserInputAnswer> = questions
@@ -397,34 +403,14 @@ async fn config_options_apply_requested_model_and_effort() {
 }
 
 #[tokio::test]
-async fn question_shaped_requests_bridge_to_the_input_panel() {
-    // The controls' bridge answers every question with its FIRST option
-    // label — build controls that answer "Use tokio" specifically.
-    let (steer_tx, steer_rx) = mpsc::channel(8);
-    let token = CancellationToken::new();
-    let controls = RunControls {
-        request_input: Box::new(move |questions| {
-            let (tx, rx) = oneshot::channel();
-            let answers: Vec<UserInputAnswer> = questions
-                .iter()
-                .map(|q| UserInputAnswer {
-                    question_id: q.id.clone(),
-                    labels: vec!["Use tokio".into()],
-                })
-                .collect();
-            let _ = tx.send(answers);
-            rx
-        }),
-        steering: steer_rx,
-        interrupt: token.clone(),
-    };
-    let _keep = (steer_tx, token);
-    let events = run_to_end(&harness(), request("scenario:question"), controls).await;
-    // The fixture answers refusal unless the harness relayed the choice
-    // (optionId opt-tokio) instead of auto-accepting.
+async fn resumed_first_class_model_is_switched_before_prompt() {
+    let (controls, _steer, _token) = controls();
+    let mut req = request("scenario:model-api");
+    req.resume = Some("existing-grok-session".into());
+    let events = run_to_end(&harness(), req, controls).await;
     assert!(
         events.contains(&AgentEvent::TextDelta {
-            text: "answered".into()
+            text: "model switched".into()
         }),
         "{events:?}"
     );
@@ -731,299 +717,13 @@ async fn resume_loads_the_session_and_drops_replayed_history() {
     }));
     assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
 }
-
-#[tokio::test]
-async fn failed_load_falls_back_to_a_fresh_session() {
-    let (controls, _steer, _token) = controls();
-    let mut req = request("scenario:resumed");
-    req.resume = Some("load-fail".into());
-    let events = run_to_end(&harness(), req, controls).await;
-    assert!(events.iter().any(|e| matches!(
-        e,
-        AgentEvent::SessionStarted { session_id, .. } if session_id == "s-fresh"
-    )));
-    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
-}
-
-#[tokio::test]
-async fn commands_discovery_scans_the_initialize_response() {
-    let harness = harness();
-    let commands = harness.commands().await.expect("discovery");
-    assert_eq!(commands.len(), 2, "{commands:?}");
-    assert_eq!(commands[0].name, "compact");
-    assert_eq!(commands[1].name, "goal");
-    assert_eq!(commands[1].input_hint.as_deref(), Some("the goal"));
-    // Cached: a second call must not respawn (same result, instant).
-    let again = harness.commands().await.expect("cached");
-    assert_eq!(again, commands);
-}
-
-#[tokio::test]
-async fn missing_binary_surfaces_not_installed_with_install_hint() {
-    let harness = AcpHarness::grok().with_executable("/nonexistent/definitely-not-grok");
-    let err = harness
-        .run(request("x"), controls().0)
-        .await
-        .err()
-        .expect("missing binary must fail");
-    assert!(matches!(
-        err,
-        HarnessError::NotInstalled(_) | HarnessError::Io(_)
-    ));
-}
-
-/// Real-adapter smoke: spawns the actual `claude-agent-acp` (via npx when not
-/// Discovery against the real installed adapters: base model rows only
-/// (never one per reasoning effort), with wire-derived trait options. Free
-/// (initialize + session/new, no prompt), but needs the CLIs installed and
-/// authenticated. Run explicitly:
-/// `cargo test -p zeron-harness --test acp -- --ignored real_discovery`
-#[tokio::test]
-#[ignore = "needs the claude + codex CLIs installed and authenticated"]
-async fn real_discovery_yields_base_models_with_traits() {
-    let codex = AcpHarness::codex().models().await.expect("codex discovery");
-    assert!(!codex.is_empty());
-    for m in &codex {
-        assert!(
-            !m.id.contains('[') || m.id.ends_with("[1m]"),
-            "effort-variant leaked as a model row: {}",
-            m.id
-        );
-    }
-    let sol = codex.iter().find(|m| m.id == "gpt-5.6-sol").expect("sol");
-    assert!(
-        sol.options.iter().any(|o| o.id == "fast-mode"),
-        "codex fast-mode trait missing: {:?}",
-        sol.options
-    );
-    assert!(!sol.reasoning_levels.is_empty());
-
-    let claude = AcpHarness::claude()
-        .models()
-        .await
-        .expect("claude discovery");
-    assert!(!claude.is_empty());
-    for m in &claude {
-        assert!(
-            !m.reasoning_levels.is_empty(),
-            "claude ladder missing on {}",
-            m.id
-        );
-        assert!(
-            m.reasoning_levels
-                .contains(&zeron_proto::ReasoningLevel::Ultrathink),
-            "ultrathink extra missing on {}",
-            m.id
-        );
-    }
-}
-
-/// installed) against the installed, authenticated claude CLI and burns one
-/// tiny haiku prompt. Run explicitly:
-/// `cargo test -p zeron-harness --test acp -- --ignored real_claude`
-#[tokio::test]
-#[ignore = "needs the claude CLI authenticated + network; costs one tiny prompt"]
-async fn real_claude_adapter_end_to_end() {
-    let (controls, steer_tx, _token) = controls();
-    let harness = AcpHarness::claude();
-    let mut req = request("Reply with exactly the word ACP-OK and nothing else.");
-    req.model = Some("claude-haiku-4-5".into());
-    req.reasoning = None;
-    req.cwd = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let stream = harness.run(req, controls).await.expect("run starts");
-    // The session parks after Done while the steering mailbox lives (the
-    // engine reaps by dropping it) — release the sender at Done or the
-    // stream never ends.
-    let events = tokio::time::timeout(Duration::from_secs(180), async move {
-        let mut stream = stream;
-        let mut steer = Some(steer_tx);
-        let mut events = Vec::new();
-        while let Some(ev) = stream.next().await {
-            let ev = ev.expect("stream event");
-            if matches!(ev, AgentEvent::Done { .. }) {
-                steer = None;
-            }
-            events.push(ev);
-        }
-        drop(steer);
-        events
-    })
-    .await
-    .expect("real run finished in time");
-    let text: String = events
-        .iter()
-        .filter_map(|e| match e {
-            AgentEvent::TextDelta { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        text.contains("ACP-OK"),
-        "unexpected reply: {text:?}\n{events:?}"
-    );
-    assert_eq!(dones(&events).len(), 1, "{events:?}");
-    assert_eq!(dones(&events)[0].0, DoneStatus::Completed, "{events:?}");
-}
-
-/// The Cursor slot against the real `cursor-agent acp` server: discovery
-/// (free) plus one tiny prompt. Run explicitly:
-/// `cargo test -p zeron-harness --test acp -- --ignored real_cursor`
-#[tokio::test]
-#[ignore = "needs the cursor-agent CLI authenticated + network; costs one tiny prompt"]
-async fn real_cursor_adapter_end_to_end() {
-    // `session/new` is the source of truth for models — the static catalog is
-    // a fallback, so a live account must produce more than it.
-    let models = AcpHarness::cursor().models().await.expect("discovery");
-    assert!(models.len() > 5, "{models:?}");
-    assert!(
-        models
-            .iter()
-            .any(|m| m.id == "composer-2.5" || m.id.starts_with("composer-2.5")),
-        "{models:?}"
-    );
-    // Parameterized picker: base ids, no raw HTML, Mode on every row, Auto
-    // exposes Intelligence / Balance / Cost.
-    assert!(
-        models.iter().all(|m| !m.label.contains('<')),
-        "html leaked into labels: {:?}",
-        models
-            .iter()
-            .filter(|m| m.label.contains('<'))
-            .map(|m| &m.label)
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        models
-            .iter()
-            .all(|m| m.options.iter().any(|o| o.id == "mode")),
-        "Mode trait missing"
-    );
-    let auto = models
-        .iter()
-        .find(|m| m.id == "auto-smart")
-        .expect("parameterized Auto id");
-    let optimize = auto
-        .options
-        .iter()
-        .find(|o| o.id == "optimize_for")
-        .expect("Optimize For");
-    let tiers: Vec<&str> = optimize.choices.iter().map(|c| c.id.as_str()).collect();
-    assert!(tiers.contains(&"intelligence"), "{tiers:?}");
-    assert!(tiers.contains(&"balanced"), "{tiers:?}");
-    assert!(tiers.contains(&"cost"), "{tiers:?}");
-
-    let (controls, steer_tx, _token) = controls();
-    let harness = AcpHarness::cursor();
-    let mut req = request("Reply with exactly the word ACP-OK and nothing else.");
-    req.model = models
-        .iter()
-        .find(|m| m.id == "composer-2.5" || m.id.starts_with("composer-2.5"))
-        .map(|m| m.id.clone());
-    req.reasoning = None;
-    req.cwd = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let stream = harness.run(req, controls).await.expect("run starts");
-    let events = tokio::time::timeout(Duration::from_secs(180), async move {
-        let mut stream = stream;
-        let mut steer = Some(steer_tx);
-        let mut events = Vec::new();
-        while let Some(ev) = stream.next().await {
-            let ev = ev.expect("stream event");
-            if matches!(ev, AgentEvent::Done { .. }) {
-                steer = None;
-            }
-            events.push(ev);
-        }
-        drop(steer);
-        events
-    })
-    .await
-    .expect("real run finished in time");
-    let text: String = events
-        .iter()
-        .filter_map(|e| match e {
-            AgentEvent::TextDelta { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert!(text.contains("ACP-OK"), "unexpected reply: {text:?}");
-    assert_eq!(dones(&events).len(), 1, "{events:?}");
-    assert_eq!(dones(&events)[0].0, DoneStatus::Completed, "{events:?}");
-}
-
-/// Cursor's todo extension reaches the stream as a chip, and its tools land
-/// through the standard `session/update` path. Worth pinning live: the docs
-/// call `cursor/update_todos` a fire-and-forget notification, but the CLI
-/// sends it as a REQUEST — an unanswered one would stall the turn. Run:
-/// `cargo test -p zeron-harness --test acp -- --ignored real_cursor_todos`
-#[tokio::test]
-#[ignore = "needs the cursor-agent CLI authenticated + network; costs one small prompt"]
-async fn real_cursor_todos_and_tools_reach_the_stream() {
-    let (controls, steer_tx, _token) = controls();
-    let harness = AcpHarness::cursor();
-    let mut req = request(
-        "Use your todo tool to record 3 steps, then run `echo hi` in the shell. \
-         Keep it brief.",
-    );
-    req.reasoning = None;
-    req.cwd = std::env::temp_dir().to_string_lossy().into_owned();
-    let stream = harness.run(req, controls).await.expect("run starts");
-    let events = tokio::time::timeout(Duration::from_secs(240), async move {
-        let mut stream = stream;
-        let mut steer = Some(steer_tx);
-        let mut events = Vec::new();
-        while let Some(ev) = stream.next().await {
-            let ev = ev.expect("stream event");
-            if matches!(ev, AgentEvent::Done { .. }) {
-                steer = None;
-            }
-            events.push(ev);
-        }
-        drop(steer);
-        events
-    })
-    .await
-    .expect("real run finished in time");
-    let todos: Vec<&AgentEvent> = events
-        .iter()
-        .filter(|e| {
-            matches!(
-                e,
-                AgentEvent::ToolCall {
-                    call: zeron_proto::ToolCall::Todo { .. },
-                    ..
-                }
-            )
-        })
-        .collect();
-    assert!(!todos.is_empty(), "no todo chip: {events:?}");
-    // Repeated updates refresh one chip rather than stacking new ones.
-    assert!(
-        todos.iter().all(|e| matches!(
-            e,
-            AgentEvent::ToolCall { id, .. } if id == "cursor-todos"
-        )),
-        "todo chips must share the stable id: {todos:?}"
-    );
-    assert!(
-        events.iter().any(|e| matches!(
-            e,
-            AgentEvent::ToolCall {
-                call: zeron_proto::ToolCall::Exec { .. },
-                ..
-            }
-        )),
-        "no exec tool call: {events:?}"
-    );
-    assert_eq!(dones(&events)[0].0, DoneStatus::Completed, "{events:?}");
-}
-
 #[test]
 fn descriptor_surface_matches_registry_expectations() {
     let harness = AcpHarness::grok();
     assert_eq!(harness.id(), HarnessId::Grok);
     assert_eq!(harness.display_name(), "Grok");
     assert!(harness.supports_steering());
-    assert_eq!(harness.steering_mode(), SteeringMode::TurnBoundary);
+    assert_eq!(harness.steering_mode(), SteeringMode::StepBoundary);
     assert_eq!(
         harness.reasoning_levels(),
         &[
@@ -1077,26 +777,72 @@ async fn models_enrich_from_the_static_catalog_on_id_match() {
 
 #[tokio::test]
 async fn models_fall_back_to_the_static_catalog_when_the_probe_fails() {
-    let harness = AcpHarness::pi().with_executable("/nonexistent/never-a-pi-acp");
+    // An agent that exists but cannot speak ACP: the discovery probe fails
+    // after launch, and the static catalog is served instead.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let broken = dir.path().join("broken-acp");
+    std::fs::write(&broken, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let harness = AcpHarness::hermes().with_executable(broken);
+    assert!(harness.installed());
     let models = harness.models().await.expect("static fallback");
     let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
-    assert_eq!(ids, vec!["default"], "{models:?}");
+    assert_eq!(ids, vec!["hermes-4-405b", "hermes-4-70b"], "{models:?}");
 }
 
-#[test]
-fn cursor_descriptor_surface_matches_registry_expectations() {
-    let cursor = AcpHarness::cursor();
-    assert_eq!(cursor.id(), HarnessId::Cursor);
-    assert_eq!(cursor.display_name(), "Cursor");
-    assert!(cursor.supports_steering());
-    assert_eq!(cursor.steering_mode(), SteeringMode::TurnBoundary);
-    // Cursor carries effort in the model id's bracket suffix, so there is no
-    // separate ladder for the Reasoning dropdown to drive.
-    assert!(cursor.reasoning_levels().is_empty());
+#[tokio::test]
+async fn missing_override_is_not_installed_and_fails_discovery() {
+    // An override that points at nothing is not an installed agent: the
+    // registry must not offer it, and discovery names the problem instead of
+    // quietly serving a catalog for a binary that can never launch.
+    let harness = AcpHarness::hermes().with_executable("/nonexistent/never-an-acp");
+    assert!(!harness.installed());
+    let err = harness.models().await.expect_err("missing override");
+    assert!(
+        matches!(err, zeron_harness::HarnessError::NotInstalled(_)),
+        "{err:?}"
+    );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn hung_handshake_errors_instead_of_spinning_forever() {
+    // An agent that consumes stdin and never answers initialize — the
+    // "thinking for minutes, then nothing" startup class (issue #93). The
+    // run must end with a Done that names the timeout, not hang.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("hung-agent.sh");
+    // sleep inherits the stdio pipes and holds them open without ever
+    // answering — a true wedge, not a crash.
+    std::fs::write(&script, "#!/bin/sh\nexec sleep 1000\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let harness = AcpHarness::grok()
+        .with_executable(&script)
+        .with_handshake_timeout(Duration::from_millis(300));
+    let (controls, _steer, _token) = controls();
+    let events = run_to_end(&harness, request("hi"), controls).await;
+    let dones = dones(&events);
+    assert_eq!(dones.len(), 1, "{events:?}");
+    let (status, error) = &dones[0];
+    assert_eq!(*status, DoneStatus::Errored);
+    let error = error.as_deref().unwrap_or_default();
+    assert!(
+        error.contains("did not complete the ACP handshake"),
+        "{error}"
+    );
+}
 #[test]
 fn hermes_and_pi_descriptor_surfaces_match_registry_expectations() {
+    let devin = AcpHarness::devin();
+    assert_eq!(devin.id(), HarnessId::Devin);
+    assert_eq!(devin.display_name(), "Devin");
+    assert!(devin.supports_steering());
+    assert_eq!(devin.steering_mode(), SteeringMode::StepBoundary);
+    assert!(devin.reasoning_levels().is_empty());
+
     let hermes = AcpHarness::hermes();
     assert_eq!(hermes.id(), HarnessId::Hermes);
     assert_eq!(hermes.display_name(), "Hermes");
@@ -1104,620 +850,1653 @@ fn hermes_and_pi_descriptor_surfaces_match_registry_expectations() {
     assert_eq!(hermes.steering_mode(), SteeringMode::TurnBoundary);
     assert!(hermes.reasoning_levels().is_empty());
 
-    let pi = AcpHarness::pi();
+    let pi = zeron_harness::PiHarness::new();
     assert_eq!(pi.id(), HarnessId::Pi);
     assert_eq!(pi.display_name(), "Pi");
     assert!(pi.supports_steering());
-    assert_eq!(pi.steering_mode(), SteeringMode::TurnBoundary);
+    assert_eq!(pi.steering_mode(), SteeringMode::StepBoundary);
+    assert!(pi.reasoning_levels().is_empty());
+}
+
+fn antigravity_harness() -> AcpHarness {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("fake-antigravity-acp.sh");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+    }
+    AcpHarness::antigravity().with_executable(path)
+}
+
+async fn antigravity_config_sets(
+    model: &str,
+    reasoning: Option<ReasoningLevel>,
+) -> Vec<AgentEvent> {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut req = request("hi");
+    req.model = Some(model.into());
+    req.reasoning = reasoning;
+    req.cwd = workspace.path().display().to_string();
+    let (controls, _steer, _token) = controls();
+    run_to_end(&antigravity_harness(), req, controls).await
+}
+
+#[tokio::test]
+async fn antigravity_sign_in_reports_the_browser_url_and_authenticates() {
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<SignInProgress>>> = Default::default();
+    let recorder = seen.clone();
+    antigravity_harness()
+        .sign_in(None, move |progress| {
+            recorder.lock().unwrap().push(progress);
+        })
+        .await
+        .expect("signed in");
     assert_eq!(
-        pi.reasoning_levels(),
-        &[
-            zeron_proto::ReasoningLevel::Minimal,
-            zeron_proto::ReasoningLevel::Low,
-            zeron_proto::ReasoningLevel::Medium,
-            zeron_proto::ReasoningLevel::High,
-            zeron_proto::ReasoningLevel::XHigh,
-            zeron_proto::ReasoningLevel::Max,
-        ]
+        *seen.lock().unwrap(),
+        vec![SignInProgress::OpenBrowser(
+            "https://accounts.google.com/o/oauth2/auth?client_id=fake".into()
+        )]
+    );
+}
+
+fn devin_auth_fixture() -> PathBuf {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("fake-devin-auth.sh");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+    }
+    path
+}
+
+/// Zeron's "Add account" for Devin: an explicit method (Devin has no
+/// default), a throwaway data home the new login lands in, and a url filter
+/// that skips the handshake's unrelated link for the real sign-in page.
+#[tokio::test]
+async fn devin_sign_in_runs_the_given_method_in_the_given_environment() {
+    let data = tempfile::tempdir().unwrap();
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<SignInProgress>>> = Default::default();
+    let recorder = seen.clone();
+    AcpHarness::devin()
+        .with_executable(devin_auth_fixture())
+        .sign_in_with(
+            zeron_harness::acp::SignInOptions {
+                method: Some("devin-browser".into()),
+                env: vec![("XDG_DATA_HOME".into(), data.path().into())],
+                url_filter: Some(|url| url.contains("redirect_uri=")),
+                ..Default::default()
+            },
+            move |progress| recorder.lock().unwrap().push(progress),
+        )
+        .await
+        .expect("signed in");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![SignInProgress::OpenBrowser(
+            "https://app.devin.ai/auth/cli/continue?redirect_uri=http%3A%2F%2F127.0.0.1%3A45678%2Fcallback&state=s"
+                .into()
+        )]
+    );
+    assert!(data.path().join("devin/credentials.toml").is_file());
+}
+
+#[tokio::test]
+async fn an_agent_without_a_sign_in_method_refuses_a_default_sign_in() {
+    let error = AcpHarness::devin()
+        .with_executable(devin_auth_fixture())
+        .sign_in(None, |_| {})
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no sign-in flow"), "{error}");
+}
+
+/// `cli_command` runs the agent's CLI itself: the same program a launch
+/// resolves, without the ACP server arguments.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn cli_command_runs_the_cli_without_the_server_arguments() {
+    let fixture = fixture_path();
+    let command = AcpHarness::grok()
+        .with_executable(&fixture)
+        .cli_command(&["login", "--device-auth"])
+        .await
+        .unwrap();
+    let std = command.as_std();
+    assert_eq!(std.get_program(), fixture.as_os_str());
+    let args: Vec<_> = std
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(args, ["login", "--device-auth"]);
+}
+
+#[tokio::test]
+async fn antigravity_commands_include_logout() {
+    let commands = antigravity_harness().commands().await.expect("commands");
+    let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
+    assert!(names.contains(&"plan"), "{names:?}");
+    assert!(names.contains(&"logout"), "{names:?}");
+}
+
+#[tokio::test]
+async fn antigravity_sign_out_logs_the_server_out() {
+    antigravity_harness().sign_out().await.expect("signed out");
+}
+
+#[tokio::test]
+async fn antigravity_run_without_sign_in_points_to_settings_instead_of_a_browser() {
+    let workspace = tempfile::Builder::new()
+        .prefix("needs-login")
+        .tempdir()
+        .unwrap();
+    let mut req = request("hi");
+    req.model = None;
+    req.cwd = workspace.path().display().to_string();
+    let (controls, _steer, _token) = controls();
+    let events = run_to_end(&antigravity_harness(), req, controls).await;
+    let dones = dones(&events);
+    assert_eq!(dones.len(), 1, "{events:?}");
+    assert_eq!(dones[0].0, DoneStatus::Errored);
+    let error = dones[0].1.as_deref().unwrap_or_default();
+    assert!(
+        error.contains("Settings → Providers → Antigravity and connect an account"),
+        "{error}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_auth_prompt_after_cancel_emits_one_interrupted_done() {
+    let mut req = request("auth-prompt-after-cancel");
+    req.model = None;
+    let (controls, _steer, token) = controls();
+    let harness = antigravity_harness();
+    let mut stream = harness.run(req, controls).await.expect("run starts");
+    let events = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            let event = event.expect("stream event");
+            if matches!(&event, AgentEvent::TextDelta { text } if text == "Ready to cancel") {
+                token.cancel();
+            }
+            events.push(event);
+        }
+        events
+    })
+    .await
+    .expect("cancelled run finishes");
+    assert!(token.is_cancelled(), "{events:?}");
+    assert_eq!(
+        dones(&events),
+        vec![(DoneStatus::Interrupted, None)],
+        "{events:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_stale_login_stops_background_probes_and_runs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = dir.path().join("stale-antigravity-acp");
+    let prompted = dir.path().join("prompted");
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-antigravity-acp.sh");
+    std::fs::write(
+        &server,
+        format!(
+            "#!/bin/sh\nFAKE_AGY_STALE_LOGIN='{}' exec '{}' \"$@\"\n",
+            prompted.display(),
+            fixture.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let harness = AcpHarness::antigravity().with_executable(&server);
+
+    tokio::time::timeout(Duration::from_secs(10), harness.models())
+        .await
+        .expect("model probe waited for the sign-in timeout")
+        .expect("static model fallback");
+    // each retry would relaunch the server into another sign-in prompt
+    assert_eq!(std::fs::read_to_string(&prompted).unwrap(), "x");
+
+    let commands = tokio::time::timeout(Duration::from_secs(10), harness.commands())
+        .await
+        .expect("command probe waited for the sign-in timeout");
+    if let Err(error) = commands {
+        assert!(error.to_string().contains("isn't signed in"));
+    }
+
+    let mut req = request("hi");
+    req.model = None;
+    let (initial_controls, _, _) = controls();
+    let events = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_to_end(&harness, req, initial_controls),
+    )
+    .await
+    .expect("run waited for the handshake timeout");
+    let done = dones(&events);
+    assert_eq!(done.len(), 1, "{events:?}");
+    assert_eq!(done[0].0, DoneStatus::Errored);
+    assert!(
+        done[0]
+            .1
+            .as_deref()
+            .unwrap_or_default()
+            .contains("isn't signed in"),
+        "{events:?}"
+    );
+
+    let stdout_server = dir.path().join("stdout-antigravity-acp");
+    std::fs::write(
+        &stdout_server,
+        format!(
+            "#!/bin/sh\nFAKE_AGY_STALE_LOGIN='{}' FAKE_AGY_STALE_LOGIN_STREAM='stdout' exec '{}' \"$@\"\n",
+            prompted.display(),
+            fixture.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stdout_server, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let stdout_harness = AcpHarness::antigravity().with_executable(stdout_server);
+    tokio::time::timeout(Duration::from_secs(10), stdout_harness.models())
+        .await
+        .expect("stdout sign-in prompt waited for the discovery timeout")
+        .expect("static model fallback");
+
+    let turn_server = dir.path().join("turn-antigravity-acp");
+    std::fs::write(
+        &turn_server,
+        format!(
+            "#!/bin/sh\nFAKE_AGY_STALE_TURN='1' exec '{}' \"$@\"\n",
+            fixture.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&turn_server, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let turn_harness = AcpHarness::antigravity().with_executable(turn_server);
+    let mut req = request("hi");
+    req.model = None;
+    let (turn_controls, _, _) = controls();
+    let events = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_to_end(&turn_harness, req, turn_controls),
+    )
+    .await
+    .expect("turn waited for the sign-in timeout");
+    let done = dones(&events);
+    assert_eq!(done.len(), 1, "{events:?}");
+    assert_eq!(done[0].0, DoneStatus::Errored);
+    assert!(
+        done[0]
+            .1
+            .as_deref()
+            .unwrap_or_default()
+            .contains("isn't signed in"),
+        "{events:?}"
     );
 }
 
 #[test]
-fn omp_descriptor_surface_matches_registry_expectations() {
-    let omp = AcpHarness::omp();
-    assert_eq!(omp.id(), HarnessId::Omp);
-    assert_eq!(omp.display_name(), "Oh My Pi");
-    assert!(omp.supports_steering());
-    assert_eq!(omp.steering_mode(), SteeringMode::TurnBoundary);
-    assert_eq!(
-        omp.reasoning_levels(),
-        &[
-            zeron_proto::ReasoningLevel::Minimal,
-            zeron_proto::ReasoningLevel::Low,
-            zeron_proto::ReasoningLevel::Medium,
-            zeron_proto::ReasoningLevel::High,
-            zeron_proto::ReasoningLevel::XHigh,
-            zeron_proto::ReasoningLevel::Max,
-        ]
+fn antigravity_descriptor_surface_matches_registry_expectations() {
+    let antigravity = AcpHarness::antigravity();
+    assert_eq!(antigravity.id(), HarnessId::Antigravity);
+    assert_eq!(antigravity.display_name(), "Antigravity");
+    assert!(antigravity.supports_steering());
+    assert_eq!(antigravity.steering_mode(), SteeringMode::TurnBoundary);
+    assert!(antigravity.reasoning_levels().is_empty());
+}
+
+#[tokio::test]
+async fn antigravity_runs_the_picked_effort_variant_unattended() {
+    let events = antigravity_config_sets("gemini-3.7-flash", Some(ReasoningLevel::Medium)).await;
+    assert!(
+        events.contains(&AgentEvent::TextDelta {
+            text: "sets:model=gemini-3.7-flash-medium;mode=yolo;".into()
+        }),
+        "{events:?}"
+    );
+    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+}
+
+#[tokio::test]
+async fn antigravity_stops_before_prompt_when_the_model_is_rejected() {
+    let workspace = tempfile::Builder::new()
+        .prefix("reject-model")
+        .tempdir()
+        .unwrap();
+    let mut req = request("hi");
+    req.model = Some("gemini-3.7-flash".into());
+    req.reasoning = Some(ReasoningLevel::Medium);
+    req.cwd = workspace.path().display().to_string();
+    let (controls, _steer, _token) = controls();
+    let events = run_to_end(&antigravity_harness(), req, controls).await;
+
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::TextDelta { .. })),
+        "{events:?}"
+    );
+    let done = dones(&events);
+    assert_eq!(done.len(), 1, "{events:?}");
+    assert_eq!(done[0].0, DoneStatus::Errored);
+    assert!(
+        done[0]
+            .1
+            .as_deref()
+            .is_some_and(|error| error.contains("rejected requested model")),
+        "{events:?}"
     );
 }
 
-/// The 2026-08-12 stuck-Working wedge, end to end: a prompt whose turn was
-/// consumed by CLI-side self-continuation never gets its response. A steer's
-/// `noRunningTurn` steering outcome is the protocol evidence the pending
-/// prompt can never settle; after the grace the harness closes the dead turn
-/// (Done — never a stranded Working) and promotes the steer to a fresh
-/// prompt, which settles normally.
 #[tokio::test]
-async fn starved_prompt_recovers_via_no_running_turn_evidence() {
-    let (controls, steer, _token) = controls();
-    let harness = harness();
-    let stream = harness
-        .run(request("scenario:starve"), controls)
+async fn antigravity_clamps_to_an_offered_level_and_keeps_saved_variant_ids() {
+    let clamped = antigravity_config_sets("gemini-3.1-pro", Some(ReasoningLevel::Medium)).await;
+    assert!(
+        clamped.contains(&AgentEvent::TextDelta {
+            text: "sets:model=gemini-pro-agent;mode=yolo;".into()
+        }),
+        "{clamped:?}"
+    );
+    let saved = antigravity_config_sets("gemini-3.7-flash-low", Some(ReasoningLevel::High)).await;
+    assert!(
+        saved.contains(&AgentEvent::TextDelta {
+            text: "sets:model=gemini-3.7-flash-low;mode=yolo;".into()
+        }),
+        "{saved:?}"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_models_group_effort_variants_into_one_row() {
+    let models = antigravity_harness().models().await.expect("discovery");
+    let rows: Vec<(&str, &str, &[ReasoningLevel])> = models
+        .iter()
+        .map(|m| {
+            (
+                m.id.as_str(),
+                m.label.as_str(),
+                m.reasoning_levels.as_slice(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "gemini-3.7-flash",
+                "Gemini 3.7 Flash",
+                &[
+                    ReasoningLevel::Low,
+                    ReasoningLevel::Medium,
+                    ReasoningLevel::High
+                ][..]
+            ),
+            (
+                "gemini-3.1-pro",
+                "Gemini 3.1 Pro",
+                &[ReasoningLevel::Low, ReasoningLevel::High][..]
+            ),
+        ]
+    );
+    assert!(models.iter().all(|m| m.description.is_none()), "{models:?}");
+}
+
+#[tokio::test]
+async fn devin_spec_drives_the_shared_acp_wire() {
+    let devin = AcpHarness::devin().with_executable(fixture_path());
+    let (controls, _steer, _token) = controls();
+    let events = run_to_end(&devin, request("scenario:happy"), controls).await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::SessionStarted { harness, .. } if *harness == HarnessId::Devin
+    )));
+    assert!(events.contains(&AgentEvent::TextDelta {
+        text: "Hello".into()
+    }));
+    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+}
+
+#[tokio::test]
+async fn prompt_complete_extension_settles_a_hung_prompt_response() {
+    // The grok field hang: `_x.ai/session/prompt_complete` fires (echoing
+    // the minted _meta.promptId) but the session/prompt RPC never answers.
+    let (controls, _steer, _token) = controls();
+    let mut stream = harness()
+        .run(request("scenario:prompt-complete-hang"), controls)
         .await
         .expect("run starts");
-    let events = tokio::time::timeout(Duration::from_secs(15), async move {
+    let events = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut events = Vec::new();
+        while let Some(ev) = stream.next().await {
+            let ev = ev.expect("stream event");
+            let done = matches!(ev, AgentEvent::Done { .. });
+            events.push(ev);
+            if done {
+                break;
+            }
+        }
+        events
+    })
+    .await
+    .expect("notification settled the turn despite the hung RPC");
+    assert!(events.contains(&AgentEvent::TextDelta {
+        text: "pong".into()
+    }));
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::Done {
+            status: DoneStatus::Completed,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn stale_prompt_complete_never_settles_a_newer_turn() {
+    let (controls, _steer, _token) = controls();
+    let mut stream = harness()
+        .run(request("scenario:prompt-complete-stale"), controls)
+        .await
+        .expect("run starts");
+    let events = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut events = Vec::new();
+        while let Some(ev) = stream.next().await {
+            let ev = ev.expect("stream event");
+            let done = matches!(ev, AgentEvent::Done { .. });
+            events.push(ev);
+            if done {
+                break;
+            }
+        }
+        events
+    })
+    .await
+    .expect("real response settled the turn");
+    // Exactly one Done, AFTER the real content — the stale/foreign
+    // completions (emitted before the 1s pause) must not have settled first,
+    // and must not have marked the turn Interrupted.
+    let text = events
+        .iter()
+        .position(|e| matches!(e, AgentEvent::TextDelta { text } if text == "real answer"))
+        .expect("real content precedes the settle");
+    let done = events
+        .iter()
+        .position(|e| matches!(e, AgentEvent::Done { .. }))
+        .expect("done");
+    assert!(text < done, "{events:?}");
+    assert!(matches!(
+        &events[done],
+        AgentEvent::Done {
+            status: DoneStatus::Completed,
+            ..
+        }
+    ));
+    // Grok-style `_meta` usage on the response is captured.
+    assert!(events.contains(&AgentEvent::Usage {
+        input_tokens: 9,
+        output_tokens: 4
+    }));
+}
+
+#[tokio::test]
+async fn grok_subagent_lifecycle_tails_the_disk_transcript_into_tagged_events() {
+    // The child session's chat_history.jsonl, one level under the sessions
+    // root exactly like grok's `<root>/<urlencoded-cwd>/<session-id>/` layout
+    // (entry shapes captured from a real 1.0.4 run).
+    let tmp = tempfile::tempdir().unwrap();
+    let child_dir = tmp.path().join("%2Ftmp").join("sub-1");
+    std::fs::create_dir_all(&child_dir).unwrap();
+    let history = child_dir.join("chat_history.jsonl");
+    std::fs::write(
+        &history,
+        concat!(
+            "{\"type\":\"system\",\"content\":\"You are a Grok Build subagent\"}\n",
+            "{\"type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Count the files.\"}],\"prompt_index\":0}\n",
+            "{\"type\":\"reasoning\",\"id\":\"rs-1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Listing the directory.\"}],\"encrypted_content\":\"opaque\",\"status\":\"completed\"}\n",
+            "{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call-1-0\",\"name\":\"run_terminal_command\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}],\"model_id\":\"grok-4.6-build\"}\n",
+            "{\"type\":\"tool_result\",\"tool_call_id\":\"call-1-0\",\"content\":\"a.txt\\nb.txt\"}\n",
+        ),
+    )
+    .unwrap();
+    // A mid-run append: the tail must pick it up incrementally, before the
+    // wire's subagent_finished lands (the fake agent sleeps 1.4s).
+    let append_to = history.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(append_to)
+            .unwrap();
+        writeln!(
+            f,
+            "{}",
+            "{\"type\":\"assistant\",\"content\":\"two files\",\"model_id\":\"grok-4.6-build\"}"
+        )
+        .unwrap();
+    });
+
+    let (controls, _steer, _token) = controls();
+    let harness = harness().with_sessions_root(tmp.path());
+    let events = run_to_end(&harness, request("scenario:subagent"), controls).await;
+
+    // The spawn chip is named after the task, claude-driver parity.
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ToolCall { id, call: ToolCall::Unknown { name, .. } }
+                if id == "sp1" && name == "Agent: Count files"
+        )),
+        "{events:?}"
+    );
+
+    // Tagged transcript: every wrapped event attributes to the spawn chip,
+    // and the disk entries surfaced in order — reasoning, the typed tool
+    // call + result, the mid-run append — then the lifecycle Done.
+    let tagged: Vec<&AgentEvent> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Subagent {
+                parent_tool_use_id,
+                event,
+            } => {
+                assert_eq!(parent_tool_use_id, "sp1", "{events:?}");
+                Some(event.as_ref())
+            }
+            _ => None,
+        })
+        .collect();
+    let pos = |pred: &dyn Fn(&AgentEvent) -> bool| tagged.iter().position(|e| pred(e));
+    let reasoning = pos(&|e| {
+        matches!(e, AgentEvent::ReasoningDelta { text } if text.starts_with("Listing the directory."))
+    })
+    .expect("reasoning entry tailed");
+    let tool = pos(&|e| {
+        matches!(
+            e,
+            AgentEvent::ToolCall { id, call: zeron_proto::ToolCall::Exec { command } }
+                if id == "call-1-0" && command == "ls"
+        )
+    })
+    .expect("tool call typed from disk");
+    let result = pos(&|e| {
+        matches!(
+            e,
+            AgentEvent::ToolResult { id, is_error: false, output: Some(o), .. }
+                if id == "call-1-0" && o.contains("a.txt")
+        )
+    })
+    .expect("tool result tailed");
+    let text =
+        pos(&|e| matches!(e, AgentEvent::TextDelta { text } if text.starts_with("two files")))
+            .expect("mid-run append tailed");
+    let done = pos(&|e| {
+        matches!(
+            e,
+            AgentEvent::Done {
+                status: DoneStatus::Completed,
+                ..
+            }
+        )
+    })
+    .expect("tagged done from subagent_finished");
+    assert!(
+        reasoning < tool && tool < result && result < text && text < done,
+        "{tagged:?}"
+    );
+    // The nested spawned update (another parent session) bound nothing —
+    // every wrapped event attributed to sp1 (the assert in the filter) — and
+    // the parent's own turn settled cleanly with its single untagged Done.
+    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+}
+
+#[cfg(unix)]
+fn devin_fixture() -> (tempfile::TempDir, AcpHarness) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("devin.py");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, pathlib, sys, threading, time
+root = pathlib.Path(__file__).parent
+
+def emit(frame):
+    print(json.dumps(dict(jsonrpc='2.0', **frame)), flush=True)
+
+def config(model):
+    return [{'id':'model', 'category':'model', 'type':'select',
+             'currentValue':'gpt-old', 'options':[{'value':model, 'name':model}]}]
+
+if sys.argv[1:] == ['models', 'list', '--format', 'json']:
+    with (root / 'probes').open('a') as f: f.write('probe\n')
+    state = (root / 'state').read_text()
+    if state == 'hang': time.sleep(60)
+    if state == 'error':
+        print('account unavailable', file=sys.stderr)
+        sys.exit(1)
+    time.sleep(0.1)
+    print(json.dumps({'families':[{'variants':[{'model_uid':state, 'label':state}]}]}))
+    sys.exit(0)
+assert sys.argv[1:] == ['acp'], sys.argv
+selected = None
+
+def refresh():
+    # An unrelated session must not satisfy the requested-model wait.
+    emit({'method':'session/update', 'params':{'sessionId':'other', 'update':{
+        'sessionUpdate':'config_option_update', 'configOptions':config('gpt-new')}}})
+    time.sleep(0.1)
+    (root / 'refreshed').touch()
+    emit({'method':'session/update', 'params':{'sessionId':'s-1', 'update':{
+        'sessionUpdate':'config_option_update', 'configOptions':config('gpt-new')}}})
+
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get('method')
+    result = {}
+    if method == 'initialize': result = {'protocolVersion':1, 'agentCapabilities':{}}
+    elif method == 'session/new':
+        result = {'sessionId':'s-1', 'configOptions':config('gpt-old')}
+    elif method == 'session/set_config_option':
+        selected = req['params']['value']
+        assert (root / 'refreshed').exists(), 'selected before own session refreshed'
+        if (root / 'state').read_text() == 'reject':
+            emit({'id':req['id'], 'error':{'code':-32602, 'message':'model unavailable'}})
+            continue
+        assert selected == 'gpt-new', selected
+    elif method == 'session/prompt':
+        (root / 'prompted').write_text(selected or 'default')
+        result = {'stopReason':'end_turn'}
+    early = (root / 'state').read_text() == 'early'
+    if method == 'session/new' and early: refresh()
+    emit({'id':req['id'], 'result':result})
+    if method == 'session/new' and not early: threading.Thread(target=refresh, daemon=True).start()
+    if method == 'session/prompt': break
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(dir.path().join("state"), "gpt-old").unwrap();
+    let harness = AcpHarness::devin().with_executable(script);
+    (dir, harness)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn devin_models_refresh_between_calls_and_coalesce_overlapping_probes() {
+    let (dir, harness) = devin_fixture();
+    let (first, overlap) = tokio::join!(harness.models(), harness.models());
+    assert_eq!(first.unwrap()[0].id, "gpt-old");
+    assert_eq!(overlap.unwrap()[0].id, "gpt-old");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("probes"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    std::fs::write(dir.path().join("state"), "gpt-new").unwrap();
+    assert_eq!(harness.models().await.unwrap()[0].id, "gpt-new");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("probes"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn devin_discovery_errors_and_timeouts_retain_last_good_then_recover() {
+    let (dir, harness) = devin_fixture();
+    let harness = harness.with_model_discovery_timeout(Duration::from_millis(500));
+    assert_eq!(harness.models().await.unwrap()[0].id, "gpt-old");
+    std::fs::write(dir.path().join("state"), "error").unwrap();
+    assert_eq!(harness.models().await.unwrap()[0].id, "gpt-old");
+    std::fs::write(dir.path().join("state"), "hang").unwrap();
+    assert_eq!(harness.models().await.unwrap()[0].id, "gpt-old");
+    std::fs::write(dir.path().join("state"), "gpt-new").unwrap();
+    assert_eq!(harness.models().await.unwrap()[0].id, "gpt-new");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn devin_waits_for_refreshed_variant_before_prompting() {
+    let (dir, harness) = devin_fixture();
+    let (controls, _steer, _token) = controls();
+    let mut req = request("Say hello");
+    req.model = Some("gpt-new".into());
+    let events = run_to_end(&harness, req, controls).await;
+    assert_eq!(
+        dones(&events),
+        vec![(DoneStatus::Completed, None)],
+        "{events:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("prompted")).unwrap(),
+        "gpt-new"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn devin_rejected_model_never_prompts_with_a_different_model() {
+    let (dir, harness) = devin_fixture();
+    std::fs::write(dir.path().join("state"), "reject").unwrap();
+    let (controls, _steer, _token) = controls();
+    let mut req = request("Say hello");
+    req.model = Some("gpt-new".into());
+    let events = run_to_end(&harness, req, controls).await;
+    assert!(
+        dones(&events)
+            .iter()
+            .any(|(status, error)| *status == DoneStatus::Errored
+                && error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("model unavailable"))),
+        "{events:?}"
+    );
+    assert!(!dir.path().join("prompted").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn devin_keeps_model_refresh_that_precedes_session_response() {
+    let (dir, harness) = devin_fixture();
+    std::fs::write(dir.path().join("state"), "early").unwrap();
+    let (controls, _steer, _token) = controls();
+    let mut req = request("Say hello");
+    req.model = Some("gpt-new".into());
+    let events = run_to_end(&harness, req, controls).await;
+    assert_eq!(
+        dones(&events),
+        vec![(DoneStatus::Completed, None)],
+        "{events:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("prompted")).unwrap(),
+        "gpt-new"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn devin_missing_variant_is_bounded_and_never_prompts() {
+    let (dir, harness) = devin_fixture();
+    let harness = harness.with_handshake_timeout(Duration::from_millis(300));
+    let (controls, _steer, _token) = controls();
+    let mut req = request("Say hello");
+    req.model = Some("gpt-missing".into());
+    let events = run_to_end(&harness, req, controls).await;
+    assert!(
+        dones(&events)
+            .iter()
+            .any(|(status, _)| *status == DoneStatus::Errored),
+        "{events:?}"
+    );
+    assert!(!dir.path().join("prompted").exists());
+}
+
+#[test]
+fn antigravity_sign_in_preserves_relative_home_auth_in_a_separate_process() {
+    let parent_cwd = tempfile::tempdir().unwrap();
+    let child_home = tempfile::tempdir().unwrap();
+    let gemini_home = child_home.path().join("relative-gemini-home");
+    let settings = gemini_home.join("antigravity-acp");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(
+        settings.join("settings.json"),
+        r#"{"auth":{"type":"oauth-business"}}"#,
+    )
+    .unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "antigravity_auth_path_subprocess", "--nocapture"])
+        .current_dir(parent_cwd.path())
+        .env("HOME", child_home.path())
+        .env("GEMINI_HOME", "relative-gemini-home")
+        .env("ZERON_TEST_EXPECTED_GEMINI_HOME", &gemini_home)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[tokio::test]
+async fn antigravity_auth_path_subprocess() {
+    if std::env::var_os("ZERON_TEST_EXPECTED_GEMINI_HOME").is_none() {
+        return;
+    }
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/fake-antigravity-auth-path.sh");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        AcpHarness::antigravity()
+            .with_executable(fixture)
+            .sign_in(None, |_| {}),
+    )
+    .await
+    .expect("sign-in timed out")
+    .expect("configured business sign-in");
+}
+
+#[tokio::test]
+async fn antigravity_wedge_emits_one_interrupted_done() {
+    let (controls, _steer, token) = controls();
+    let harness = AcpHarness::antigravity().with_executable(fixture_path());
+    let stream = harness
+        .run(request("scenario:wedge"), controls)
+        .await
+        .expect("run starts");
+    let events = tokio::time::timeout(Duration::from_secs(6), async move {
         let mut events = Vec::new();
         let mut stream = stream;
         while let Some(ev) = stream.next().await {
             let ev = ev.expect("stream event");
             if matches!(ev, AgentEvent::TextDelta { ref text } if text == "working") {
-                steer
-                    .send(SteerMessage {
-                        prompt: "what about now".into(),
+                token.cancel();
+            }
+            events.push(ev);
+        }
+        events
+    })
+    .await
+    .expect("escalation reaped the child in time");
+    let dones = dones(&events);
+    assert_eq!(dones.len(), 1, "{events:?}");
+    assert_eq!(dones[0].0, DoneStatus::Interrupted);
+}
+
+#[tokio::test]
+async fn antigravity_load_and_prompt_auth_expiry_point_to_sign_in() {
+    for resume in [false, true] {
+        let workspace = tempfile::Builder::new()
+            .prefix("prompt-auth")
+            .tempdir()
+            .unwrap();
+        let mut req = request("hi");
+        req.model = None;
+        req.cwd = workspace.path().display().to_string();
+        req.resume = resume.then(|| "expired-session".into());
+        let (controls, _, _) = controls();
+        let events = run_to_end(&antigravity_harness(), req, controls).await;
+        let done = dones(&events);
+        assert_eq!(done.len(), 1, "{events:?}");
+        assert_eq!(done[0].0, DoneStatus::Errored);
+        assert!(
+            done[0]
+                .1
+                .as_deref()
+                .unwrap()
+                .contains("Settings → Providers → Antigravity and connect an account"),
+            "{events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn antigravity_empty_reply_completes_once() {
+    let workspace = tempfile::Builder::new()
+        .prefix("empty-reply")
+        .tempdir()
+        .unwrap();
+    let mut req = request("hi");
+    req.model = None;
+    req.cwd = workspace.path().display().to_string();
+    let (controls, _, _) = controls();
+    let events = run_to_end(&antigravity_harness(), req, controls).await;
+    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+}
+
+#[tokio::test]
+async fn antigravity_unknown_saved_model_fails_clearly() {
+    let events = antigravity_config_sets("unknown-saved-model", None).await;
+    let done = dones(&events);
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].0, DoneStatus::Errored);
+    assert!(
+        done[0]
+            .1
+            .as_deref()
+            .unwrap()
+            .contains("unknown-saved-model")
+    );
+}
+
+#[tokio::test]
+async fn antigravity_spawn_failure_returns_an_error_for_the_engine_to_surface() {
+    let workspace = tempfile::tempdir().unwrap();
+    let missing = workspace.path().join("missing-acp-server");
+    let harness = AcpHarness::antigravity().with_executable(&missing);
+    let (controls, _, _) = controls();
+    let result = harness.run(request("hi"), controls).await;
+    let Err(error) = result else {
+        panic!("spawn failure must reach the engine");
+    };
+    assert!(error.to_string().contains("missing-acp-server"), "{error}");
+}
+
+fn lifecycle_fixture() -> AcpHarness {
+    AcpHarness::hermes()
+        .with_executable(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-lifecycle-acp.sh"),
+        )
+        .with_graces(Duration::from_millis(100), Duration::from_millis(150))
+}
+
+#[tokio::test]
+async fn acp_crash_reports_status_and_stderr_once() {
+    for (prompt, status, tail) in [
+        ("crash", "exit code 23", "last stderr context"),
+        ("signal-crash", "signal 9", "signal context"),
+        (
+            "inherited-pipe-crash",
+            "exit code 25",
+            "inherited pipe context",
+        ),
+    ] {
+        let (controls, _steer, _) = controls();
+        let events = run_to_end(&lifecycle_fixture(), request(prompt), controls).await;
+        let done = dones(&events);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].0, DoneStatus::Errored);
+        let error = done[0].1.as_deref().unwrap();
+        assert!(error.contains(status) && error.contains(tail), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn acp_idle_crash_then_load_preserves_session() {
+    let (ctl, _steer, _) = controls();
+    let events = run_to_end(&lifecycle_fixture(), request("idle-crash"), ctl).await;
+    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+    let session = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::Done { session_id, .. } => session_id.clone(),
+            _ => None,
+        })
+        .unwrap();
+    let (ctl, steer, _) = controls();
+    drop(steer);
+    let mut req = request("resumed");
+    req.resume = Some(session);
+    let events = run_to_end(&lifecycle_fixture(), req, ctl).await;
+    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+    assert!(events.contains(&AgentEvent::TextDelta {
+        text: "reply:resumed".into()
+    }));
+}
+
+#[tokio::test]
+async fn acp_failed_load_announces_lost_context() {
+    let (ctl, steer, _) = controls();
+    drop(steer);
+    let mut req = request("fresh");
+    req.resume = Some("missing".into());
+    let events = run_to_end(&lifecycle_fixture(), req, ctl).await;
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Error { message } if message.contains("without the previous context"))));
+    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+}
+
+#[tokio::test]
+async fn acp_frames_and_model_effort_round_trip() {
+    let (ctl, steer, _) = controls();
+    drop(steer);
+    let mut req = request("frames");
+    req.model = Some("mock/model".into());
+    req.reasoning = Some(ReasoningLevel::Max);
+    let events = run_to_end(&lifecycle_fixture(), req, ctl).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TextDelta { text } if text.len() == 1024 * 1024 + 17))
+    );
+    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+    assert_eq!(
+        lifecycle_fixture().models().await.unwrap()[0].id,
+        "mock/model"
+    );
+}
+
+#[tokio::test]
+async fn acp_error_stop_reason_is_failed() {
+    let (ctl, steer, _) = controls();
+    drop(steer);
+    let events = run_to_end(&lifecycle_fixture(), request("error"), ctl).await;
+    assert_eq!(dones(&events)[0].0, DoneStatus::Errored);
+}
+
+#[tokio::test]
+async fn acp_interrupt_error_and_duplicate_terminal_settle_once() {
+    let (ctl, _steer, token) = controls();
+    let mut stream = lifecycle_fixture()
+        .run(request("interrupt-error"), ctl)
+        .await
+        .unwrap();
+    let events = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            let event = event.unwrap();
+            if matches!(&event, AgentEvent::TextDelta { text } if text == "working") {
+                token.cancel();
+            }
+            events.push(event);
+        }
+        events
+    })
+    .await
+    .unwrap();
+    assert_eq!(dones(&events), vec![(DoneStatus::Interrupted, None)]);
+}
+
+#[tokio::test]
+async fn acp_interrupt_kills_tool_process_group() {
+    let (ctl, _steer, token) = controls();
+    let mut stream = lifecycle_fixture().run(request("tree"), ctl).await.unwrap();
+    let mut tree_pids = Vec::new();
+    let events = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            let event = event.unwrap();
+            if let AgentEvent::TextDelta { text } = &event
+                && let Some(pid) = text.strip_prefix("tree:")
+            {
+                tree_pids.push(pid.parse::<i32>().unwrap());
+                token.cancel();
+            }
+            events.push(event);
+        }
+        events
+    })
+    .await
+    .unwrap();
+    assert_eq!(dones(&events), vec![(DoneStatus::Interrupted, None)]);
+    assert_eq!(tree_pids.len(), 2);
+    for pid in tree_pids {
+        // A zombie awaiting the host reaper is dead; no tool may remain running.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        assert!(
+            stat.is_empty() || stat.split_whitespace().nth(2) == Some("Z"),
+            "{stat}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn acp_rejected_model_config_keeps_default_and_runs_prompt() {
+    let (ctl, steer, _) = controls();
+    drop(steer);
+    let mut req = request("config-rejected");
+    req.model = Some("mock/reject".into());
+    let events = run_to_end(&lifecycle_fixture(), req, ctl).await;
+    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+    assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })));
+}
+
+#[tokio::test]
+async fn acp_dropping_stream_terminates_tool_tree() {
+    let (ctl, _steer, _) = controls();
+    let mut stream = lifecycle_fixture().run(request("tree"), ctl).await.unwrap();
+    let mut pids = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pids.len() < 2 {
+            if let AgentEvent::TextDelta { text } = stream.next().await.unwrap().unwrap()
+                && let Some(pid) = text.strip_prefix("tree:")
+            {
+                pids.push(pid.parse::<i32>().unwrap());
+            }
+        }
+    })
+    .await
+    .unwrap();
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if pids.iter().all(|pid| {
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                stat.is_empty() || stat.split_whitespace().nth(2) == Some("Z")
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("consumer shutdown must terminate the tool tree");
+}
+
+#[tokio::test]
+async fn antigravity_strips_echoed_background_task_wakeups_from_the_reply() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut req = request("echo-wakeup");
+    req.model = None;
+    req.cwd = workspace.path().display().to_string();
+    let (controls, _steer, _token) = controls();
+    let events = run_to_end(&antigravity_harness(), req, controls).await;
+
+    let reply: String = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reply, "Waiting for the build.\n\n\n\nThe build finished.");
+    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+}
+
+fn robust_harness() -> AcpHarness {
+    AcpHarness::grok().with_executable(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-robust-acp.py"),
+    )
+}
+
+#[tokio::test]
+async fn noise_and_large_crlf_frame_preserve_the_complete_turn() {
+    let (ctl, steer, _) = controls();
+    drop(steer);
+    let mut req = request("frames");
+    req.model = None;
+    req.cwd = std::env::temp_dir().display().to_string();
+    let events = run_to_end(&robust_harness(), req, ctl).await;
+    let text: String = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "x".repeat(2 * 1024 * 1024));
+    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+}
+
+#[tokio::test]
+async fn queued_updates_are_drained_before_completion_under_backpressure() {
+    let (ctl, steer, _) = controls();
+    drop(steer);
+    let mut req = request("burst");
+    req.model = None;
+    req.cwd = std::env::temp_dir().display().to_string();
+    let mut stream = robust_harness().run(req, ctl).await.unwrap();
+    // Fill both bounded queues before allowing the consumer to progress.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut text = String::new();
+    let mut completed = false;
+    let mut done = 0;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = stream.next().await {
+            match event.unwrap() {
+                AgentEvent::TextDelta { text: chunk } => {
+                    assert!(!completed);
+                    text.push_str(&chunk);
+                }
+                AgentEvent::AssistantMessageCompleted { .. } => completed = true,
+                AgentEvent::Done { status, .. } => {
+                    assert_eq!(status, DoneStatus::Completed);
+                    assert_eq!(text, (0..300).map(|i| format!("{i},")).collect::<String>());
+                    done += 1;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(completed);
+    assert_eq!(done, 1);
+}
+
+#[tokio::test]
+async fn foreign_notifications_and_permissions_cannot_affect_parent_turn() {
+    let (ctl, steer, _) = controls();
+    drop(steer);
+    let mut req = request("foreign");
+    req.model = None;
+    req.cwd = std::env::temp_dir().display().to_string();
+    let events = run_to_end(&robust_harness(), req, ctl).await;
+    let text: String = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "foreign permission rejected");
+    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+}
+
+#[tokio::test]
+async fn cancel_watchdog_ignores_late_settlement_for_all_acp_specs() {
+    for adapter in [
+        AcpHarness::grok(),
+        AcpHarness::devin(),
+        AcpHarness::antigravity(),
+    ] {
+        let adapter = adapter
+            .with_executable(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-robust-acp.py"),
+            )
+            .with_graces(Duration::from_millis(50), Duration::from_millis(50));
+        for scenario in ["wedge", "late-settle"] {
+            let (ctl, _steer, token) = controls();
+            let mut req = request(scenario);
+            req.model = None;
+            req.cwd = std::env::temp_dir().display().to_string();
+            let mut stream = adapter.run(req, ctl).await.unwrap();
+            let mut events = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(event) = stream.next().await {
+                    let event = event.unwrap();
+                    if matches!(&event, AgentEvent::TextDelta { text } if text == "ready") {
+                        token.cancel();
+                    }
+                    assert!(
+                        !matches!(event, AgentEvent::Usage { .. }),
+                        "late usage in {scenario}"
+                    );
+                    events.push(event);
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                dones(&events),
+                vec![(DoneStatus::Interrupted, None)],
+                "{scenario}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn dropping_idle_stream_reaps_warm_adapter() {
+    let (ctl, _steer, _) = controls();
+    let mut req = request("idle-pid");
+    req.model = None;
+    req.cwd = std::env::temp_dir().display().to_string();
+    let adapter =
+        robust_harness().with_graces(Duration::from_millis(50), Duration::from_millis(50));
+    let mut stream = adapter.run(req, ctl).await.unwrap();
+    let mut pid = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = stream.next().await {
+            match event.unwrap() {
+                AgentEvent::TextDelta { text } => pid = Some(text.parse::<u32>().unwrap()),
+                AgentEvent::Done { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let path = PathBuf::from(format!("/proc/{}", pid.unwrap()));
+    assert!(path.exists(), "mailbox keeps the idle adapter warm");
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("dropped consumer reaps the idle child");
+}
+
+#[tokio::test]
+async fn antigravity_stdout_sign_in_and_sibling_environment_on_every_spawn() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let server = dir.path().join("server");
+    let sibling = dir.path().join("localharness_external");
+    std::fs::write(&sibling, "fixture").unwrap();
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-antigravity-acp.sh");
+    let original = std::fs::read_to_string(fixture).unwrap();
+    let modified = original.replace(
+        "printf 'Sign in here: https://accounts.google.com/o/oauth2/auth?client_id=fake\\n' >&2",
+        "printf 'Open the following link to authenticate the ACP server: https://accounts.google.com/o/oauth2/auth?client_id=fake\\n'",
+    );
+    assert_ne!(original, modified);
+    let checks = format!(
+        "[ \"$ANTIGRAVITY_HARNESS_PATH\" = '{}' ] || exit 3\n[ \"$PYTHONUNBUFFERED\" = 1 ] || exit 4\n",
+        sibling.display(),
+    );
+    std::fs::write(
+        &server,
+        modified.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{checks}"), 1),
+    )
+    .unwrap();
+    std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let harness = AcpHarness::antigravity().with_executable(&server);
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<SignInProgress>>> = Default::default();
+    let recorder = seen.clone();
+    harness
+        .sign_in(None, move |p| recorder.lock().unwrap().push(p))
+        .await
+        .unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![SignInProgress::OpenBrowser(
+            "https://accounts.google.com/o/oauth2/auth?client_id=fake".into(),
+        )]
+    );
+    harness.sign_out().await.unwrap();
+    assert!(!harness.models().await.unwrap().is_empty());
+    assert!(!harness.commands().await.unwrap().is_empty());
+    let (ctl, _steer, _) = controls();
+    let mut req = request("hello");
+    req.model = None;
+    req.cwd = dir.path().display().to_string();
+    assert_eq!(
+        dones(&run_to_end(&harness, req, ctl).await),
+        vec![(DoneStatus::Completed, None)]
+    );
+}
+
+async fn acp_boundary_steer(scenario: &str, trigger_on_done: bool) {
+    let adapter = AcpHarness::devin().with_executable(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-robust-acp.py"),
+    );
+    let (ctl, steer, _) = controls();
+    let mut steer = Some(steer);
+    let mut req = request(scenario);
+    req.model = None;
+    req.cwd = std::env::temp_dir().display().to_string();
+    let mut stream = adapter.run(req, ctl).await.unwrap();
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = stream.next().await {
+            let event = event.unwrap();
+            let trigger = if trigger_on_done {
+                matches!(event, AgentEvent::Done { .. })
+            } else {
+                matches!(&event, AgentEvent::TextDelta { text } if text == "first")
+            };
+            if trigger && let Some(sender) = steer.take() {
+                sender
+                    .send(zeron_harness::SteerMessage {
+                        prompt: "second".into(),
                         message_id: None,
                     })
                     .await
-                    .expect("steer sent");
+                    .unwrap();
             }
-            events.push(ev);
+            events.push(event);
         }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
         events
-    })
-    .await
-    .expect("run finished in time");
-
-    // Two settled turns: the synthesized close of the starved prompt, then
-    // the promoted steer's real turn.
-    assert_eq!(
-        dones(&events),
-        vec![(DoneStatus::Completed, None), (DoneStatus::Completed, None)],
-        "{events:?}"
-    );
-    assert!(events.contains(&AgentEvent::TextDelta {
-        text: "promoted".into()
-    }));
-    let steered = events
-        .iter()
-        .position(|e| matches!(e, AgentEvent::Steered { .. }))
-        .expect("the queued steer must be promoted through a Steered boundary");
-    let first_done = events
-        .iter()
-        .position(|e| matches!(e, AgentEvent::Done { .. }))
-        .expect("dones asserted above");
-    assert!(
-        first_done < steered,
-        "the dead turn settles before the promoted boundary: {events:?}"
-    );
-}
-
-/// The dropped-reply turn end with no steer involved: the adapter emits the
-/// turn's terminal cost frame (`usage_update` with `cost`) but never the
-/// prompt response. The claude spec must settle the turn off that evidence
-/// within its 1s grace — Working clears in about a second, not never (and
-/// not only after a watchdog window).
-#[tokio::test]
-async fn dropped_reply_settles_fast_off_the_turn_end_cost_frame() {
-    let (controls, _steer, _token) = controls();
-    let harness = AcpHarness::claude().with_executable(fixture_path());
-    let started = std::time::Instant::now();
-    let stream = harness
-        .run(request("scenario:cost-starve"), controls)
-        .await
-        .expect("run starts");
-    let (events, done_at) = tokio::time::timeout(Duration::from_secs(10), async move {
-        let mut events = Vec::new();
-        let mut done_at = None;
-        let mut stream = stream;
-        while let Some(ev) = stream.next().await {
-            let ev = ev.expect("stream event");
-            if matches!(ev, AgentEvent::Done { .. }) && done_at.is_none() {
-                done_at = Some(started.elapsed());
-            }
-            events.push(ev);
-        }
-        (events, done_at)
-    })
-    .await
-    .expect("run finished in time");
-
-    assert_eq!(
-        dones(&events),
-        vec![(DoneStatus::Completed, None)],
-        "{events:?}"
-    );
-    // The fixture holds its stream open for 6s after the cost frame; the
-    // Done must come from the 1s cost-hint grace, not stream EOF (margin
-    // sized for parallel-suite load).
-    let done_at = done_at.expect("dones asserted above");
-    assert!(
-        done_at < Duration::from_secs(4),
-        "Done at {done_at:?} — should be ~1s after the cost frame, well \
-         before the fixture's 6s exit"
-    );
-}
-
-/// Full-stack verification of the 2026-08-12 starve fix against the REAL
-/// adapter + CLI: prompt#1 backgrounds a task and ends; the CLI
-/// self-continues on its notification and runs a 20s foreground command; a
-/// steer lands mid-way. With prevention in place the harness cancels the
-/// unowned turn and prompts fresh (no starve to recover from); the turn
-/// must settle promptly either way — never strand, never wait for a
-/// watchdog. Costs a few small prompts. Run explicitly:
-/// `cargo test -p zeron-harness --test acp -- --ignored real_claude_starve`
-#[tokio::test]
-#[ignore = "needs the claude CLI authenticated + network; costs a few small prompts"]
-async fn real_claude_starve_settles_off_the_cost_frame() {
-    let (controls, steer_tx, _token) = controls();
-    let harness = AcpHarness::claude();
-    let mut req = request(
-        "Use the Bash tool exactly twice, then stop.\n\
-         First call: run the command `sleep 8; echo task-finished` with \
-         run_in_background set to true.\n\
-         Then reply with exactly the word: started\n\
-         IMPORTANT: later, when a task notification about that background \
-         task arrives, make one FOREGROUND Bash call: `sleep 20; echo waited` \
-         (no run_in_background), then reply with exactly: done waiting",
-    );
-    req.model = None;
-    req.reasoning = None;
-    req.cwd = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let stream = harness.run(req, controls).await.expect("run starts");
-
-    let collected = tokio::time::timeout(Duration::from_secs(240), async move {
-        let mut stream = stream;
-        let mut events: Vec<(std::time::Instant, AgentEvent)> = Vec::new();
-        let mut dones_seen = 0usize;
-        let mut steer = Some(steer_tx);
-        let mut steer_sent_at: Option<std::time::Instant> = None;
-        let mut steer_task: Option<tokio::task::JoinHandle<std::time::Instant>> = None;
-        while let Some(ev) = stream.next().await {
-            let ev = ev.expect("stream event");
-            let now = std::time::Instant::now();
-            if matches!(ev, AgentEvent::Done { .. }) {
-                dones_seen += 1;
-                if dones_seen == 1 {
-                    // Steer 16s after the first turn settles: the background
-                    // task (8s) has exited and the CLI is inside its
-                    // self-continued turn's 20s foreground command.
-                    let tx = steer.take().expect("one steer");
-                    steer_task = Some(tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(16)).await;
-                        let at = std::time::Instant::now();
-                        let _ = tx
-                            .send(SteerMessage {
-                                prompt: "what about now".into(),
-                                message_id: None,
-                            })
-                            .await;
-                        at
-                    }));
-                }
-            }
-            events.push((now, ev));
-            if dones_seen == 2 {
-                if let Some(task) = steer_task.take() {
-                    steer_sent_at = task.await.ok();
-                }
-                break;
-            }
-        }
-        (events, steer_sent_at)
-    })
-    .await
-    .expect("run should settle without any watchdog — before the fix this timed out");
-
-    let (events, steer_sent_at) = collected;
-    let evs: Vec<&AgentEvent> = events.iter().map(|(_, e)| e).collect();
-    let done_times: Vec<std::time::Instant> = events
-        .iter()
-        .filter(|(_, e)| matches!(e, AgentEvent::Done { .. }))
-        .map(|(t, _)| *t)
-        .collect();
-    assert_eq!(done_times.len(), 2, "{evs:?}");
-    for (_, e) in events.iter() {
-        if let AgentEvent::Done { status, .. } = e {
-            assert_eq!(*status, DoneStatus::Completed, "{evs:?}");
-        }
-    }
-    // Prevention path: the steer landed mid self-continued turn, was
-    // preceded by a cancel, and its fresh prompt settled promptly — well
-    // under the quiet/watchdog windows it used to need.
-    let steer_sent_at = steer_sent_at.expect("steer timer ran");
-    let steer_turn = done_times[1].duration_since(steer_sent_at);
-    assert!(
-        steer_turn < Duration::from_secs(25),
-        "steer took {steer_turn:?} to settle — prevention should cancel the \
-         unowned turn and prompt fresh, not starve into a settle window"
-    );
-    // And the settle tracked the agent's actual finish (last streamed text),
-    // not a watchdog window: cost-frame grace is 1s, allow scheduling slack.
-    let last_text_at = events
-        .iter()
-        .filter(|(_, e)| matches!(e, AgentEvent::TextDelta { .. }))
-        .map(|(t, _)| *t)
-        .next_back()
-        .expect("streamed text exists");
-    let settle_gap = done_times[1].duration_since(last_text_at);
-    assert!(
-        settle_gap < Duration::from_secs(5),
-        "final Done lagged the last content by {settle_gap:?} — the settle \
-         should ride the turn-end cost frame (~1s)"
-    );
-}
-
-/// Prevention for the interactive starve: a steer arriving while the agent
-/// is mid SELF-CONTINUED turn (open tool call, no prompt outstanding) must
-/// not become a session/prompt — the adapter drops that reply. The harness
-/// cancels the unowned turn first (the fixture asserts session/cancel is on
-/// the wire before any prompt), then dispatches the steer as a fresh prompt
-/// after the flush window.
-#[tokio::test]
-async fn steer_into_self_continuation_cancels_before_prompting() {
-    let (controls, steer, _token) = controls();
-    let harness = harness();
-    let stream = harness
-        .run(request("scenario:busy-steer"), controls)
-        .await
-        .expect("run starts");
-    let events = tokio::time::timeout(Duration::from_secs(15), async move {
-        let mut events = Vec::new();
-        let mut stream = stream;
-        let mut steer = Some(steer);
-        while let Some(ev) = stream.next().await {
-            let ev = ev.expect("stream event");
-            // The self-continued tool call is the busy signal: steer now.
-            if matches!(&ev, AgentEvent::ToolCall { id, .. } if id == "sc-1")
-                && let Some(tx) = steer.take()
-            {
-                tx.send(SteerMessage {
-                    prompt: "what about now".into(),
-                    message_id: None,
-                })
-                .await
-                .expect("steer sent");
-                // Sender dropped here; the mailbox closes so the run can end.
-            }
-            events.push(ev);
-        }
-        events
-    })
-    .await
-    .expect("run finished in time");
-
-    // Two clean turns: the first prompt's, then the promoted steer's —
-    // and the fixture exits with `refusal` if a prompt ever arrives
-    // without the preceding session/cancel.
-    assert_eq!(
-        dones(&events),
-        vec![(DoneStatus::Completed, None), (DoneStatus::Completed, None)],
-        "{events:?}"
-    );
-    assert!(events.contains(&AgentEvent::TextDelta {
-        text: "fresh answer".into()
-    }));
-    let steered = events
-        .iter()
-        .position(|e| matches!(e, AgentEvent::Steered { .. }))
-        .expect("promoted steer must carry a boundary");
-    let first_done = events
-        .iter()
-        .position(|e| matches!(e, AgentEvent::Done { .. }))
-        .expect("dones asserted above");
-    assert!(first_done < steered, "{events:?}");
-}
-
-/// Claude's native busy-steer path: a steer into a self-continued turn goes
-/// out as a PLAIN prompt (the fixture hard-fails on any session/cancel —
-/// cancelling would kill the agent's in-flight work). The CLI folds the
-/// message into the running turn natively; the adapter drops the prompt's
-/// reply; the cost-frame settle closes the turn ~1s after the merged turn
-/// really ends — well before the fixture's held-open stream EOF.
-#[tokio::test]
-async fn claude_busy_steer_rides_native_queueing_and_the_cost_frame() {
-    let (controls, steer, _token) = controls();
-    let harness = AcpHarness::claude().with_executable(fixture_path());
-    let started = std::time::Instant::now();
-    let stream = harness
-        .run(request("scenario:native-busy-steer"), controls)
-        .await
-        .expect("run starts");
-    let (events, done2_at) = tokio::time::timeout(Duration::from_secs(15), async move {
-        let mut events = Vec::new();
-        let mut done2_at = None;
-        let mut dones_seen = 0usize;
-        let mut stream = stream;
-        let mut steer = Some(steer);
-        while let Some(ev) = stream.next().await {
-            let ev = ev.expect("stream event");
-            if matches!(&ev, AgentEvent::ToolCall { id, .. } if id == "sc-2")
-                && let Some(tx) = steer.take()
-            {
-                tx.send(SteerMessage {
-                    prompt: "what about now".into(),
-                    message_id: None,
-                })
-                .await
-                .expect("steer sent");
-            }
-            if matches!(ev, AgentEvent::Done { .. }) {
-                dones_seen += 1;
-                if dones_seen == 2 {
-                    done2_at = Some(started.elapsed());
-                }
-            }
-            events.push(ev);
-        }
-        (events, done2_at)
-    })
-    .await
-    .expect("run finished in time");
-
-    assert_eq!(
-        dones(&events),
-        vec![(DoneStatus::Completed, None), (DoneStatus::Completed, None)],
-        "{events:?}"
-    );
-    // The merged turn's folded output streamed through (nothing cancelled)…
-    assert!(events.contains(&AgentEvent::TextDelta {
-        text: "merged reply".into()
-    }));
-    assert!(
-        !events
             .iter()
-            .any(|e| matches!(e, AgentEvent::TextDelta { text } if text.contains("CANCELLED"))),
-        "the native path must never cancel self-continued work: {events:?}"
+            .filter(|e| matches!(e, AgentEvent::TextDelta { text } if text == "second"))
+            .count(),
+        1
     );
-    // …and the settle rode the cost frame, not the 6s stream EOF.
-    let done2_at = done2_at.expect("second done asserted above");
+    let second_text = events
+        .iter()
+        .position(|e| matches!(e, AgentEvent::TextDelta { text } if text == "second"))
+        .unwrap();
+    if trigger_on_done {
+        // Idle between turns: the steer is simply the next turn.
+        assert_eq!(dones(&events), vec![(DoneStatus::Completed, None); 2]);
+        let first_done = events
+            .iter()
+            .position(|e| matches!(e, AgentEvent::Done { .. }))
+            .unwrap();
+        assert!(first_done < second_text);
+    } else {
+        // Mid-turn: the steer preempts (here the turn ended first anyway) and
+        // continues the run behind a Steered boundary — one run, one Done.
+        assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+        let steered = events
+            .iter()
+            .position(|e| matches!(e, AgentEvent::Steered { .. }))
+            .expect("steer boundary");
+        assert!(steered < second_text);
+    }
+}
+
+#[tokio::test]
+async fn acp_without_steering_extension_queues_live_steer_once() {
+    acp_boundary_steer("steer-live", false).await;
+}
+
+#[tokio::test]
+async fn acp_without_steering_extension_dispatches_idle_steer_immediately() {
+    acp_boundary_steer("steer-idle", true).await;
+}
+
+#[test]
+fn antigravity_detection_and_missing_server_never_install() {
+    use std::os::unix::fs::PermissionsExt;
+    for scenario in [
+        "cli-only",
+        "partial",
+        "server",
+        "par",
+        "exe",
+        "override",
+        "invalid-override",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let name = match scenario {
+            "server" => "agy_acp_server",
+            "par" => "agy_acp_server.par",
+            "exe" => "agy_acp_server.exe",
+            "override" => "custom-server",
+            _ => "agy",
+        };
+        let exe = bin.join(name);
+        std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let adapters = dir.path().join("adapters");
+        if scenario == "partial" {
+            let partial = adapters.join("antigravity-acp/1.2.1");
+            std::fs::create_dir_all(&partial).unwrap();
+            std::fs::write(partial.join("agy_acp_server.par"), "incomplete").unwrap();
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "antigravity_detection_subprocess", "--nocapture"])
+            .env("HOME", dir.path())
+            .env("PATH", &bin)
+            .env("SHELL", "/nonexistent-shell")
+            .env("ZERON_ADAPTERS_DIR", &adapters)
+            .env("ZERON_TEST_DETECTION", scenario)
+            .env_remove("ANTIGRAVITY_ACP_EXECUTABLE");
+        if scenario == "override" {
+            child.env("ANTIGRAVITY_ACP_EXECUTABLE", &exe);
+        }
+        if scenario == "invalid-override" {
+            child.env("ANTIGRAVITY_ACP_EXECUTABLE", bin.join("missing"));
+        }
+        let output = child.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{scenario}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!adapters.join(".tmp-antigravity-acp-1.2.1").exists());
+    }
+}
+
+#[tokio::test]
+async fn antigravity_detection_subprocess() {
+    let Ok(scenario) = std::env::var("ZERON_TEST_DETECTION") else {
+        return;
+    };
+    let harness = AcpHarness::antigravity();
+    let installed = matches!(scenario.as_str(), "server" | "par" | "exe" | "override");
+    assert_eq!(harness.installed(), installed);
+    if installed {
+        assert!(harness.resolve_program(false).await.is_ok());
+        return;
+    }
+    for block in [false, true] {
+        assert!(matches!(
+            harness.resolve_program(block).await,
+            Err(HarnessError::NotInstalled(_))
+        ));
+    }
+    assert!(matches!(
+        harness.models().await,
+        Err(HarnessError::NotInstalled(_))
+    ));
+    assert!(matches!(
+        harness.commands().await,
+        Err(HarnessError::NotInstalled(_))
+    ));
+    assert!(matches!(
+        harness
+            .sign_in(None, |_| panic!("no sign-in progress when missing"))
+            .await,
+        Err(HarnessError::NotInstalled(_))
+    ));
+    let (ctl, _, _) = controls();
+    assert!(matches!(
+        harness.run(request("hello"), ctl).await,
+        Err(HarnessError::NotInstalled(_))
+    ));
+    let adapters = PathBuf::from(std::env::var_os("ZERON_ADAPTERS_DIR").unwrap());
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
-        done2_at < Duration::from_secs(5),
-        "settle at {done2_at:?} — should ride the cost frame (~1s), not EOF"
+        std::fs::read_dir(adapters)
+            .map(|entries| entries
+                .map(Result::unwrap)
+                .all(|entry| entry.file_name() == "antigravity-acp"))
+            .unwrap_or(true)
     );
 }
 
-/// Every installed real agent, through the one shared loop all the
-/// starve/settle changes live in: a short live turn with a mid-turn steer —
-/// injection on StepBoundary agents, boundary delivery on TurnBoundary ones,
-/// busy-path handling where it applies. Contract per agent that starts:
-/// every Done is Completed and the stream ENDS (no stranding) inside the
-/// budget. Agents that fail auth/startup are reported and skipped. Run:
-/// `cargo test -p zeron-harness --test acp -- --ignored --nocapture real_all_harnesses`
 #[tokio::test]
-#[ignore = "runs every installed+authenticated agent CLI; costs a few small prompts"]
-async fn real_all_harnesses_settle_with_a_mid_turn_steer() {
-    let agents: Vec<(&str, AcpHarness)> = vec![
-        ("claude", AcpHarness::claude()),
-        ("codex", AcpHarness::codex()),
-        ("cursor", AcpHarness::cursor()),
-        ("grok", AcpHarness::grok()),
-        ("pi", AcpHarness::pi()),
-        ("omp", AcpHarness::omp()),
-    ];
-    let mut failures: Vec<String> = Vec::new();
-    for (name, h) in agents {
-        let (controls, steer_tx, _token) = controls();
-        let mut req = request(
-            "Write the numbers 1 2 3 4 5, one per line, then stop. \
-             If another instruction arrives, follow it too.",
-        );
-        req.model = None;
-        req.reasoning = None;
-        req.cwd = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        let stream = match h.run(req, controls).await {
-            Ok(s) => s,
-            Err(e) => {
-                println!("[{name}] SKIP — did not start: {e}");
-                continue;
-            }
-        };
-        let outcome = tokio::time::timeout(Duration::from_secs(120), async move {
-            let mut stream = stream;
-            let mut events = Vec::new();
-            let mut steer = Some(steer_tx);
-            while let Some(ev) = stream.next().await {
-                let ev = ev.expect("stream event");
-                if matches!(ev, AgentEvent::TextDelta { .. })
-                    && let Some(tx) = steer.take()
-                {
-                    let _ = tx
-                        .send(SteerMessage {
-                            prompt: "Also write the word EXTRA on its own line.".into(),
-                            message_id: None,
-                        })
-                        .await;
-                    // Sender drops: the mailbox closes, so once every turn
-                    // settles the stream must end — stranding shows as the
-                    // 120s timeout.
+async fn mcp_injection_all_acp_harnesses_new_resume_and_fallback() {
+    for harness in [
+        AcpHarness::grok(),
+        AcpHarness::devin(),
+        AcpHarness::hermes(),
+        AcpHarness::antigravity(),
+    ] {
+        let harness = harness.with_executable(fixture_path());
+        for resume in [None, Some("mcp-loaded"), Some("load-fail")] {
+            let mut req = request("scenario:mcp");
+            req.model = None;
+            req.resume = resume.map(str::to_owned);
+            req.mcp = Some(zeron_proto::McpServer {
+                name: "zeron".into(),
+                command: "/path with spaces/zeron".into(),
+                args: vec!["mcp".into()],
+                env: [
+                    ("ZERON_CHAT_ID".into(), "origin-chat".into()),
+                    ("ZERON_IPC_PORT".into(), "27699".into()),
+                ]
+                .into(),
+            });
+            let (controls, _steer, _token) = controls();
+            let mut stream = harness.run(req, controls).await.unwrap();
+            let events = tokio::time::timeout(Duration::from_secs(10), async {
+                let mut events = Vec::new();
+                while let Some(event) = stream.next().await {
+                    let event = event.unwrap();
+                    let done = matches!(event, AgentEvent::Done { .. });
+                    events.push(event);
+                    if done {
+                        break;
+                    }
                 }
-                events.push(ev);
-            }
-            events
-        })
-        .await;
-        match outcome {
-            Err(_) => failures.push(format!("[{name}] STRANDED: stream still open after 120s")),
-            Ok(events) => {
-                let ds = dones(&events);
-                let auth_failure = ds.iter().any(|(s, e)| {
-                    *s == DoneStatus::Errored
-                        && e.as_deref().is_some_and(|e| {
-                            let e = e.to_lowercase();
-                            e.contains("auth") || e.contains("login") || e.contains("not installed")
-                        })
-                });
-                if auth_failure {
-                    println!("[{name}] SKIP — needs auth: {ds:?}");
-                } else if ds.is_empty() || ds.iter().any(|(s, _)| *s != DoneStatus::Completed) {
-                    failures.push(format!("[{name}] BAD DONES: {ds:?}"));
-                } else {
-                    let texts = events
-                        .iter()
-                        .filter(|e| matches!(e, AgentEvent::TextDelta { .. }))
-                        .count();
-                    println!(
-                        "[{name}] OK — {} turn(s) settled, {texts} text deltas",
-                        ds.len()
-                    );
-                }
-            }
+                events
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{:?} {resume:?} timed out", harness.id()));
+
+            assert!(
+                events.contains(&AgentEvent::TextDelta {
+                    text: "mcp configured".into()
+                }),
+                "{:?} {resume:?}: {events:?}",
+                harness.id()
+            );
         }
     }
-    assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Debug variant of the multi-harness sweep, claude only, printing every
-/// event with a timestamp — for diagnosing strands the sweep can only name.
-/// `cargo test -p zeron-harness --test acp -- --ignored --nocapture real_claude_debug`
 #[tokio::test]
-#[ignore = "debug harness; needs the claude CLI; costs one small prompt"]
-async fn real_claude_debug_steer_trace() {
-    let (controls, steer_tx, _token) = controls();
-    let h = AcpHarness::claude();
-    let mut req = request(
-        "Write the numbers 1 2 3 4 5, one per line, then stop. \
-         If another instruction arrives, follow it too.",
-    );
-    req.model = None;
-    req.reasoning = None;
-    req.cwd = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let started = std::time::Instant::now();
-    let stream = h.run(req, controls).await.expect("run starts");
-    let _ = tokio::time::timeout(Duration::from_secs(60), async move {
-        let mut stream = stream;
-        let mut steer = Some(steer_tx);
-        while let Some(ev) = stream.next().await {
-            let ev = ev.expect("stream event");
-            let t = started.elapsed();
-            match &ev {
-                AgentEvent::TextDelta { text } => {
-                    println!("{t:?} TEXT {:?}", &text[..text.len().min(40)])
-                }
-                other => println!("{t:?} {other:?}"),
-            }
-            if matches!(ev, AgentEvent::TextDelta { .. })
-                && let Some(tx) = steer.take()
-            {
-                println!("{:?} >>> sending steer", started.elapsed());
-                let _ = tx
-                    .send(SteerMessage {
-                        prompt: "Also write the word EXTRA on its own line.".into(),
-                        message_id: None,
-                    })
-                    .await;
-            }
-        }
-        println!("{:?} <<< stream ended", started.elapsed());
-    })
-    .await;
-    println!(
-        "{:?} === test done (timeout means strand)",
-        started.elapsed()
-    );
-}
-
-/// The injection cost frame must never settle a steered turn: the fixture
-/// stamps a mid-turn cost frame right after the injection (real adapter
-/// behavior, indistinguishable in shape from the terminal frame), holds the
-/// turn open past the 1s cost grace + 2s slack, then finishes normally.
-/// Exactly one Done; the post-injection text folds into the same turn.
-#[tokio::test]
-async fn injection_cost_frame_never_settles_a_steered_turn() {
-    let (controls, steer, _token) = controls();
-    let harness = AcpHarness::claude().with_executable(fixture_path());
-    let stream = harness
-        .run(request("scenario:steer-cost-noise"), controls)
-        .await
-        .expect("run starts");
-    let events = tokio::time::timeout(Duration::from_secs(15), async move {
-        let mut events = Vec::new();
-        let mut stream = stream;
-        let mut steer = Some(steer);
-        while let Some(ev) = stream.next().await {
-            let ev = ev.expect("stream event");
-            if matches!(ev, AgentEvent::TextDelta { ref text } if text == "first")
-                && let Some(tx) = steer.take()
-            {
-                tx.send(SteerMessage {
-                    prompt: "redirect please".into(),
-                    message_id: None,
-                })
+async fn all_acp_harnesses_use_project_scoped_session_command_updates() {
+    for h in [
+        AcpHarness::devin(),
+        AcpHarness::grok(),
+        AcpHarness::hermes(),
+        AcpHarness::antigravity(),
+    ] {
+        let h = h.with_executable(fixture_path());
+        for name in ["project-a", "project-b"] {
+            let cwd = tempfile::tempdir().unwrap();
+            std::fs::write(cwd.path().join(".command-fixture"), name).unwrap();
+            let commands = h
+                .commands_for(&cwd.path().canonicalize().unwrap())
                 .await
-                .expect("steer sent");
-            }
-            events.push(ev);
+                .unwrap();
+            assert_eq!(commands.len(), 1, "{:?}", h.id());
+            assert_eq!(commands[0].name, name, "{:?}", h.id());
         }
-        events
-    })
-    .await
-    .expect("run finished in time");
-
-    assert_eq!(
-        dones(&events),
-        vec![(DoneStatus::Completed, None)],
-        "a premature cost-frame settle would double-Done: {events:?}"
-    );
-    // The post-injection text arrives BEFORE the single Done — a false
-    // settle would flip that order.
-    let tail = events
-        .iter()
-        .position(|e| matches!(e, AgentEvent::TextDelta { text } if text == "steered tail"))
-        .expect("steered tail must fold into the live turn: {events:?}");
-    let done = events
-        .iter()
-        .position(|e| matches!(e, AgentEvent::Done { .. }))
-        .expect("done asserted above");
-    assert!(tail < done, "{events:?}");
+    }
 }
 
 #[tokio::test]
-async fn autonomous_turn_ended_extension_settles_between_prompts() {
-    // A background-task wake makes the agent stream a turn no prompt started;
-    // its SDK-side turn-end has no `session/prompt` to settle, so the adapter
-    // forwards the `_session/turn_ended` extension instead — which must map
-    // to a completed Done exactly once, only for this session, and only
-    // between prompts (the engine's quiesce watchdog then stays a backstop,
-    // not the settle path).
-    let (controls, _steer, _token) = controls();
-    let events = run_to_end(&harness(), request("scenario:autonomous-end"), controls).await;
-
-    let d = dones(&events);
-    assert_eq!(
-        d.len(),
-        2,
-        "prompt turn + autonomous turn, no third: {events:?}"
-    );
-    assert!(
-        d.iter()
-            .all(|(s, e)| *s == DoneStatus::Completed && e.is_none()),
-        "{events:?}"
-    );
-
-    // The self-continued output sits BETWEEN the two Dones.
-    let first_done = events
-        .iter()
-        .position(|e| matches!(e, AgentEvent::Done { .. }))
-        .unwrap();
-    let last_done = events
-        .iter()
-        .rposition(|e| matches!(e, AgentEvent::Done { .. }))
-        .unwrap();
-    let background = events
-        .iter()
-        .position(|e| matches!(e, AgentEvent::TextDelta { text } if text == "background finished"))
-        .expect("self-continued output surfaces: {events:?}");
-    assert!(
-        first_done < background && background < last_done,
-        "{events:?}"
-    );
+async fn shared_acp_skills_require_explicit_native_command_classification() {
+    use zeron_proto::invocation::{Invocation, harness_prompt};
+    for h in [
+        AcpHarness::devin(),
+        AcpHarness::grok(),
+        AcpHarness::hermes(),
+        AcpHarness::antigravity(),
+    ] {
+        let h = h.with_executable(fixture_path());
+        let cwd = tempfile::tempdir().unwrap();
+        let skill_dir = cwd.path().join(".agents/skills/zeron-fixture-review");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(skill_dir.join("SKILL.md"), "---\nname: zeron-fixture-review\ndescription: Review changes\n---\nReview the changes.").unwrap();
+        let command_name = "zeron-fixture-review";
+        std::fs::write(cwd.path().join(".command-fixture"), command_name).unwrap();
+        let skills = h
+            .skills(&cwd.path().canonicalize().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let skill = skills
+            .into_iter()
+            .find(|s| s.name == "zeron-fixture-review")
+            .unwrap();
+        assert!(skill.command.is_none());
+        let invocation = Invocation::Skill {
+            name: skill.name,
+            path: skill.path,
+            command: skill.command,
+        };
+        assert_eq!(
+            harness_prompt(&format!("{} inspect tests", invocation.link()), h.id()),
+            format!("Use the skill {} inspect tests", invocation.prompt_text())
+        );
+    }
 }

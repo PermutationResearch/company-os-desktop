@@ -33,7 +33,7 @@ pub use agent_adaptation::{
     ProposeCompanyAgentChangeParams,
 };
 pub use agent_builder::*;
-pub use client::{RpcClient, connect_ws, connect_ws_with_token};
+pub use client::{RpcClient, RpcSubscription, connect_ws, connect_ws_with_token};
 pub use desktop_control::*;
 // Both modules are still skeletons (wave 1); the globs are kept so the
 // device/telemetry units land their types without touching this file again.
@@ -41,8 +41,8 @@ pub use desktop_control::*;
 pub use device::*;
 pub use device_room::{
     DeviceFrameHeader, DeviceLink, HostRelay, HostRelayConfig, LinkCache, LinkCacheConfig,
-    NudgeHandler, StaticToken, TokenSource, decode_device_frame, device_room_ws_url,
-    encode_device_frame,
+    NudgeHandler, PeerLiveness, PeerLivenessProbe, StaticToken, TokenError, TokenSource,
+    decode_device_frame, device_room_ws_url, encode_device_frame,
 };
 pub use server::{serve_connection, serve_ws_listener, serve_ws_listener_with_token};
 #[allow(unused_imports)]
@@ -129,15 +129,11 @@ pub mod methods {
     pub const OBTAIN_COMPANY_CHAT: &str = "ObtainCompanyChat";
     /// Stream sanitized activity rows; raw inputs and reasoning never cross.
     pub const WATCH_COMPANY_ACTIVITY: &str = "WatchCompanyActivity";
-    /// Read one Company OS workspace file through the authenticated broker.
-    pub const READ_WORKSPACE_FILE: &str = "ReadWorkspaceFile";
     /// List one bounded directory beneath the server-configured company
     /// workspace root. The renderer can never select an absolute host path.
     pub const LIST_WORKSPACE_FILES: &str = "ListWorkspaceFiles";
     /// Read one bounded, digest-verified Company OS evidence artifact.
     pub const READ_COMPANY_EVIDENCE: &str = "ReadCompanyEvidence";
-    /// Write a workspace file through Company OS authority and return a receipt.
-    pub const WRITE_WORKSPACE_FILE: &str = "WriteWorkspaceFile";
     /// Accept an advisory follow-up through Company OS' task/action route.
     pub const ACCEPT_COMPANY_FOLLOW_UP: &str = "AcceptCompanyFollowUp";
     /// Accept or dismiss one Pulse opportunity through canonical Company OS
@@ -231,13 +227,20 @@ pub mod methods {
     pub const DELETE_COMPANY_AGENT: &str = "DeleteCompanyAgent";
     /// Read the bounded native memory watchdog projection.
     pub const READ_MEMORY_HEALTH: &str = "ReadMemoryHealth";
+    pub const WATCH_PREVIEWS: &str = "WatchPreviews";
     pub const LIST_HARNESSES: &str = "ListHarnesses";
-    /// Flip a harness's enablement on the target device (Settings → Agents);
+    pub const CANCEL_INSTALL: &str = "CancelInstall";
+    pub const INSTALL_HARNESS: &str = "InstallHarness";
+    /// Flip a harness's enablement on the target device (Settings → Providers);
     /// replies with the device's fresh `ListHarnesses` catalog.
+    pub const GET_TITLE_SETTINGS: &str = "GetTitleSettings";
+    pub const SET_TITLE_SETTINGS: &str = "SetTitleSettings";
     pub const SET_HARNESS_ENABLED: &str = "SetHarnessEnabled";
     pub const LIST_MODELS: &str = "ListModels";
+    pub const LIST_SKILLS: &str = "ListSkills";
     pub const LIST_COMMANDS: &str = "ListCommands";
     pub const QUEUE_COMMAND: &str = "QueueCommand";
+    pub const TAKE_PROJECT_ACTION_SETUP: &str = "TakeProjectActionSetup";
     /// Pending chat messages issued by this desktop. These are the editable
     /// composer queue, distinct from a harness's slash-command catalog.
     pub const LIST_PENDING_CHAT_COMMANDS: &str = "ListPendingChatCommands";
@@ -245,14 +248,44 @@ pub mod methods {
     pub const CANCEL_PENDING_CHAT_COMMAND: &str = "CancelPendingChatCommand";
     /// Replace this desktop's pending message rows in one authoritative order.
     pub const REORDER_PENDING_CHAT_COMMANDS: &str = "ReorderPendingChatCommands";
-    /// Peer delivery fallback for commands whose synchronized rows cannot
-    /// reach the remote host through the edge.
+    /// Peer-to-peer delivery fallback: the SENDER's engine forwards a queued
+    /// command entry (client-minted id and all) straight over the device-room
+    /// link when its chat2 rows can't reach the edge but the host's peer link
+    /// is alive. The host claims the id in its processed ledger before
+    /// executing, so the doc row arriving later dedupes to a no-op —
+    /// exactly-once by construction. Params `{chatId, entry}`.
     pub const RELAY_COMMAND: &str = "RelayCommand";
-    /// Retry a failed or interrupted queued send. The engine mints a fresh
-    /// command attempt only when the original message never landed.
-    /// Params `{chatId}`; IPC-only.
+    /// User-driven delivery retry for a chat with unadopted queued sends:
+    /// fresh chat2 socket, host nudge, drain pass, and a new delivery escort
+    /// per pending command. Params `{chatId}`; IPC-only.
     pub const RETRY_DELIVERY: &str = "RetryDelivery";
+    pub const FORK_SIDE_CHAT: &str = "ForkSideChat";
     pub const WATCH_DOC_MESSAGES: &str = "WatchDocMessages";
+    /// Explicit user navigation, `{chatId}`. Prioritizes this device's sync
+    /// connection; automatic subscriptions and retries must not call it.
+    pub const FOCUS_CHAT: &str = "FocusChat";
+    /// Messages typed while the agent was busy, held on the chat doc so every
+    /// device sees the same queue. `{ chatId }` → `{ items: QueuedMessage[] }`.
+    pub const WATCH_QUEUE: &str = "WatchQueue";
+    /// Append to the queue. `{ chatId, text, attachments?, holdForTurnEnd? }` → `{ id }`.
+    pub const QUEUE_MESSAGE: &str = "QueueMessage";
+    /// Retype a queued message; empty text deletes it.
+    /// `{ chatId, id, text }` → `{ changed }`.
+    pub const UPDATE_QUEUED_MESSAGE: &str = "UpdateQueuedMessage";
+    /// Acquire a host-authoritative edit lease for one queued row.
+    pub const BEGIN_QUEUED_MESSAGE_EDIT: &str = "BeginQueuedMessageEdit";
+    /// Renew an acquired queue edit lease.
+    pub const RENEW_QUEUED_MESSAGE_EDIT: &str = "RenewQueuedMessageEdit";
+    /// Commit, cancel, discard, or explicitly release an acquired edit.
+    pub const FINISH_QUEUED_MESSAGE_EDIT: &str = "FinishQueuedMessageEdit";
+    /// Reorder. `{ chatId, id, toIndex }` → `{ changed }`.
+    pub const MOVE_QUEUED_MESSAGE: &str = "MoveQueuedMessage";
+    pub const REMOVE_QUEUED_MESSAGE: &str = "RemoveQueuedMessage";
+    /// Interrupt whatever is running and send this one. `{ chatId, id }` → `{ sent }`.
+    pub const SEND_QUEUED_MESSAGE_NOW: &str = "SendQueuedMessageNow";
+    /// Steer this row into the live turn without interrupting it.
+    /// `{ chatId, id }` → `{ sent }`.
+    pub const STEER_QUEUED_MESSAGE_NOW: &str = "SteerQueuedMessageNow";
     /// Nudge every open room client to verify liveness NOW (window focus,
     /// app foregrounded). No params; IPC-only. Each room ignores the hint
     /// unless it has been broadcast-quiet ≥30s, so this is cheap to spam.
@@ -262,7 +295,16 @@ pub mod methods {
     /// counters for the workspace room and every open chat doc. No params;
     /// IPC-only.
     pub const SYNC_STATUS: &str = "SyncStatus";
+    /// Pushed edge-connectivity posture (`zeron_proto::Connectivity`):
+    /// current value first, then every change — the connection pill /
+    /// composer-honesty / queued-badge feed. No params; IPC-only.
+    pub const WATCH_CONNECTIVITY: &str = "WatchConnectivity";
+    /// In-flight queued-attachment transfers (`zeron_proto::TransferProgress`
+    /// list): current set first, then a fresh snapshot per landed chunk —
+    /// the sending thumbnail's percent-ring feed. No params; IPC-only.
+    pub const WATCH_TRANSFERS: &str = "WatchTransfers";
     pub const WATCH_CHATS: &str = "WatchChats";
+    pub const WATCH_SIDEBAR_PREFERENCES: &str = "WatchSidebarPreferences";
     pub const WATCH_DEVICES: &str = "WatchDevices";
     pub const WATCH_SESSIONS: &str = "WatchSessions";
     /// Spaces registry (device+folder pairs) from the workspace doc.
@@ -304,14 +346,33 @@ pub mod methods {
     pub const LIST_BRANCHES: &str = "ListBranches";
     pub const LIST_REFS: &str = "ListRefs";
     pub const LIST_GIT_HISTORY: &str = "ListGitHistory";
+    /// Fuzzy commit-subject / SHA search over the complete public history.
+    pub const SEARCH_GIT_HISTORY: &str = "SearchGitHistory";
+    /// Resolve hosted profile images for a page of Git commit authors.
+    pub const RESOLVE_GIT_AVATARS: &str = "ResolveGitAvatars";
     /// Update remote-tracking refs without changing HEAD, the index, or files.
     pub const FETCH_ALL: &str = "FetchAll";
     pub const SWITCH_REF: &str = "SwitchRef";
     pub const LIST_FOLDERS: &str = "ListFolders";
+    /// The device's browse roots: home plus mounted drives/volumes.
+    pub const LIST_DRIVES: &str = "ListDrives";
     /// Fuzzy relative-path search rooted in a known chat or space checkout.
     pub const SEARCH_FILES: &str = "SearchFiles";
+    // Device-local workspace filesystem operations. All are relay-forwardable;
+    // WatchWorkspaceFiles is the only streaming method in this group.
+    pub const LIST_WORKSPACE_DIRECTORY: &str = "ListWorkspaceDirectory";
+    pub const SEARCH_WORKSPACE_FILES: &str = "SearchWorkspaceFiles";
+    pub const READ_WORKSPACE_IMAGE: &str = "ReadWorkspaceImage";
+    pub const READ_WORKSPACE_FILE: &str = "ReadWorkspaceFile";
+    pub const WRITE_WORKSPACE_FILE: &str = "WriteWorkspaceFile";
+    pub const WATCH_WORKSPACE_FILES: &str = "WatchWorkspaceFiles";
     pub const CREATE_WORKTREE: &str = "CreateWorktree";
     pub const DELETE_WORKTREE: &str = "DeleteWorktree";
+    // Project Actions are private state on the device that owns the project.
+    pub const LIST_PROJECT_ACTIONS: &str = "ListProjectActions";
+    pub const UPSERT_PROJECT_ACTION: &str = "UpsertProjectAction";
+    pub const DELETE_PROJECT_ACTION: &str = "DeleteProjectAction";
+    pub const RUN_PROJECT_ACTION: &str = "RunProjectAction";
     // Terminals (ControlRpc, relay-forwardable; SubscribeTerminal streams).
     pub const OPEN_TERMINAL: &str = "OpenTerminal";
     pub const SUBSCRIBE_TERMINAL: &str = "SubscribeTerminal";
@@ -321,7 +382,13 @@ pub mod methods {
     /// Checkout-diff stream for the target device's chats (DataRpc,
     /// relay-forwardable — diffs are produced where the checkout lives).
     pub const WATCH_CHECKOUT_DIFFS: &str = "WatchCheckoutDiffs";
+    pub const WATCH_WORKSPACE_GIT_STATUS: &str = "WatchWorkspaceGitStatus";
+    /// Current pull request for one checkout, resolved on the checkout's host device.
+    pub const WATCH_CHECKOUT_CHANGE_REQUEST: &str = "WatchCheckoutChangeRequest";
     pub const GET_CHECKOUT_DIFF: &str = "GetCheckoutDiff";
+    /// Permanently restore one chat-owned checkout to its current HEAD and
+    /// remove only its untracked, non-ignored paths.
+    pub const DISCARD_WORKING_TREE: &str = "DiscardWorkingTree";
     pub const GET_CHECKOUT_FILE_DIFF_TEXT: &str = "GetCheckoutFileDiffText";
     // Agent accounts (ControlRpc, relay-forwardable — CLI logins are per-device).
     pub const LIST_AGENT_ACCOUNTS: &str = "ListAgentAccounts";
@@ -365,6 +432,14 @@ pub mod methods {
     pub const TEST_HARNESS_ADAPTER: &str = "TestHarnessAdapter";
     pub const GET_INSTALL_INFO: &str = "GetInstallInfo";
     pub const GET_STARTUP_TIMINGS: &str = "GetStartupTimings";
+    /// Device-local agent CLI update lifecycle. The stream emits the complete
+    /// ordered status list initially and after every transition.
+    pub const WATCH_HARNESS_UPDATES: &str = "WatchHarnessUpdates";
+    pub const CHECK_HARNESS_UPDATES: &str = "CheckHarnessUpdates";
+    pub const APPLY_HARNESS_UPDATE: &str = "ApplyHarnessUpdate";
+    pub const CANCEL_HARNESS_UPDATE: &str = "CancelHarnessUpdate";
+    pub const DISMISS_HARNESS_UPDATE: &str = "DismissHarnessUpdate";
+    pub const SET_HARNESS_UPDATE_POLICY: &str = "SetHarnessUpdatePolicy";
 }
 
 /// Minimal identity for the company bound by the host, never a client-selected tenant.
@@ -571,6 +646,7 @@ pub fn memory_client(service: Arc<dyn RpcService>) -> RpcClient {
 mod tests {
     use super::*;
     use futures::StreamExt;
+    use std::sync::Mutex;
 
     struct TestService;
 
@@ -687,6 +763,52 @@ mod tests {
         assert_eq!(methods::READ_COMPANY_EVIDENCE, "ReadCompanyEvidence");
     }
 
+    struct CancelAwareService {
+        dropped: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            if let Some(dropped) = self.0.take() {
+                let _ = dropped.send(());
+            }
+        }
+    }
+
+    #[async_trait]
+    impl RpcService for CancelAwareService {
+        async fn handle(
+            &self,
+            method: &str,
+            _params: serde_json::Value,
+        ) -> Result<RpcReply, RpcError> {
+            if !matches!(
+                method,
+                methods::WATCH_CHECKOUT_CHANGE_REQUEST | methods::WATCH_HARNESS_UPDATES | "Silent"
+            ) {
+                return Err(RpcError::UnknownMethod(method.into()));
+            }
+            let guard = DropSignal(self.dropped.lock().unwrap().take());
+            let stream = futures::stream::unfold(guard, |guard| async move {
+                let item = std::future::pending::<Option<(serde_json::Value, DropSignal)>>().await;
+                drop(guard);
+                item
+            });
+            if method == methods::WATCH_HARNESS_UPDATES {
+                // Update watches send an initial status snapshot, then may stay
+                // quiet indefinitely. Legacy peers do not send a readiness frame.
+                return Ok(RpcReply::Stream(
+                    futures::stream::once(async { serde_json::json!([]) })
+                        .chain(stream)
+                        .boxed(),
+                ));
+            }
+            Ok(RpcReply::Stream(stream.boxed()))
+        }
+    }
+
     #[async_trait]
     impl RpcService for TestService {
         async fn handle(
@@ -741,6 +863,109 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, RpcError::Failed(m) if m == "boom"));
+    }
+
+    #[tokio::test]
+    async fn checked_stream_acknowledges_support_and_preserves_unknown_method() {
+        let client = memory_client(Arc::new(TestService));
+
+        let mut items = client
+            .subscribe_checked("Count", serde_json::json!({"n": 1}))
+            .await
+            .unwrap();
+        assert_eq!(items.recv().await, Some(serde_json::json!(0)));
+        assert_eq!(items.recv().await, None);
+
+        let error = match client
+            .subscribe_checked("FutureStream", serde_json::Value::Null)
+            .await
+        {
+            Ok(_) => panic!("old service must reject unknown stream"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, RpcError::UnknownMethod(method) if method == "FutureStream"));
+    }
+
+    #[tokio::test]
+    async fn dropping_checked_subscription_cancels_pending_server_stream() {
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let client = memory_client(Arc::new(CancelAwareService {
+            dropped: Mutex::new(Some(dropped_tx)),
+        }));
+        let stream = client
+            .subscribe_checked(
+                methods::WATCH_CHECKOUT_CHANGE_REQUEST,
+                serde_json::Value::Null,
+            )
+            .await
+            .unwrap();
+
+        drop(stream);
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), dropped_rx)
+            .await
+            .expect("server stream cancelled")
+            .expect("drop signal");
+    }
+
+    #[tokio::test]
+    async fn scoped_subscription_returns_before_first_item_and_cancels_silence() {
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let service = Arc::new(CancelAwareService {
+            dropped: Mutex::new(Some(dropped_tx)),
+        });
+        let client = memory_client(service.clone());
+        let stream = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.subscribe_scoped("Silent", serde_json::Value::Null),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        while service.dropped.lock().unwrap().is_some() {
+            tokio::task::yield_now().await;
+        }
+        drop(stream);
+        tokio::time::timeout(std::time::Duration::from_secs(1), dropped_rx)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_one_device_update_watch_preserves_the_other() {
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let (second_tx, mut second_rx) = tokio::sync::oneshot::channel();
+        let first = memory_client(Arc::new(CancelAwareService {
+            dropped: Mutex::new(Some(first_tx)),
+        }));
+        let second = memory_client(Arc::new(CancelAwareService {
+            dropped: Mutex::new(Some(second_tx)),
+        }));
+        let first_watch = first
+            .subscribe_checked(methods::WATCH_HARNESS_UPDATES, serde_json::Value::Null)
+            .await
+            .unwrap();
+        let second_watch = second
+            .subscribe_checked(methods::WATCH_HARNESS_UPDATES, serde_json::Value::Null)
+            .await
+            .unwrap();
+
+        drop(first_watch);
+        tokio::time::timeout(std::time::Duration::from_secs(1), first_rx)
+            .await
+            .expect("first device's quiet stream cancelled")
+            .expect("first drop signal");
+        assert!(matches!(
+            second_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        drop(second_watch);
+        tokio::time::timeout(std::time::Duration::from_secs(1), second_rx)
+            .await
+            .expect("second device's quiet stream cancelled")
+            .expect("second drop signal");
     }
 
     #[tokio::test]

@@ -943,9 +943,8 @@ impl CompanySurfacesClient {
             Some(value) => Some(parse_company_chat_thread_id(value)?),
             None => None,
         };
-        let active_model = self
-            .get("models/active")
-            .await?
+        let active = self.get("models/active").await?;
+        let active_model = active
             .get("active_model")
             .and_then(Value::as_str)
             .map(str::trim)

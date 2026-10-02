@@ -37,7 +37,7 @@ fn relaunch_installed_desktop(cx: &mut Context<CompanyHomePage>) -> bool {
     let zeron_update::InstallKind::MacApp { bundle } = zeron_update::detect_install() else {
         return false;
     };
-    zeron_update::relaunch_app_after_exit(&bundle);
+    zeron_update::relaunch_after_exit(std::path::Path::new("/usr/bin/open"), &bundle);
     cx.quit();
     true
 }

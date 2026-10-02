@@ -500,8 +500,10 @@ mod tests {
     }
 
     #[test]
-    fn curl_installer_delegates_service_install_to_the_verified_binary() {
-        let installer = include_str!("../../../edge/src/install.sh");
+    fn curl_installer_always_starts_the_local_capable_service() {
+        // Git for Windows can check out this source fixture with CRLF. These
+        // assertions cover the installer directives, not checkout line endings.
+        let installer = include_str!("../../../edge/src/install.sh").replace("\r\n", "\n");
         assert!(!installer.contains("session.json"));
         assert!(installer.contains("daemon install --if-changed"));
         assert!(installer.contains("daemon install"));
