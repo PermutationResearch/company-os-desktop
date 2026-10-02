@@ -534,6 +534,7 @@ impl CompanyHomePage {
         let theme = Theme::of(cx).clone();
         let task_id = task.task_id.clone();
         let key_task_id = task_id.clone();
+        let latest_run_id = self.latest_run_by_task.get(&task_id).cloned();
         let owner = task.assigned_agent.as_deref().unwrap_or("Unassigned");
         let due = task
             .due_at
@@ -611,6 +612,38 @@ impl CompanyHomePage {
                     .text_color(theme.text_muted)
                     .child("›"),
             )
+            .when_some(latest_run_id, |row, run_id| {
+                let key_run_id = run_id.clone();
+                row.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "company-task-open-run-{}",
+                            task.task_id
+                        )))
+                        .role(gpui::Role::Button)
+                        .aria_label("Open latest recorded run")
+                        .tab_index(0)
+                        .px(px(9.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .text_size(px(11.0))
+                        .text_color(theme.accent)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.element_active))
+                        .focus_visible(|style| style.bg(theme.element_active))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(CompanyHomeEvent::OpenRun(run_id.clone()));
+                        }))
+                        .on_key_down(cx.listener(move |_, event: &gpui::KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                                cx.stop_propagation();
+                                cx.emit(CompanyHomeEvent::OpenRun(key_run_id.clone()));
+                            }
+                        }))
+                        .child("Open latest run →"),
+                )
+            })
             .into_any_element()
     }
 
