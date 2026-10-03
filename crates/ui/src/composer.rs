@@ -5804,6 +5804,11 @@ impl Composer {
                 let target = this
                     .update(cx, |composer, cx| {
                         let state = composer.state.read(cx);
+                        // An unsaved side chat does not exist on the engine
+                        // until its first send creates it; it has no queue.
+                        if state.side_chat_unsaved() {
+                            return None;
+                        }
                         Some((state.engine()?.clone(), state.selected_chat.clone()?))
                     })
                     .ok()
@@ -9429,6 +9434,13 @@ impl Composer {
                     .role(gpui::Role::Button)
                     .aria_label("Send request")
                     .tab_index(0)
+                    .size(px(28.0))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(theme.text)
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .when(blocked, |el| el.opacity(0.35))
                     .when(!blocked, |el| {
                         el.cursor_pointer()
@@ -11303,8 +11315,16 @@ mod tests {
         });
         // If Enter had dispatched an interrupt, the spawned call would have
         // written its frame into the channel by the time the executor parks.
+        // The only legitimate traffic is the read-only queue poll.
         cx.run_until_parked();
-        assert!(server_in.try_recv().is_err());
+        while let Ok(frame) = server_in.try_recv() {
+            let frame: zeron_rpc::ClientFrame = serde_json::from_str(&frame).unwrap();
+            assert_eq!(
+                frame.method.as_deref(),
+                Some(methods::LIST_PENDING_CHAT_COMMANDS),
+                "Enter on an empty composer must not dispatch {frame:?}"
+            );
+        }
     }
 
     #[gpui::test]
