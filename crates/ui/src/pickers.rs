@@ -1095,20 +1095,27 @@ impl Pickers {
             })
     }
 
-    /// Send admission needs a host-confirmed catalog, not the local preview
-    /// shown while model discovery is in flight or after its RPC fails.
-    pub fn run_selection_ready(&self, cx: &App) -> bool {
+    /// Send admission hint for the composer. It blocks only on evidence: a
+    /// loaded host catalog that does not offer the effective harness, or a
+    /// host-confirmed model catalog whose selected model is not selectable.
+    /// While catalogs load, or with no engine, sends proceed and the engine's
+    /// `HarnessRegistry::resolve_for_run` is the authority. Local preview rows
+    /// can never become the selection (they are not pickable until confirmed).
+    pub fn run_selection_blocked(&self, cx: &App) -> bool {
         let Some(harness) = self.effective_harness(cx) else {
             return false;
         };
-        self.harnesses.ready().is_some_and(|list| {
-            offered_harnesses(list)
-                .iter()
-                .any(|descriptor| descriptor.id == harness)
-        }) && self.confirmed_models.contains(&harness)
+        if self
+            .harnesses
+            .ready()
+            .is_some_and(|list| !self.offered(list).iter().any(|d| d.id == harness))
+        {
+            return true;
+        }
+        self.confirmed_models.contains(&harness)
             && self
                 .selected_model(cx)
-                .is_some_and(|model| model.readiness.selectable())
+                .is_some_and(|model| !model.readiness.selectable())
     }
 
     /// The explicit (non-default) option picks: the chat's persisted

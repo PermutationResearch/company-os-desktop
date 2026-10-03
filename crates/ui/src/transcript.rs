@@ -1760,8 +1760,9 @@ pub fn rows_for_entry(
                             version: message.len() as u64,
                             turn_start: false,
                             kind: RowKind::ErrorChip {
-                                // Harness-generated; the chip is one line.
-                                message: single_line(message).into(),
+                                // Harness-generated; the chip is one line and
+                                // leads with a governed broker's own cause.
+                                message: actionable_error_message(message).into(),
                             },
                             entry_id: entry_id.clone(),
                             timestamp: None,
@@ -12396,7 +12397,8 @@ mod tests {
             tool_chip_content(&call),
             ("Subagent", "Explore · audit migrations".into())
         );
-        assert_eq!(tool_icon_path(&call), crate::icons::USERS_GROUP);
+        // Agent calls share the bot glyph (v0.2.99 `tool_icon_path`).
+        assert_eq!(tool_icon_path(&call), crate::icons::BOT);
         // The doc strips the brief, so the expanded block is the labels alone.
         let Some(ToolDetail::Output { lines, .. }) = call_block(&call) else {
             panic!("expected an invocation block");

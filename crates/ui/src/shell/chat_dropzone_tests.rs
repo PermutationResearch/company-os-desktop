@@ -114,6 +114,9 @@ fn setup_with_shell(
                 state.selected_chat = Some("parent".into());
             });
             shell.active_chat = "parent".into();
+            // The shell boots on Company Home; the chat dropzone lives on the
+            // session route that `open_chat` would normally select.
+            shell.route = Route::Chat;
             shell.splash = SplashPhase::Gone;
             shell.reduced_motion = true;
             shell

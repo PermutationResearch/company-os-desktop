@@ -5804,6 +5804,11 @@ impl Composer {
                 let target = this
                     .update(cx, |composer, cx| {
                         let state = composer.state.read(cx);
+                        // An unsaved side chat does not exist on the engine
+                        // until its first send creates it; it has no queue.
+                        if state.side_chat_unsaved() {
+                            return None;
+                        }
                         Some((state.engine()?.clone(), state.selected_chat.clone()?))
                     })
                     .ok()
@@ -7747,15 +7752,16 @@ impl Composer {
         if state.review_comment_flush_pending(&self.current_key) {
             return true;
         }
-        // Run admission needs a host-confirmed harness and model, never the
-        // local preview painted while discovery is in flight or after it
-        // failed. The engine repeats the harness gate before any run starts.
+        // A loaded catalog that rules the selection out blocks the send;
+        // offline and still-loading states must not (the engine repeats the
+        // harness gate before any run starts and reports real failures).
         let pickers = self.pickers.read(cx);
         if state.selected_chat.is_some() {
-            return !pickers.run_selection_ready(cx);
+            return pickers.run_selection_blocked(cx);
         }
-        // New-chat canvas: also needs a runnable agent in the loaded catalog.
-        pickers.no_agents_available() || !pickers.run_selection_ready(cx)
+        // New-chat canvas: needs a runnable agent. The no-agents check only
+        // fires once the catalog is loaded.
+        pickers.no_agents_available() || pickers.run_selection_blocked(cx)
     }
 
     fn button_mode(&self, cx: &App) -> SendButtonMode {
@@ -9428,6 +9434,13 @@ impl Composer {
                     .role(gpui::Role::Button)
                     .aria_label("Send request")
                     .tab_index(0)
+                    .size(px(28.0))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(theme.text)
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .when(blocked, |el| el.opacity(0.35))
                     .when(!blocked, |el| {
                         el.cursor_pointer()
@@ -11279,7 +11292,12 @@ mod tests {
     #[gpui::test]
     fn enter_on_empty_composer_during_a_live_run_never_interrupts(cx: &mut gpui::TestAppContext) {
         // RpcClient::new spawns its reader on tokio — give the test a reactor.
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        // Current-thread, so RPC activity stays on the deterministic test
+        // scheduler's thread.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let _guard = runtime.enter();
         // The client's write end: any RPC Enter dispatches lands here.
         let (out, mut server_in) = tokio::sync::mpsc::channel::<String>(16);
@@ -11302,8 +11320,16 @@ mod tests {
         });
         // If Enter had dispatched an interrupt, the spawned call would have
         // written its frame into the channel by the time the executor parks.
+        // The only legitimate traffic is the read-only queue poll.
         cx.run_until_parked();
-        assert!(server_in.try_recv().is_err());
+        while let Ok(frame) = server_in.try_recv() {
+            let frame: zeron_rpc::ClientFrame = serde_json::from_str(&frame).unwrap();
+            assert_eq!(
+                frame.method.as_deref(),
+                Some(methods::LIST_PENDING_CHAT_COMMANDS),
+                "Enter on an empty composer must not dispatch {frame:?}"
+            );
+        }
     }
 
     #[gpui::test]

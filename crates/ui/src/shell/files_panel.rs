@@ -483,6 +483,9 @@ mod tests {
                     "the new-session canvas has no explorer"
                 );
                 shell.active_chat = "first".into();
+                // The shell boots on Company Home; a session pane lives on
+                // the chat route, which `open_chat` would normally select.
+                shell.route = Route::Chat;
                 shell.add_files_surface(window, cx);
                 let explorer = shell.files["first"].entity_id();
                 assert!(shell.files_panel_open(cx));
@@ -544,6 +547,7 @@ mod tests {
         window
             .update(cx, |shell, window, cx| {
                 shell.active_chat = "chat".into();
+                shell.route = Route::Chat;
                 // Widths settle immediately so the assertions see end states.
                 shell.reduced_motion = true;
                 // A fresh pane toggle lands on the surface host alone.
