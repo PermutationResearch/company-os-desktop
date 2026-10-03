@@ -501,8 +501,10 @@ pub(crate) fn crash_message(
 ) -> String {
     if status.is_none() {
         return match stderr.snapshot() {
+            // Stderr can carry credentials; redact on every path.
             Some(tail) => format!(
-                "{name} session ended unexpectedly while its process was still running: {tail}"
+                "{name} session ended unexpectedly while its process was still running: {}",
+                redact_secrets(&tail)
             ),
             None => {
                 format!("{name} session ended unexpectedly while its process was still running")
