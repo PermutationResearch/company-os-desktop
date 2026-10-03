@@ -11,7 +11,7 @@
 //! in free functions with unit tests; RPC results land in [`Loadable`] slots
 //! rendered as skeletons / inline errors with Retry.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use chrono::Utc;
@@ -457,6 +457,8 @@ pub struct Pickers {
     model_rail: ModelRail,
     harnesses: Loadable<Vec<HarnessDescriptor>>,
     models: HashMap<HarnessId, Loadable<Vec<Model>>>,
+    /// Preview rows are display-only until the target host confirms them.
+    confirmed_models: HashSet<HarnessId>,
     refs: Loadable<Vec<RepoRef>>,
     /// Space id the `refs` slot belongs to (invalidated on space change).
     refs_space: Option<String>,
@@ -550,6 +552,7 @@ impl Pickers {
                 // a space switch may land on another device, so refetch.
                 this.harnesses = Loadable::Idle;
                 this.models.clear();
+                this.confirmed_models.clear();
             }
             cx.notify();
         });
@@ -616,6 +619,7 @@ impl Pickers {
             model_rail: ModelRail::default(),
             harnesses: Loadable::Idle,
             models: HashMap::new(),
+            confirmed_models: HashSet::new(),
             refs: Loadable::Idle,
             refs_space: None,
             active: 0,
@@ -807,6 +811,22 @@ impl Pickers {
         }
     }
 
+    /// Send admission needs a host-confirmed catalog, not the local preview
+    /// shown while model discovery is in flight or after its RPC fails.
+    pub fn run_selection_ready(&self, cx: &App) -> bool {
+        let Some(harness) = self.effective_harness(cx) else {
+            return false;
+        };
+        self.harnesses.ready().is_some_and(|list| {
+            offered_harnesses(list)
+                .iter()
+                .any(|descriptor| descriptor.id == harness)
+        }) && self.confirmed_models.contains(&harness)
+            && self
+                .selected_model(cx)
+                .is_some_and(|model| model.readiness.selectable())
+    }
+
     /// The explicit (non-default) option picks: the chat's persisted
     /// selections for existing chats, the draft's for the new-chat canvas.
     fn explicit_options(&self, cx: &App) -> serde_json::Map<String, serde_json::Value> {
@@ -973,13 +993,9 @@ impl Pickers {
             PickerKind::Branch | PickerKind::Checkout => self.ensure_refs(true, cx),
             PickerKind::HarnessModel | PickerKind::Traits => {
                 // Force: the enabled set moves under us (Settings → Agents,
-                // possibly from another viewer) — every open revalidates,
-                // keeping current rows visible until the fresh catalog lands.
+                // possibly from another viewer). Wait for the host catalog
+                // before loading models for its available harnesses.
                 self.ensure_harnesses(true, cx);
-                if let Some(harness) = self.effective_harness(cx) {
-                    self.ensure_models(harness, true, cx);
-                }
-                self.prefetch_models(cx);
             }
             // Projects and devices are already synced state — nothing to load.
             PickerKind::Space | PickerKind::Device => {}
@@ -996,8 +1012,8 @@ impl Pickers {
         // resets to Idle. FORCED refreshes (a Settings → Agents toggle, a
         // picker open) reload through Ready/Error too — the enabled set just
         // changed under the cache, which otherwise served the boot-time
-        // catalog until restart (user report). Stale-while-revalidate: loaded
-        // rows stay on screen while the fresh catalog lands.
+        // catalog until restart (user report). While refreshing, no stale
+        // descriptor can be offered or sent as though it were still enabled.
         let reload = match self.harnesses {
             Loadable::Idle => true,
             Loadable::Loading => false,
@@ -1010,9 +1026,11 @@ impl Pickers {
             return;
         };
         let target = self.space_target(cx);
-        if !matches!(self.harnesses, Loadable::Ready(_)) {
-            self.harnesses = Loadable::Loading;
+        if force {
+            self.models.clear();
+            self.confirmed_models.clear();
         }
+        self.harnesses = Loadable::Loading;
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let mut params = serde_json::Map::new();
             if let Some(target) = &target {
@@ -1026,6 +1044,9 @@ impl Pickers {
                 .call(methods::LIST_HARNESSES, serde_json::Value::Object(params))
                 .await;
             this.update(cx, |pickers, cx| {
+                if pickers.space_target(cx) != target {
+                    return;
+                }
                 pickers.harnesses = match result {
                     Ok(value) => match serde_json::from_value::<Vec<HarnessDescriptor>>(value) {
                         Ok(list) => Loadable::Ready(list),
@@ -1047,7 +1068,9 @@ impl Pickers {
     /// when their rail is selected and retain the same stale-while-revalidate
     /// behavior.
     fn prefetch_models(&mut self, cx: &mut Context<Self>) {
-        if let Some(harness) = self.effective_harness(cx) {
+        if let Some(harness) = self.effective_harness(cx)
+            && self.rail_descriptors(cx).iter().any(|d| d.id == harness)
+        {
             self.ensure_models(harness, false, cx);
         }
     }
@@ -1059,6 +1082,7 @@ impl Pickers {
         if !model_catalog_needs_load(self.models.get(&harness), force) {
             return;
         }
+        self.confirmed_models.remove(&harness);
         let Some(engine) = self.engine(cx) else {
             return;
         };
@@ -1085,26 +1109,26 @@ impl Pickers {
             }
             let result = engine.client().call(methods::LIST_MODELS, params).await;
             this.update(cx, |pickers, cx| {
-                let preview = pickers
-                    .models
-                    .get(&harness)
-                    .and_then(Loadable::ready)
-                    .cloned();
-                let loaded = match result {
+                if pickers.space_target(cx) != target {
+                    return;
+                }
+                let (loaded, confirmed) = match result {
                     Ok(value) => match serde_json::from_value::<Vec<Model>>(value) {
                         // Display hygiene for catalogs from older engines
                         // (`default` alias rows, orphan `[1m]` variants,
                         // version-less alias labels).
-                        Ok(models) => Loadable::Ready(normalize_model_rows(harness, models)),
-                        Err(err) => preview
-                            .clone()
-                            .map(Loadable::Ready)
-                            .unwrap_or_else(|| Loadable::Error(err.to_string())),
+                        Ok(models) => {
+                            (Loadable::Ready(normalize_model_rows(harness, models)), true)
+                        }
+                        Err(err) => (Loadable::Error(err.to_string()), false),
                     },
-                    Err(err) => preview
-                        .map(Loadable::Ready)
-                        .unwrap_or_else(|| Loadable::Error(err.to_string())),
+                    Err(err) => (Loadable::Error(err.to_string()), false),
                 };
+                if confirmed {
+                    pickers.confirmed_models.insert(harness);
+                } else {
+                    pickers.confirmed_models.remove(&harness);
+                }
                 if let Loadable::Ready(models) = &loaded {
                     let fresh = pickers
                         .defaults
@@ -1303,6 +1327,13 @@ impl Pickers {
         if self.harness_locked(cx) {
             return;
         }
+        if !self.harnesses.ready().is_some_and(|list| {
+            offered_harnesses(list)
+                .iter()
+                .any(|descriptor| descriptor.id == harness)
+        }) {
+            return;
+        }
         if self.state.read(cx).selected_chat.is_some() {
             // Existing chats own their run configuration in the workspace
             // ledger. Persist the harness through the same governed mutate
@@ -1481,21 +1512,13 @@ impl Pickers {
             .unwrap_or_default()
     }
 
-    /// The harness descriptors the picker rail offers, with the committed
-    /// harness force-included even when it's outside the offered set (a
-    /// dev session's mock harness, or one disabled after the chat existed).
-    fn rail_descriptors(&self, cx: &App) -> Vec<HarnessDescriptor> {
+    /// The picker rail contains only harnesses the target host can currently
+    /// offer. An old chat can still display its saved harness in the chip.
+    fn rail_descriptors(&self, _cx: &App) -> Vec<HarnessDescriptor> {
         let Some(list) = self.harnesses.ready() else {
             return Vec::new();
         };
-        let mut descriptors = offered_harnesses(list);
-        if let Some(effective) = self.effective_harness(cx)
-            && !descriptors.iter().any(|d| d.id == effective)
-            && let Some(descriptor) = list.iter().find(|d| d.id == effective)
-        {
-            descriptors.insert(0, descriptor.clone());
-        }
-        descriptors
+        offered_harnesses(list)
     }
 
     /// The model rows the picker currently shows, flat and in render order —
@@ -1621,7 +1644,7 @@ impl Pickers {
         let Some(row) = self.visible_model_rows(cx).into_iter().nth(ix) else {
             return;
         };
-        if !row.model.readiness.selectable() {
+        if !row.model.readiness.selectable() || !self.confirmed_models.contains(&row.harness) {
             return;
         }
         if self.effective_harness(cx) != Some(row.harness) {
@@ -2612,6 +2635,7 @@ impl Pickers {
                         PickerKind::HarnessModel | PickerKind::Traits => {
                             this.harnesses = Loadable::Idle;
                             this.models.clear();
+                            this.confirmed_models.clear();
                             this.ensure_harnesses(false, cx);
                         }
                         // Projects/devices load nothing; no retry surface exists.
@@ -3007,7 +3031,17 @@ impl Pickers {
         // ── model rows, flat — the scroll container's direct children so
         //    keyboard `scroll_to_item(active)` maps 1:1.
         let effective_models = effective.and_then(|h| self.models.get(&h));
-        let list_children: Vec<AnyElement> = if !rows.is_empty() {
+        let list_children: Vec<AnyElement> = if descriptors.is_empty() {
+            vec![empty_list_note(
+                &theme,
+                "No governed harness available on this device",
+            )]
+        } else if effective.is_some_and(|h| !descriptors.iter().any(|d| d.id == h))
+            && !searching
+            && !favorites_view
+        {
+            vec![empty_list_note(&theme, "Choose an available harness")]
+        } else if !rows.is_empty() {
             rows.iter()
                 .enumerate()
                 .map(|(ix, row)| {
@@ -3020,7 +3054,8 @@ impl Pickers {
                     let harness_name = row.harness_name.clone();
                     let harness = row.harness;
                     let star_model = row.model.id.clone();
-                    let is_selectable = row.model.readiness.selectable();
+                    let is_selectable = row.model.readiness.selectable()
+                        && self.confirmed_models.contains(&row.harness);
                     let (readiness_badge, readiness_tone, readiness_detail) =
                         model_readiness_presentation(&row.model.readiness);
                     let readiness_color = match readiness_tone {
@@ -3540,47 +3575,39 @@ fn configured_default_harness() -> Option<HarnessId> {
     }
 }
 
-/// Production pickers AND chip resolution hide the mock harness — the
-/// registry always lists it, but it must never surface in real UI (neither in
-/// the picker rail nor as the eager default the chips resolve against).
-/// `ZERON_HARNESS=mock` shows it; otherwise it only remains when it's
-/// literally all there is (a dev build with no real harness registered).
+/// Production agent settings show governed harness identities. The mock
+/// harness appears only with the explicit dev-rig opt-in.
 pub fn visible_harnesses(list: &[HarnessDescriptor]) -> Vec<HarnessDescriptor> {
     visible_harnesses_impl(list, mock_harness_enabled())
 }
 
 fn visible_harnesses_impl(list: &[HarnessDescriptor], allow_mock: bool) -> Vec<HarnessDescriptor> {
-    if allow_mock {
-        return list.to_vec();
-    }
-    let real: Vec<HarnessDescriptor> = list
-        .iter()
-        .filter(|d| d.id != HarnessId::Mock)
+    // OpenRouter is a model provider through OMP; unbrokered adapters cannot
+    // appear as production peers in either the picker or Agents settings.
+    list.iter()
+        .filter(|d| {
+            zeron_engine::registry::governed_harness_id(d.id)
+                || (allow_mock && d.id == HarnessId::Mock)
+        })
         .cloned()
-        .collect();
-    if real.is_empty() { list.to_vec() } else { real }
+        .collect()
 }
 
-/// What the composer actually offers: [`visible_harnesses`] narrowed to the
-/// catalog device's enabled set (Settings → Agents — per-device state, so a
-/// space on another device follows THAT device's toggles). The dev-rig mock
-/// opt-in survives the filter, and a catalog where nothing is enabled (or
-/// that predates the flag entirely and defaults empty) falls back to
-/// everything visible rather than an empty rail.
+/// What the composer offers on the target device: an installed, enabled
+/// Company OS broker adapter. Mock is available only under the explicit dev
+/// opt-in. No available adapter means no selectable run.
 pub fn offered_harnesses(list: &[HarnessDescriptor]) -> Vec<HarnessDescriptor> {
     offered_harnesses_impl(list, mock_harness_enabled())
 }
 
 fn offered_harnesses_impl(list: &[HarnessDescriptor], allow_mock: bool) -> Vec<HarnessDescriptor> {
-    let visible = visible_harnesses_impl(list, allow_mock);
-    let offered: Vec<HarnessDescriptor> = visible
-        .iter()
+    list.iter()
         .filter(|d| {
-            zeron_engine::registry::descriptor_enabled(d) || (allow_mock && d.id == HarnessId::Mock)
+            zeron_engine::registry::descriptor_run_available(d)
+                || (allow_mock && d.id == HarnessId::Mock && d.installed)
         })
         .cloned()
-        .collect();
-    if offered.is_empty() { visible } else { offered }
+        .collect()
 }
 
 /// Attach the (single) open popover overlay to its trigger chip.
@@ -4301,10 +4328,26 @@ mod tests {
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].id, HarnessId::ClaudeCode);
         let only_mock = vec![descriptor(HarnessId::Mock, "Mock")];
-        assert_eq!(visible_harnesses_impl(&only_mock, false).len(), 1);
+        assert!(visible_harnesses_impl(&only_mock, false).is_empty());
         // …and opted back in by ZERON_HARNESS=mock (the e2e rig).
         assert_eq!(visible_harnesses_impl(&mixed, true).len(), 2);
         assert_eq!(visible_harnesses_impl(&mixed, true)[0].id, HarnessId::Mock);
+        let provider_card = vec![
+            descriptor(HarnessId::OpenRouter, "OpenRouter"),
+            descriptor(HarnessId::Omp, "Oh My Pi"),
+        ];
+        assert_eq!(
+            visible_harnesses_impl(&provider_card, false)
+                .iter()
+                .map(|d| d.id)
+                .collect::<Vec<_>>(),
+            vec![HarnessId::Omp]
+        );
+        let ungoverned = vec![
+            descriptor(HarnessId::Hermes, "Hermes"),
+            descriptor(HarnessId::Grok, "Grok"),
+        ];
+        assert!(visible_harnesses_impl(&ungoverned, false).is_empty());
     }
 
     #[test]
@@ -4337,14 +4380,14 @@ mod tests {
             offered.iter().map(|d| d.id).collect::<Vec<_>>(),
             vec![HarnessId::CompanyOs]
         );
-        // The device's flags win: Grok on, Codex off; catalog order holds.
+        // Enabled alone cannot admit a harness without a brokered adapter.
         let offered = offered_harnesses_impl(
             &catalog(Some(false), Some(true), Some(false), Some(true)),
             false,
         );
         assert_eq!(
             offered.iter().map(|d| d.id).collect::<Vec<_>>(),
-            vec![HarnessId::ClaudeCode, HarnessId::Grok]
+            vec![HarnessId::ClaudeCode]
         );
         // The dev-rig mock opt-in survives the enabled filter.
         let offered =
@@ -4353,12 +4396,12 @@ mod tests {
             offered.iter().map(|d| d.id).collect::<Vec<_>>(),
             vec![HarnessId::Mock, HarnessId::ClaudeCode]
         );
-        // Nothing enabled falls back to the visible list, not an empty rail.
+        // Nothing governed and available means there is no selectable run.
         let offered = offered_harnesses_impl(
             &catalog(Some(false), Some(false), Some(false), Some(false)),
             false,
         );
-        assert_eq!(offered.len(), 4);
+        assert!(offered.is_empty());
 
         // The production registry stamps installed runtimes on by default,
         // so the picker rail exposes every installed choice immediately.
@@ -4371,9 +4414,32 @@ mod tests {
             vec![
                 HarnessId::CompanyOs,
                 HarnessId::ClaudeCode,
-                HarnessId::Codex,
-                HarnessId::Grok
+                HarnessId::Codex
             ]
+        );
+
+        let mut missing_cli = catalog(Some(true), Some(true), Some(false), None);
+        missing_cli[2].installed = false;
+        assert_eq!(
+            offered_harnesses_impl(&missing_cli, false)
+                .iter()
+                .map(|d| d.id)
+                .collect::<Vec<_>>(),
+            vec![HarnessId::CompanyOs]
+        );
+
+        let choices = vec![
+            descriptor(HarnessId::Pi, "Pi", Some(true)),
+            descriptor(HarnessId::Omp, "Oh My Pi", Some(true)),
+            descriptor(HarnessId::Hermes, "Hermes", Some(true)),
+            descriptor(HarnessId::OpenRouter, "OpenRouter", Some(true)),
+        ];
+        assert_eq!(
+            offered_harnesses_impl(&choices, false)
+                .iter()
+                .map(|d| d.id)
+                .collect::<Vec<_>>(),
+            vec![HarnessId::Pi, HarnessId::Omp]
         );
     }
 }

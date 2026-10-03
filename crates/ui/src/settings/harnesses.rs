@@ -7,11 +7,11 @@
 //! `ListHarnesses` probe and the `SetHarnessEnabled` writes at any registered
 //! device over the relay-forwarded RPCs.
 //!
-//! Company OS remains the governed default, while every installed ACP agent
-//! and configured compatible provider is available in the composer on first
-//! launch. Settings → Agents can disable any of them. A harness whose CLI or
-//! environment is missing on the target device renders dimmed with an
-//! install/configuration hint and its toggle inert. The engine enforces the
+//! Company OS remains the governed default. Installed, brokered agent
+//! harnesses are available in the composer on first launch; model providers
+//! such as OpenRouter are chosen inside a harness's model list. Settings →
+//! Agents can disable a harness. A missing CLI on the target device renders
+//! dimmed with an install hint and its toggle inert. The engine enforces the
 //! same gate (plus "can't disable the last enabled harness") where the state
 //! lives, so a raced or stale toggle self-corrects from the RPC reply.
 
@@ -49,9 +49,7 @@ pub fn blurb(harness: HarnessId) -> &'static str {
         HarnessId::Pi => {
             "Pi with governed OpenRouter, Codex-subscription, or Claude-subscription models."
         }
-        HarnessId::Omp => {
-            "Oh My Pi with governed Codex, Claude, and configured local model providers."
-        }
+        HarnessId::Omp => "Oh My Pi with governed OpenRouter, Codex, Claude, and local models.",
         HarnessId::OpenRouter => {
             "Free OpenRouter models with Company OS tools, approvals, and correlated receipts."
         }

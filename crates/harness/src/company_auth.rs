@@ -707,6 +707,20 @@ impl CompanyOsBinding {
         Ok(Some((version, policy)))
     }
 
+    /// Picker preflight for the currently verified principal. This is a
+    /// read-only hint; run admission repeats the same policy check and issues
+    /// the signed grant before any provider process starts.
+    pub(crate) async fn check_provider_runtime_policy(
+        &self,
+        provider: &str,
+        role: &str,
+    ) -> Result<(), String> {
+        if let Some((_, policy)) = self.active_runtime_policy().await? {
+            evaluate_provider_runtime_policy(&policy, provider, role)?;
+        }
+        Ok(())
+    }
+
     /// The company's governed active chat model, adopted through the
     /// model-governance parity gate (`company_active_model`). `Ok(None)` means
     /// the company has not adopted one and the launcher may fall back to its

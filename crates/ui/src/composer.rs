@@ -4933,7 +4933,9 @@ impl Composer {
     /// Existing chats carry their own project, so they always send.
     fn send_blocked(&self, cx: &App) -> bool {
         let state = self.state.read(cx);
-        self.sending || (state.selected_chat.is_none() && state.selected_space_row().is_none())
+        self.sending
+            || (state.selected_chat.is_none() && state.selected_space_row().is_none())
+            || !self.pickers.read(cx).run_selection_ready(cx)
     }
 
     fn button_mode(&self, cx: &App) -> SendButtonMode {

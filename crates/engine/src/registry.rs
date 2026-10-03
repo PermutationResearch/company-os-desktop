@@ -56,6 +56,20 @@ pub fn descriptor_enabled(descriptor: &HarnessDescriptor) -> bool {
         .unwrap_or_else(|| default_enabled().contains(&descriptor.id))
 }
 
+/// Production harness identities with a Company OS broker lane. OpenRouter is
+/// a model provider inside OMP, not a separate harness.
+pub fn governed_harness_id(id: HarnessId) -> bool {
+    id == HarnessId::CompanyOs
+        || (zeron_harness::runtime_policy::brokered_provider(id) && id != HarnessId::OpenRouter)
+}
+
+/// A device may offer a production run only when its installed adapter has a
+/// Company OS broker lane and the device has enabled it. A persisted catalog
+/// flag alone cannot turn an arbitrary ACP descriptor into a governed run.
+pub fn descriptor_run_available(descriptor: &HarnessDescriptor) -> bool {
+    descriptor.installed && descriptor_enabled(descriptor) && governed_harness_id(descriptor.id)
+}
+
 fn describe(harness: &dyn Harness) -> HarnessDescriptor {
     HarnessDescriptor {
         id: harness.id(),
@@ -293,6 +307,31 @@ impl HarnessRegistry {
             }
             None => Err(HarnessError::NotInstalled(format!("{id:?}"))),
         }
+    }
+
+    /// The production dispatch gate. Catalog and enablement are checked again
+    /// on the host, so a stale UI or a hand-crafted Run command cannot start a
+    /// disabled, missing, or unbrokered harness.
+    pub fn resolve_for_run(&self, id: HarnessId) -> Result<Arc<dyn Harness>, HarnessError> {
+        if self.auto_enable_installed {
+            let available = self
+                .descriptors()
+                .iter()
+                .any(|descriptor| descriptor.id == id && descriptor_run_available(descriptor));
+            let dev_mock = id == HarnessId::Mock
+                && std::env::var("COMPANY_OS_DESKTOP_HARNESS")
+                    .or_else(|_| std::env::var("ZERON_HARNESS"))
+                    .ok()
+                    .as_deref()
+                    .map(str::trim)
+                    == Some("mock");
+            if !available && !dev_mock {
+                return Err(HarnessError::Protocol(format!(
+                    "{id:?} is not an installed, enabled Company OS harness on this device"
+                )));
+            }
+        }
+        self.resolve(id)
     }
 
     /// Catalog for `ListHarnesses` — never forces a lazy resolve.
@@ -606,6 +645,46 @@ mod tests {
                 assert_eq!(descriptor.enabled, Some(false));
             }
         }
+    }
+
+    #[test]
+    fn production_run_resolution_checks_enablement_and_broker_identity() {
+        let mut registry = HarnessRegistry::new();
+        registry.auto_enable_installed = true;
+        for id in [
+            HarnessId::CompanyOs,
+            HarnessId::ClaudeCode,
+            HarnessId::Codex,
+            HarnessId::Grok,
+            HarnessId::Hermes,
+            HarnessId::OpenRouter,
+        ] {
+            test_slot(&registry, id, true);
+        }
+        registry.prefs().enabled = Some(vec![
+            HarnessId::CompanyOs,
+            HarnessId::ClaudeCode,
+            HarnessId::Grok,
+            HarnessId::Hermes,
+            HarnessId::OpenRouter,
+        ]);
+
+        assert!(matches!(
+            registry.resolve_for_run(HarnessId::Codex),
+            Err(HarnessError::Protocol(_))
+        ));
+        for id in [HarnessId::Grok, HarnessId::Hermes, HarnessId::OpenRouter] {
+            assert!(matches!(
+                registry.resolve_for_run(id),
+                Err(HarnessError::Protocol(_))
+            ));
+        }
+        // An enabled brokered adapter passes this gate and reaches its
+        // factory; this fixture's factory deliberately reports NotInstalled.
+        assert!(matches!(
+            registry.resolve_for_run(HarnessId::ClaudeCode),
+            Err(HarnessError::NotInstalled(_))
+        ));
     }
 
     #[test]
