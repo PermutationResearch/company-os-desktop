@@ -153,4 +153,21 @@ mod tests {
 
         assert_eq!(evidence.stage(), FirstRunStage::Company);
     }
+
+    #[test]
+    fn verified_company_opens_workspace_without_model_or_proof() {
+        let mut evidence = FirstRunEvidence {
+            company_id: Some("018f8518-c9f8-7d81-a6e5-9c1786b7586a".into()),
+            principal_active: true,
+            company_name: Some("Acme".into()),
+            issue_code: Some("model_not_ready".into()),
+            ..Default::default()
+        };
+        assert!(evidence.has_authorized_company());
+        evidence.company_name = None;
+        assert!(!evidence.has_authorized_company());
+        evidence.company_name = Some("Acme".into());
+        evidence.principal_active = false;
+        assert!(!evidence.has_authorized_company());
+    }
 }

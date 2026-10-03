@@ -235,7 +235,7 @@ fn company_os_spec() -> AcpAgentSpec {
                 reasoning_levels: Vec::new(),
                 options: Vec::new(),
                 readiness: Default::default(),
-            }]
+            }, crate::governed_catalog::cache_evidenced_openrouter_model()]
         },
         steering_mode: SteeringMode::TurnBoundary,
         reasoning_levels: &[],
@@ -3526,6 +3526,14 @@ impl Harness for AcpHarness {
                 binding.verified_company_context().await
             };
             let (models, company_context) = tokio::join!(provider_readiness, company_context);
+            if let Ok((authorization, _)) = &company_context {
+                let binding =
+                    CompanyOsBinding::from_environment().map_err(HarnessError::Protocol)?;
+                binding
+                    .check_provider_runtime_policy(provider, &authorization.role)
+                    .await
+                    .map_err(HarnessError::Protocol)?;
+            }
             return Ok(decorate_company_tenant_context(models, company_context));
         }
         self.resolve_launch()?;
@@ -9145,9 +9153,11 @@ mod tests {
             ]
         );
         let models = harness.models().await.expect("governed catalog is static");
-        assert_eq!(models.len(), 1);
+        assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "openrouter/openrouter/free");
         assert_eq!(models[0].label, "Company OS policy");
+        assert_eq!(models[1].id, "openrouter/openai/gpt-4.1-mini");
+        assert!(models[1].label.contains("paid"));
         assert!(
             prepare_session_prompt(
                 HarnessId::CompanyOs,

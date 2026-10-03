@@ -290,6 +290,12 @@ fn main() -> anyhow::Result<()> {
             DaemonCommand::Status => daemon::status(),
         },
         None => {
+            // Finder does not provide HSMII_HOME. Seed the bundled checkout
+            // before the healthy-API fast path can attach and return; the
+            // native Beads reader and company adapters need this same root.
+            if let Some(root) = company_os_root() {
+                seed_company_os_home(&root);
+            }
             let mut startup_issue = None;
             let company_os_stack = match CompanyOsStack::start() {
                 Ok(stack) => stack.map(std::sync::Arc::new),
@@ -507,7 +513,6 @@ impl CompanyOsStack {
             );
             return Self::start_installer().map(Some);
         };
-        seed_company_os_home(&root);
 
         let launcher = root.join(COMPANY_OS_LAUNCHER);
         let log_path = company_os_stack_log_path();
@@ -1098,12 +1103,11 @@ fn company_os_runtime_target_value(
 }
 
 fn company_os_wait_secs_value(existing: Option<std::ffi::OsString>) -> std::ffi::OsString {
-    // A Finder-launched first run may need to compile hsm_console before the
-    // readiness probes can succeed. The launcher default of 240 seconds was
-    // shorter than the observed cold build, causing the desktop to report a
-    // failed run just as the API became ready. Keep the wait configurable for
-    // operators, but give the headed app enough time for a cold local build.
-    existing.unwrap_or_else(|| std::ffi::OsString::from("600"))
+    // Building belongs to installation, before the app is opened. Once Zeron
+    // owns startup it gives the managed runtime the same bounded 30-second
+    // readiness window as `company-os up`; callers may still opt into a
+    // longer operational timeout explicitly.
+    existing.unwrap_or_else(|| std::ffi::OsString::from("30"))
 }
 
 fn company_os_rtk_mode_value(existing: Option<std::ffi::OsString>) -> std::ffi::OsString {
@@ -1601,10 +1605,10 @@ mod company_os_launcher_tests {
     }
 
     #[test]
-    fn desktop_allows_a_cold_console_build_to_finish() {
+    fn desktop_uses_the_golden_path_readiness_timeout() {
         assert_eq!(
             company_os_wait_secs_value(None),
-            std::ffi::OsString::from("600")
+            std::ffi::OsString::from("30")
         );
         assert_eq!(
             company_os_wait_secs_value(Some(std::ffi::OsString::from("12"))),

@@ -5560,6 +5560,16 @@ impl Composer {
         cx.notify();
     }
 
+    pub(crate) fn prepare_model_chat(&mut self, cx: &mut Context<Self>) {
+        self.on_state_changed(cx);
+        self.pickers
+            .update(cx, |pickers, cx| pickers.prepare_model_chat(cx));
+        self.input.update(cx, |input, cx| {
+            input.set_placeholder("Message a model…", cx);
+        });
+        cx.notify();
+    }
+
     /// Suggestions are drafts. They never send, replace existing text, or
     /// become a message to an already selected conversation.
     pub(crate) fn suggest_company_work(&mut self, prompt: String, cx: &mut Context<Self>) {
@@ -7737,14 +7747,15 @@ impl Composer {
         if state.review_comment_flush_pending(&self.current_key) {
             return true;
         }
+        // Run admission needs a host-confirmed harness and model, never the
+        // local preview painted while discovery is in flight or after it
+        // failed. The engine repeats the harness gate before any run starts.
+        let pickers = self.pickers.read(cx);
         if state.selected_chat.is_some() {
-            return false;
+            return !pickers.run_selection_ready(cx);
         }
-        // New-chat canvas: needs a runnable agent. The
-        // no-agents check only fires once the catalog is loaded — offline
-        // and still-loading states must not block (the harness resolves from
-        // the remembered default and the engine reports real failures).
-        self.pickers.read(cx).no_agents_available()
+        // New-chat canvas: also needs a runnable agent in the loaded catalog.
+        pickers.no_agents_available() || !pickers.run_selection_ready(cx)
     }
 
     fn button_mode(&self, cx: &App) -> SendButtonMode {

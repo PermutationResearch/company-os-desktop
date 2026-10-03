@@ -17,6 +17,10 @@
 //! enabled-but-uninstalled rows; the hint covers that too. The engine
 //! enforces the same gates where the state lives, so a raced or stale toggle
 //! self-corrects from the RPC reply.
+//!
+//! Only governed harnesses are listed: Company OS and adapters with a Company
+//! OS broker lane. Model providers such as OpenRouter are chosen inside a
+//! harness's model list, not as peer harnesses.
 
 use gpui::{
     AnyElement, Context, Entity, IntoElement, Render, SharedString, Task, Window, div, prelude::*,

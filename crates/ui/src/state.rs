@@ -2366,6 +2366,12 @@ impl AppState {
             self.focus_chat_sync(id, cx);
         }
         if self.selected_chat == chat_id {
+            // The Home surface and the new-session canvas can both have no
+            // selected chat. Clearing from Home is still an explicit choice;
+            // otherwise boot_select_chat immediately reopens the last chat.
+            if chat_id.is_none() {
+                self.auto_selected = true;
+            }
             // Re-selecting still clears a fresh "completed" badge.
             if let Some(id) = chat_id {
                 self.mark_chat_seen(&id, cx);

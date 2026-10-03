@@ -93,6 +93,23 @@ pub(crate) fn free_router_model(label: &str) -> Model {
     })
 }
 
+/// Pinned paid route with a measured OpenRouter prompt-cache hit. OMP's model
+/// selector requires the `openrouter/` provider prefix; the provider receives
+/// `openai/gpt-4.1-mini`. Keep this an explicit choice, never the default.
+pub(crate) fn cache_evidenced_openrouter_model() -> Model {
+    Model {
+        id: "openrouter/openai/gpt-4.1-mini".into(),
+        label: "GPT-4.1 mini · paid cache route".into(),
+        description: Some(
+            "Paid OpenRouter model. A synthetic repeated request showed provider cache hits; actual Zeron turns depend on their prompt prefix and provider reporting."
+                .into(),
+        ),
+        reasoning_levels: Vec::new(),
+        options: Vec::new(),
+        readiness: Default::default(),
+    }
+}
+
 fn openrouter_catalog(discovered: Vec<Model>) -> Vec<Model> {
     let mut seen = HashSet::new();
     let mut models = vec![free_router_model("Free Models Router")];

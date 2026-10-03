@@ -15,10 +15,10 @@ use chrono::{Local, Utc};
 use company_os_viewport::{
     ActivityProjection, CompanyAgentProjection, CompanyAgentsProjection,
     CompanyConnectorAccountProjection, CompanyConnectorProjection, CompanyConnectorsProjection,
-    CompanyHomeProjection, CompanyPulseProjection, CompanySkillsProjection, EvidenceFileProjection,
-    FollowUpProjection, MemoryHealthProjection, PulseOpportunityProjection,
-    WorkspaceEditReceiptProjection, WorkspaceFileProjection, compact_follow_up_title,
-    project_activity,
+    CompanyHomeProjection, CompanyPulseProjection, CompanySkillsProjection,
+    CompanyWorkflowDashboardProjection, EvidenceFileProjection, FollowUpProjection,
+    MemoryHealthProjection, PulseOpportunityProjection, WorkspaceEditReceiptProjection,
+    WorkspaceFileProjection, compact_follow_up_title, project_activity,
 };
 use gpui::{
     AnyElement, Context, Entity, Image, ImageFormat, ObjectFit, Render, SharedString,
@@ -46,6 +46,7 @@ pub enum CompanyHomeEvent {
     OpenGitCommit(zeron_proto::GitHistoryCommit),
     OpenConnectors,
     OpenConversation(String),
+    OpenModelChat,
 }
 
 impl gpui::EventEmitter<CompanyHomeEvent> for CompanyHomePage {}
@@ -354,6 +355,7 @@ pub struct CompanyHomePage {
     state: Entity<AppState>,
     composer: Entity<Composer>,
     home: Option<CompanyHomeProjection>,
+    latest_run_by_task: std::collections::HashMap<String, String>,
     roster: Option<CompanyAgentsProjection>,
     company_name: Option<SharedString>,
     first_run: Option<first_run::FirstRunEvidence>,
@@ -521,6 +523,7 @@ impl CompanyHomePage {
             state,
             composer,
             home: None,
+            latest_run_by_task: std::collections::HashMap::new(),
             roster: None,
             company_name: None,
             first_run: None,
@@ -592,13 +595,14 @@ impl CompanyHomePage {
         self.loading = true;
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let client = engine.client();
-            let (first_run, home, memory, pulse, roster, identity) = futures::join!(
+            let (first_run, home, memory, pulse, roster, identity, workflows) = futures::join!(
                 client.call(methods::READ_COMPANY_FIRST_RUN, serde_json::json!({})),
                 client.call(methods::READ_COMPANY_HOME, serde_json::json!({})),
                 client.call(methods::READ_MEMORY_HEALTH, serde_json::json!({})),
                 client.call(methods::READ_COMPANY_PULSE, serde_json::json!({})),
                 client.call(methods::READ_COMPANY_AGENTS, serde_json::json!({})),
                 client.call(methods::READ_COMPANY_IDENTITY, serde_json::json!({})),
+                client.call(methods::READ_COMPANY_WORKFLOWS, serde_json::json!({})),
             );
             this.update(cx, |page, cx| {
                 page.loading = false;
@@ -612,6 +616,26 @@ impl CompanyHomePage {
                     .map_err(|e| zeron_rpc::RpcError::Failed(e.to_string()))) {
                     Ok(home) => page.home = Some(home),
                     Err(_) => unavailable.push("tasks and goals"),
+                }
+                if let Ok(workflows) = workflows.and_then(|value| {
+                    serde_json::from_value::<CompanyWorkflowDashboardProjection>(value)
+                        .map_err(|error| zeron_rpc::RpcError::Failed(error.to_string()))
+                }) {
+                    page.latest_run_by_task = workflows
+                        .runs
+                        .into_iter()
+                        .filter_map(|run| {
+                            run.task_id
+                                .filter(|task_id| !task_id.trim().is_empty())
+                                .map(|task_id| (task_id, run.run_id))
+                        })
+                        .fold(
+                            std::collections::HashMap::new(),
+                            |mut latest, (task_id, run_id)| {
+                                latest.entry(task_id).or_insert(run_id);
+                                latest
+                            },
+                        );
                 }
                 match roster.and_then(|v| serde_json::from_value::<CompanyAgentsProjection>(v)
                     .map_err(|e| zeron_rpc::RpcError::Failed(e.to_string()))) {

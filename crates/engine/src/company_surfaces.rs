@@ -94,7 +94,9 @@ fn env_value(name: &str) -> Option<String> {
 
 fn first_run_issue_code(error: &str) -> &'static str {
     let error = error.to_ascii_lowercase();
-    if error.contains("http 401") || error.contains("http 403") || error.contains("access") {
+    if error.contains("expired") || error.contains("http 401") {
+        "principal_expired"
+    } else if error.contains("http 403") || error.contains("access") {
         "access_refused"
     } else if error.contains("http 503") || error.contains("database") {
         "database_unavailable"
@@ -701,15 +703,34 @@ impl CompanySurfacesClient {
     }
 
     async fn get(&self, suffix: &str) -> Result<Value, String> {
-        let response = self
+        let mut response = self
             .auth(self.http.get(self.url(suffix)))
             .send()
             .await
             .map_err(|error| error.to_string())?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            // The browser and native app share a device authorization, while
+            // its principal credential lasts only fifteen minutes. Renew it
+            // once from the protected device key, then retry the same read.
+            let binding = CompanyOsBinding::from_environment()?.ensure_current().await?;
+            if binding.company_id != self.config.company_id {
+                return Err("Company OS access renewal changed the selected company".into());
+            }
+            response = self.http.get(self.url(suffix))
+                .bearer_auth(&binding.api_bearer_token)
+                .header(PRINCIPAL_TOKEN_HEADER, &binding.principal_token)
+                .send().await.map_err(|error| error.to_string())?;
+        }
         let status = response.status();
         let body = response.text().await.map_err(|error| error.to_string())?;
         if !status.is_success() {
-            return Err(format!("Company OS returned HTTP {}", status.as_u16()));
+            let code = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|value| value.get("code").and_then(Value::as_str).map(str::to_owned));
+            return Err(match code {
+                Some(code) => format!("Company OS returned HTTP {} ({code})", status.as_u16()),
+                None => format!("Company OS returned HTTP {}", status.as_u16()),
+            });
         }
         serde_json::from_str(&body).map_err(|error| format!("invalid Company OS JSON: {error}"))
     }
@@ -2469,7 +2490,7 @@ impl CompanySurfacesClient {
 
     /// POSTs one JSON body to a company-scoped Company OS route.
     async fn post_company_json(&self, suffix: &str, body: Value) -> Result<Value, String> {
-        let response = self
+        let mut response = self
             .auth(
                 self.http
                     .post(self.url(suffix))
@@ -2479,6 +2500,17 @@ impl CompanySurfacesClient {
             .send()
             .await
             .map_err(|error| error.to_string())?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            let binding = CompanyOsBinding::from_environment()?.ensure_current().await?;
+            if binding.company_id != self.config.company_id {
+                return Err("Company OS access renewal changed the selected company".into());
+            }
+            response = self.http.post(self.url(suffix))
+                .bearer_auth(&binding.api_bearer_token)
+                .header(PRINCIPAL_TOKEN_HEADER, &binding.principal_token)
+                .json(&body)
+                .send().await.map_err(|error| error.to_string())?;
+        }
         let status = response.status();
         let text = response.text().await.map_err(|error| error.to_string())?;
         if let Some(failure) = mutation_failure(status, &text) {
@@ -3874,6 +3906,11 @@ impl RpcService for CompanySurfacesRpc {
                 return Err(RpcError::BadParams(
                     "Guided first run does not accept a company override".into(),
                 ));
+            }
+            // Native launch must repair an expired principal without making
+            // the operator visit the browser or select this company again.
+            if let Ok(binding) = CompanyOsBinding::from_environment() {
+                let _ = binding.ensure_current().await;
             }
             let projection = match self.resolved_client() {
                 Ok(client) => client.first_run_projection().await,

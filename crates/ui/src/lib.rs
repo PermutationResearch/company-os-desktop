@@ -30,6 +30,7 @@ pub mod composer;
 mod composer_dock;
 mod composer_markdown;
 mod context_usage;
+pub mod data_table;
 pub mod edge_fade;
 pub mod file_icons;
 pub mod files;
@@ -64,6 +65,7 @@ pub mod theme;
 pub mod theme_library;
 pub mod transcript;
 pub mod typography;
+pub mod waterfall;
 pub mod workflow_story;
 mod workspace_links;
 

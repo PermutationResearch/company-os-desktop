@@ -5,7 +5,7 @@ use company_os_viewport::TaskSessionProjection;
 use gpui::Focusable;
 
 use super::queue::{
-    QueueGroup, needs_attention, next_step, ordered_tasks, queue_group, unfinished,
+    QueueGroup, action_label, needs_attention, next_step, ordered_tasks, queue_group, unfinished,
 };
 
 fn section(theme: &Theme, title: &str, subtitle: &str) -> gpui::Div {
@@ -534,6 +534,9 @@ impl CompanyHomePage {
         let theme = Theme::of(cx).clone();
         let task_id = task.task_id.clone();
         let key_task_id = task_id.clone();
+        let action_task_id = task_id.clone();
+        let key_action_task_id = task_id.clone();
+        let latest_run_id = self.latest_run_by_task.get(&task_id).cloned();
         let owner = task.assigned_agent.as_deref().unwrap_or("Unassigned");
         let due = task
             .due_at
@@ -611,6 +614,47 @@ impl CompanyHomePage {
                     .text_color(theme.text_muted)
                     .child("›"),
             )
+            .child({
+                let has_run = latest_run_id.is_some();
+                let label = action_label(task, has_run);
+                let action_run_id = latest_run_id.clone();
+                let key_run_id = latest_run_id.clone();
+                div()
+                    .id(SharedString::from(format!(
+                        "company-task-next-action-{}",
+                        task.task_id
+                    )))
+                    .role(gpui::Role::Button)
+                    .aria_label(SharedString::from(label.trim_end_matches(" →")))
+                    .tab_index(0)
+                    .px(px(9.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .text_size(px(11.0))
+                    .text_color(theme.accent)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.element_active))
+                    .focus_visible(|style| style.bg(theme.element_active))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(run_id) = action_run_id.clone() {
+                            cx.emit(CompanyHomeEvent::OpenRun(run_id));
+                        } else {
+                            this.select_task(action_task_id.clone(), cx);
+                        }
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                            cx.stop_propagation();
+                            if let Some(run_id) = key_run_id.clone() {
+                                cx.emit(CompanyHomeEvent::OpenRun(run_id));
+                            } else {
+                                this.select_task(key_action_task_id.clone(), cx);
+                            }
+                        }
+                    }))
+                    .child(label)
+            })
             .into_any_element()
     }
 
@@ -874,6 +918,9 @@ impl CompanyHomePage {
                         | RecoveryAction::RefreshReceipt
                         | RecoveryAction::ContinueWaiting => this.load(cx),
                         RecoveryAction::OpenDocker => cx.open_url(DOCKER_DESKTOP),
+                        RecoveryAction::SignInAgain | RecoveryAction::RequestAccess => {
+                            cx.open_url(WORKSPACE_START)
+                        }
                         _ => cx.open_url(WORKSPACE_START),
                     }))
                     .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
@@ -896,6 +943,9 @@ impl CompanyHomePage {
                                 | RecoveryAction::RefreshReceipt
                                 | RecoveryAction::ContinueWaiting => this.load(cx),
                                 RecoveryAction::OpenDocker => cx.open_url(DOCKER_DESKTOP),
+                                RecoveryAction::SignInAgain | RecoveryAction::RequestAccess => {
+                                    cx.open_url(WORKSPACE_START)
+                                }
                                 _ => cx.open_url(WORKSPACE_START),
                             }
                         }
@@ -1355,7 +1405,13 @@ impl CompanyHomePage {
                 .child(div().mt(px(16.0)).flex().gap(px(24.0)).border_b_1().border_color(theme.border)
                     .child(tab("home-recent-tab", "Today", !self.overview_open && !self.beads_open && !self.traces_open && !self.agent_chat_open, cx))
                     .child(tab("home-overview-tab", "Company overview", self.overview_open, cx))
-                    .child(tab("home-agent-chat-tab", "AgentChat", self.agent_chat_open, cx))
+                    .child(tab("home-agent-chat-tab", "Company AgentChat", self.agent_chat_open, cx))
+                    .child(div().id("home-model-chat").role(gpui::Role::Button).aria_label("Open chat and choose an OMP, Codex, or Claude model").tab_index(0)
+                        .py(px(12.0)).text_size(px(13.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(theme.accent).cursor_pointer()
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(CompanyHomeEvent::OpenModelChat)))
+                        .on_key_down(cx.listener(|_, event: &gpui::KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") { cx.stop_propagation(); cx.emit(CompanyHomeEvent::OpenModelChat); }
+                        })).child("Model chat ↗"))
                     .child(tab("home-beads-tab", "Beads", self.beads_open, cx))
                     .child(tab("home-traces-tab", "Traces", self.traces_open, cx)))
                 .child(div().pt(px(24.0)).flex().flex_col().gap(px(28.0))
