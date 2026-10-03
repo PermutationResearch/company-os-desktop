@@ -185,6 +185,34 @@ pub mod runtime_policy;
 pub mod shell_env;
 pub mod skills;
 
+/// Local, credential-free rows for the first paint of the desktop picker.
+/// The engine's ListModels response replaces these with verified readiness.
+pub fn picker_preview_models(harness: HarnessId) -> Option<Vec<Model>> {
+    let rows = match harness {
+        HarnessId::ClaudeCode => {
+            governed_catalog::governed_static_catalog(claude::catalog::static_models())
+        }
+        HarnessId::Codex => {
+            governed_catalog::governed_static_catalog(codex::catalog::static_models())
+        }
+        HarnessId::Omp => governed_catalog::catalog_for_harness(
+            governed_catalog::GovernedHarness::Omp,
+            Vec::new(),
+        ),
+        _ => return None,
+    };
+    Some(
+        rows.into_iter()
+            .map(|mut model| {
+                model.readiness = zeron_proto::ModelReadiness::Unknown {
+                    message: "Checking model availability…".into(),
+                };
+                model
+            })
+            .collect(),
+    )
+}
+
 /// Bin directories where npm-installed CLIs land under Node version managers.
 /// GUI launches never see these on PATH — the managers shape PATH in shell
 /// init (fnm's per-shell multishells, nvm's shell function), which a
@@ -383,6 +411,25 @@ pub(crate) fn send_signal(_pid: u32, _signal: Signal) {
 #[cfg(test)]
 mod provider_error_class_tests {
     use super::*;
+
+    #[test]
+    fn picker_previews_show_local_provider_models_while_readiness_is_pending() {
+        for harness in [HarnessId::Omp, HarnessId::Codex, HarnessId::ClaudeCode] {
+            let rows = picker_preview_models(harness).expect("local catalog");
+            assert!(
+                !rows.is_empty(),
+                "{harness:?} should have immediate choices"
+            );
+            assert!(
+                rows.iter().all(|row| matches!(
+                    row.readiness,
+                    zeron_proto::ModelReadiness::Unknown { .. }
+                )),
+                "preview must not claim that a model is ready before the broker checks it"
+            );
+        }
+        assert!(picker_preview_models(HarnessId::CompanyOs).is_none());
+    }
 
     fn provider(message: &str) -> HarnessError {
         HarnessError::Provider {

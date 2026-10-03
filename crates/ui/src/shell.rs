@@ -5648,6 +5648,11 @@ impl Shell {
                         CompanyHomeEvent::OpenConversation(chat_id) => {
                             this.open_chat(chat_id.clone(), cx)
                         }
+                        CompanyHomeEvent::OpenModelChat => {
+                            this.open_new_session(cx);
+                            this.composer
+                                .update(cx, |composer, cx| composer.prepare_model_chat(cx));
+                        }
                     },
                 ));
                 self.company_home = Some(page);

@@ -985,7 +985,7 @@ impl CompanyHomePage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if let Some(first_run) = self.first_run.clone()
-            && first_run.stage() != first_run::FirstRunStage::Complete
+            && !first_run.can_open_workspace()
         {
             return self.render_first_run(first_run, cx);
         }
@@ -1388,7 +1388,13 @@ impl CompanyHomePage {
                 .child(div().mt(px(16.0)).flex().gap(px(24.0)).border_b_1().border_color(theme.border)
                     .child(tab("home-recent-tab", "Today", !self.overview_open && !self.beads_open && !self.traces_open && !self.agent_chat_open, cx))
                     .child(tab("home-overview-tab", "Company overview", self.overview_open, cx))
-                    .child(tab("home-agent-chat-tab", "AgentChat", self.agent_chat_open, cx))
+                    .child(tab("home-agent-chat-tab", "Company AgentChat", self.agent_chat_open, cx))
+                    .child(div().id("home-model-chat").role(gpui::Role::Button).aria_label("Open chat and choose an OMP, Codex, or Claude model").tab_index(0)
+                        .py(px(12.0)).text_size(px(13.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(theme.accent).cursor_pointer()
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(CompanyHomeEvent::OpenModelChat)))
+                        .on_key_down(cx.listener(|_, event: &gpui::KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") { cx.stop_propagation(); cx.emit(CompanyHomeEvent::OpenModelChat); }
+                        })).child("Model chat ↗"))
                     .child(tab("home-beads-tab", "Beads", self.beads_open, cx))
                     .child(tab("home-traces-tab", "Traces", self.traces_open, cx)))
                 .child(div().pt(px(24.0)).flex().flex_col().gap(px(28.0))

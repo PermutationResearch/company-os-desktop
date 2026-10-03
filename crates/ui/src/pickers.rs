@@ -668,6 +668,26 @@ impl Pickers {
         cx.notify();
     }
 
+    /// Home's Model chat opens a provider conversation, not a Company OS
+    /// work request. Restore the last provider choice when possible so the
+    /// composer shows its model picker on the first frame.
+    pub(crate) fn prepare_model_chat(&mut self, cx: &mut Context<Self>) {
+        if self.state.read(cx).selected_chat.is_some() {
+            return;
+        }
+        self.draft_owner = None;
+        self.config.harness = Some(match self.defaults.harness {
+            Some(harness @ (HarnessId::Omp | HarnessId::Codex | HarnessId::ClaudeCode)) => harness,
+            _ => HarnessId::Omp,
+        });
+        self.config.model = None;
+        self.config.reasoning = None;
+        self.config.model_options.clear();
+        self.ensure_harnesses(false, cx);
+        self.prefetch_models(cx);
+        cx.notify();
+    }
+
     pub(crate) fn is_company_work(&self, cx: &App) -> bool {
         self.effective_harness(cx) == Some(HarnessId::CompanyOs)
     }
@@ -1044,7 +1064,17 @@ impl Pickers {
         };
         let target = self.space_target(cx);
         let slot = self.models.entry(harness).or_insert(Loadable::Idle);
+        let had_catalog = matches!(slot, Loadable::Ready(_));
         begin_model_catalog_load(slot, force);
+        // Provider readiness may require a cold broker startup or a remote
+        // tenant check. Show local catalog rows immediately and replace their
+        // explicit "checking" state with the authoritative RPC result.
+        if !had_catalog
+            && target.is_none()
+            && let Some(preview) = zeron_harness::picker_preview_models(harness)
+        {
+            *slot = Loadable::Ready(preview);
+        }
         cx.spawn(async move |this, cx| {
             let mut params = serde_json::json!({ "harness": harness });
             if let (Some(target), Some(object)) = (&target, params.as_object_mut()) {
@@ -1055,15 +1085,25 @@ impl Pickers {
             }
             let result = engine.client().call(methods::LIST_MODELS, params).await;
             this.update(cx, |pickers, cx| {
+                let preview = pickers
+                    .models
+                    .get(&harness)
+                    .and_then(Loadable::ready)
+                    .cloned();
                 let loaded = match result {
                     Ok(value) => match serde_json::from_value::<Vec<Model>>(value) {
                         // Display hygiene for catalogs from older engines
                         // (`default` alias rows, orphan `[1m]` variants,
                         // version-less alias labels).
                         Ok(models) => Loadable::Ready(normalize_model_rows(harness, models)),
-                        Err(err) => Loadable::Error(err.to_string()),
+                        Err(err) => preview
+                            .clone()
+                            .map(Loadable::Ready)
+                            .unwrap_or_else(|| Loadable::Error(err.to_string())),
                     },
-                    Err(err) => Loadable::Error(err.to_string()),
+                    Err(err) => preview
+                        .map(Loadable::Ready)
+                        .unwrap_or_else(|| Loadable::Error(err.to_string())),
                 };
                 if let Loadable::Ready(models) = &loaded {
                     let fresh = pickers
@@ -3625,9 +3665,9 @@ impl Render for Pickers {
             }
         }
 
-        // Eager-load the harness catalog + every offered harness's models so
-        // the chip reads "Fable 5" (a concrete pick) before any popover
-        // opens, and rail switches inside the picker are instant.
+        // Eager-load the harness catalog and selected model rows. Local
+        // provider rows paint from a credential-free snapshot while live
+        // readiness catches up.
         self.ensure_harnesses(false, cx);
         self.prefetch_models(cx);
         // A popover opened data-side (ZERON_OPEN_PICKER) never went through

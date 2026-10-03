@@ -47,6 +47,17 @@ pub(crate) struct FirstRunEvidence {
 }
 
 impl FirstRunEvidence {
+    /// Company identity is the only launch gate. Model readiness and proof
+    /// receipts describe optional work after the authorized workspace opens.
+    pub(crate) fn can_open_workspace(&self) -> bool {
+        self.company_id.as_deref().is_some_and(|id| !id.is_empty())
+            && self.principal_active
+            && self
+                .company_name
+                .as_deref()
+                .is_some_and(|name| !name.is_empty())
+    }
+
     pub(crate) fn stage(&self) -> FirstRunStage {
         if self.company_id.as_deref().is_none_or(str::is_empty) {
             return FirstRunStage::Company;
@@ -139,5 +150,22 @@ mod tests {
         };
 
         assert_eq!(evidence.stage(), FirstRunStage::Company);
+    }
+
+    #[test]
+    fn verified_company_opens_workspace_without_model_or_proof() {
+        let mut evidence = FirstRunEvidence {
+            company_id: Some("018f8518-c9f8-7d81-a6e5-9c1786b7586a".into()),
+            principal_active: true,
+            company_name: Some("Acme".into()),
+            issue_code: Some("model_not_ready".into()),
+            ..Default::default()
+        };
+        assert!(evidence.can_open_workspace());
+        evidence.company_name = None;
+        assert!(!evidence.can_open_workspace());
+        evidence.company_name = Some("Acme".into());
+        evidence.principal_active = false;
+        assert!(!evidence.can_open_workspace());
     }
 }

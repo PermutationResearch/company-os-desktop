@@ -3514,6 +3514,16 @@ impl Composer {
         cx.notify();
     }
 
+    pub(crate) fn prepare_model_chat(&mut self, cx: &mut Context<Self>) {
+        self.on_state_changed(cx);
+        self.pickers
+            .update(cx, |pickers, cx| pickers.prepare_model_chat(cx));
+        self.input.update(cx, |input, cx| {
+            input.set_placeholder("Message a model…", cx);
+        });
+        cx.notify();
+    }
+
     pub(crate) fn has_draft(&self, cx: &App) -> bool {
         !self.input.read(cx).text().trim().is_empty() || !self.staged().is_empty()
     }

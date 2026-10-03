@@ -46,6 +46,7 @@ pub enum CompanyHomeEvent {
     OpenGitCommit(zeron_proto::GitHistoryCommit),
     OpenConnectors,
     OpenConversation(String),
+    OpenModelChat,
 }
 
 impl gpui::EventEmitter<CompanyHomeEvent> for CompanyHomePage {}
