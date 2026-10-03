@@ -80,7 +80,7 @@ async fn check_persistence(
             if core
                 .sessions
                 .session_status(CHAT)
-                .is_some_and(|s| s.status == SessionStatus::Idle)
+                .is_none_or(|s| s.status == SessionStatus::Idle)
                 && entries(&core, CHAT).iter().any(|e| {
                     e.role == MessageRole::Assistant && e.status == Some(MessageStatus::Complete)
                 })
@@ -187,7 +187,7 @@ async fn check_persistence(
                 && reopened
                     .sessions
                     .session_status(CHAT)
-                    .is_some_and(|s| s.status == SessionStatus::Idle)
+                    .is_none_or(|s| s.status == SessionStatus::Idle)
             {
                 break;
             }

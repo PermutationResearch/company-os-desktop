@@ -389,8 +389,9 @@ impl Zeron {
     /// `expect_turn` says a send is in flight: the wait then ends only when
     /// the session row moves past `baseline` (a new `last_completed_turn`,
     /// an `awaitingInput`/`errored` stamp newer than the baseline, or a
-    /// working→idle edge) — a chat with no row yet, or an idle row identical
-    /// to the baseline, is a run that has not started and keeps waiting.
+    /// working→idle edge, or a working row that is then retired) — a chat
+    /// with no row yet, or an idle row identical to the baseline, is a run
+    /// that has not started and keeps waiting.
     /// Without `expect_turn` the current posture is answered immediately
     /// unless the chat is working.
     pub async fn wait_for_turn(
@@ -429,6 +430,12 @@ impl Zeron {
                     }
                 };
                 let Some(session) = session_for(&sessions, chat) else {
+                    // A row seen Working and then gone was retired: the host
+                    // settles and deletes a finished run's row under one lock,
+                    // so the settled state itself may never be observed.
+                    if saw_working {
+                        return Ok((TurnOutcome::Completed, last));
+                    }
                     // No row at all: the chat never ran. With a send in
                     // flight the row appears when the host picks it up.
                     if expect_turn {
@@ -632,6 +639,45 @@ mod tests {
             .snapshot(methods::WATCH_DEVICES, json!({}))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_working_row_that_is_retired_ends_the_wait() {
+        use futures::StreamExt;
+        // The host settles a finished run and deletes its row under one lock,
+        // so the watch can go straight from Working to no row at all.
+        struct Service;
+        #[async_trait::async_trait]
+        impl zeron_rpc::RpcService for Service {
+            async fn handle(
+                &self,
+                method: &str,
+                _: Value,
+            ) -> Result<zeron_rpc::RpcReply, RpcError> {
+                assert_eq!(method, methods::WATCH_SESSIONS);
+                let working = json!([{
+                    "chatId": "c-1", "deviceId": "dev", "status": "working", "startedAt": null,
+                    "updatedAt": Utc::now(),
+                }]);
+                Ok(zeron_rpc::RpcReply::Stream(
+                    futures::stream::iter([working, json!([])])
+                        .chain(futures::stream::pending())
+                        .boxed(),
+                ))
+            }
+        }
+        let rpc = zeron_rpc::memory_client(Arc::new(Service));
+        let client = Zeron::with_client(rpc, Origin::default());
+        let (outcome, last) = client
+            .wait_for_turn(&chat("c-1", None), None, true, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            TurnOutcome::Completed,
+            "a retired run must not wait out the timeout"
+        );
+        assert_eq!(last.map(|s| s.status), Some(SessionStatus::Working));
     }
 
     fn chat(id: &str, title: Option<&str>) -> Chat {

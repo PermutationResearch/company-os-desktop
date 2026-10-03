@@ -155,6 +155,12 @@ struct Inner {
     /// chat_id → broadcast hub (retained across runs so subscribers survive turns).
     hubs: Mutex<HashMap<String, broadcast::Sender<JournaledEvent>>>,
     statuses: Mutex<HashMap<String, Session>>,
+    /// chat_id → the chat's most recent naturally completed turn. A session
+    /// row is the projection of one live child and is deleted at teardown;
+    /// the completion marker is a chat-level fact that must survive that
+    /// deletion so the chat's next row (a queued follow-up's run) carries it
+    /// forward instead of reading as "never completed".
+    completed_turns: Mutex<HashMap<String, String>>,
     sessions_tx: watch::Sender<Vec<Session>>,
     /// Last dispatched request per chat — the steer→new-turn fallback re-derives its
     /// run config from this (chat config rows land with the workspace doc in M4).
@@ -202,6 +208,7 @@ impl SessionsEngine {
                 runs: Mutex::new(HashMap::new()),
                 hubs: Mutex::new(HashMap::new()),
                 statuses: Mutex::new(HashMap::new()),
+                completed_turns: Mutex::new(HashMap::new()),
                 sessions_tx,
                 last_requests: Mutex::new(HashMap::new()),
                 harness_sessions: Mutex::new(HashMap::new()),
@@ -279,6 +286,13 @@ impl SessionsEngine {
 
     pub fn session_status(&self, chat_id: &str) -> Option<Session> {
         lock(&self.inner.statuses).get(chat_id).cloned()
+    }
+
+    /// The chat's most recent naturally completed turn. Unlike
+    /// [`Self::session_status`], this outlives the torn-down child whose row
+    /// first published it.
+    pub fn last_completed_turn(&self, chat_id: &str) -> Option<String> {
+        lock(&self.inner.completed_turns).get(chat_id).cloned()
     }
 
     /// Whether this harness takes a prompt *during* a turn, rather than only at
@@ -371,6 +385,7 @@ impl SessionsEngine {
         removed |= lock(&self.inner.hubs).remove(chat_id).is_some();
         removed |= lock(&self.inner.last_requests).remove(chat_id).is_some();
         removed |= lock(&self.inner.harness_sessions).remove(chat_id).is_some();
+        removed |= lock(&self.inner.completed_turns).remove(chat_id).is_some();
 
         let removed_status = {
             let mut statuses = lock(&self.inner.statuses);
@@ -1214,10 +1229,17 @@ impl Inner {
         let now = Utc::now();
         let session = {
             let mut statuses = lock(&self.statuses);
+            let mut completed_turns = lock(&self.completed_turns);
+            if let Some(turn) = &completed_turn {
+                completed_turns.insert(chat_id.to_string(), turn.clone());
+            }
             let entry = statuses
                 .entry(chat_id.to_string())
                 .or_insert_with(|| Session {
-                    last_completed_turn: None,
+                    // A new row for a chat whose earlier child was torn down
+                    // keeps that child's completion: queue handoffs must not
+                    // erase the marker notifications are keyed on.
+                    last_completed_turn: completed_turns.get(chat_id).cloned(),
                     chat_id: chat_id.to_string(),
                     device_id: self.device_id.clone(),
                     status,
@@ -1408,9 +1430,25 @@ impl Inner {
     }
 
     fn remove_run(&self, chat_id: &str, run_id: &str) {
+        self.retire_run(chat_id, run_id, None);
+    }
+
+    /// Remove a run whose child is gone. `settle` publishes the run's final
+    /// status and completion marker first, in the same critical section as
+    /// the projection delete: settling after the run lock is released would
+    /// resurrect the deleted row, or overwrite a replacement run's Working.
+    fn retire_run(
+        &self,
+        chat_id: &str,
+        run_id: &str,
+        settle: Option<(SessionStatus, Option<String>)>,
+    ) {
         let mut runs = lock(&self.runs);
         if runs.get(chat_id).is_some_and(|h| h.run_id == run_id) {
             runs.remove(chat_id);
+            if let Some((status, completed_turn)) = settle {
+                self.set_status_with_completion(chat_id, status, false, completed_turn);
+            }
             // Keep the run lock through both projection removals. A new
             // dispatch cannot publish Working until the old child's delete
             // tombstone is ordered first, so teardown cannot erase a
@@ -3001,8 +3039,11 @@ async fn drive_run(
         .filter(|h| h.run_id == run_id)
         .map(|h| std::mem::take(&mut *lock(&h.routed_steers)).into())
         .unwrap_or_default();
-    inner.remove_run(&chat_id, &run_id);
-    inner.set_status_with_completion(&chat_id, final_status, false, final_completed_turn);
+    inner.retire_run(
+        &chat_id,
+        &run_id,
+        Some((final_status, final_completed_turn)),
+    );
     if !interrupted && !orphans.is_empty() {
         // The dying run accepted these into its mailbox but never confirmed a
         // Steered boundary (idle-reaper race, a mid-turn error discarding

@@ -2817,27 +2817,46 @@ impl Shell {
         // still ring immediately. Output settings do not affect the baseline.
         {
             let now = Utc::now();
+            // `None` state: the chat's row vanished since the last pass.
             type Ping = (
                 String,
-                crate::sound::SessionNotificationState,
+                Option<crate::sound::SessionNotificationState>,
                 bool,
                 Option<String>,
                 bool,
             );
             let (sessions, connectivity, connectivity_observed) = {
                 let state = state.read(cx);
-                let sessions: Vec<Ping> = state
+                let ping = |chat_id: &str, status| {
+                    let send_pending = state.send_pending(chat_id, now);
+                    let chat = state.chats.iter().find(|c| c.id == chat_id);
+                    let title = chat.and_then(|c| c.title.clone());
+                    let notify = chat.is_some_and(|c| c.parent_chat_id.is_none());
+                    (chat_id.to_owned(), status, send_pending, title, notify)
+                };
+                let mut sessions: Vec<Ping> = state
                     .sessions
                     .iter()
                     .map(|s| {
-                        let status = crate::sound::SessionNotificationState::new(s, now);
-                        let send_pending = state.send_pending(&s.chat_id, now);
-                        let chat = state.chats.iter().find(|c| c.id == s.chat_id);
-                        let title = chat.and_then(|c| c.title.clone());
-                        let notify = chat.is_some_and(|c| c.parent_chat_id.is_none());
-                        (s.chat_id.clone(), status, send_pending, title, notify)
+                        ping(
+                            &s.chat_id,
+                            Some(crate::sound::SessionNotificationState::new(s, now)),
+                        )
                     })
                     .collect();
+                // A vanished row this window asked to stop was interrupted,
+                // not finished: like a pending send, that consumes the ping.
+                let composer = self.composer.read(cx);
+                sessions.extend(
+                    self.sound_prev
+                        .keys()
+                        .filter(|id| !state.sessions.iter().any(|s| &s.chat_id == *id))
+                        .map(|id| {
+                            let mut vanished = ping(id, None);
+                            vanished.2 |= composer.is_interrupting(id);
+                            vanished
+                        }),
+                );
                 (
                     sessions,
                     state.connectivity.state,
@@ -2850,13 +2869,19 @@ impl Shell {
             // Zeron; the sidebar dot carries the rest.
             let app_focused = cx.active_window().is_some();
             for (chat_id, status, send_pending, title, notify) in sessions {
-                let prev = self.sound_prev.insert(chat_id.clone(), status.clone());
+                let sound = match status {
+                    Some(status) => self
+                        .sound_prev
+                        .insert(chat_id.clone(), status.clone())
+                        .and_then(|prev| status.sound_since(&prev, send_pending)),
+                    None => self
+                        .sound_prev
+                        .remove(&chat_id)
+                        .and_then(|prev| prev.sound_on_removal(send_pending)),
+                };
                 // Keep side-chat baselines current, but never emit their
                 // completion, input-request, or failure sounds/banners.
-                if notify
-                    && let Some(prev) = prev
-                    && let Some(sound) = status.sound_since(&prev, send_pending)
-                {
+                if notify && let Some(sound) = sound {
                     if self.settings.session_sound_enabled(sound) {
                         let should_play = sound != crate::sound::Sound::Attention
                             || self

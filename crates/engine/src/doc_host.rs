@@ -4989,16 +4989,30 @@ impl DocHost {
                 if c.status == SessionCommandStatus::Pending
                     && !skipped.contains(&c.id)
                     && is_processed(&c.id)
-                    && !lock(&self.inner.executing).contains(&c.id)
+                    // Claim it as a drain would. A concurrent drain claims
+                    // before marking processed and writes the outcome before
+                    // releasing, so a successful claim means nobody is
+                    // executing it and any finished run is already in the doc.
+                    && lock(&self.inner.executing).insert(c.id.clone())
                 {
-                    tracing::warn!(chat = %handle.chat_id, command = %c.id,
-                        "command consumed but never resolved (crash mid-execute?); rejecting");
-                    self.resolve_command(
-                        handle,
-                        &c.id,
-                        SessionCommandStatus::Rejected,
-                        Some("interrupted before completion — retry to send again"),
-                    );
+                    // `commands` is a snapshot from before that drain may have
+                    // finished; only a command STILL pending is dead. Writing
+                    // Rejected over a stale Pending erased real outcomes.
+                    let still_pending = handle.doc.read_commands().is_ok_and(|live| {
+                        live.iter()
+                            .any(|l| l.id == c.id && l.status == SessionCommandStatus::Pending)
+                    });
+                    if still_pending {
+                        tracing::warn!(chat = %handle.chat_id, command = %c.id,
+                            "command consumed but never resolved (crash mid-execute?); rejecting");
+                        self.resolve_command(
+                            handle,
+                            &c.id,
+                            SessionCommandStatus::Rejected,
+                            Some("interrupted before completion — retry to send again"),
+                        );
+                    }
+                    lock(&self.inner.executing).remove(&c.id);
                     skipped.insert(c.id.clone());
                 }
             }

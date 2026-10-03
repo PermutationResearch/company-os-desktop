@@ -787,7 +787,14 @@ async fn queued_text_waits_for_a_steerable_turn_even_with_legacy_policy() {
     .await;
     assert_eq!(queue_texts(&core), vec!["second queued"]);
     assert!(!user_messages(&core).iter().any(|m| m == "second queued"));
-    harness.finish.send(()).unwrap();
+    // The user row lands before its run subscribes to `finish`, and the
+    // opening run's receiver is already gone: a send in that gap reaches no
+    // one. Retry until the first queued run is listening.
+    wait_for(
+        || harness.finish.send(()).is_ok(),
+        "first queued run to subscribe",
+    )
+    .await;
     wait_for(
         || user_messages(&core).iter().any(|m| m == "second queued"),
         "second queued turn",
@@ -1768,9 +1775,15 @@ async fn queue_completion_markers_distinguish_normal_turns_from_interrupts() {
             !send_now,
             "only a naturally completed predecessor should notify"
         );
+        // The predecessor's child was torn down before the follow-up's row
+        // appeared; the chat-level marker and the new row must agree.
+        assert_eq!(core.sessions.last_completed_turn(CHAT), first_completion);
         harness.finish.send(()).unwrap();
+        // The follow-up's finite child exits right after Done, deleting its
+        // row, so read the chat-level marker that outlives the projection.
+        let latest = || core.sessions.last_completed_turn(CHAT);
         wait_for(
-            || completion().is_some() && completion() != first_completion,
+            || latest().is_some() && latest() != first_completion,
             "follow-up completion marker",
         )
         .await;

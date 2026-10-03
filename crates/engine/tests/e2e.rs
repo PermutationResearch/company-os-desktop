@@ -540,6 +540,21 @@ fn command_status(core: &EngineCore, id: &str) -> Option<(SessionCommandStatus, 
         .map(|c| (c.status, c.resolution))
 }
 
+/// The host writes a command's outcome after its engine call returns, while
+/// the run it unblocked (an answered question, an interrupt's abort stamp)
+/// can land in the transcript first. Wait for the outcome to leave Pending.
+async fn settled_command_status(
+    core: &EngineCore,
+    id: &str,
+) -> Option<(SessionCommandStatus, Option<String>)> {
+    wait_for(
+        || command_status(core, id).is_some_and(|(s, _)| s != SessionCommandStatus::Pending),
+        "command outcome",
+    )
+    .await;
+    command_status(core, id)
+}
+
 #[tokio::test]
 async fn queued_run_command_executes_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
@@ -758,7 +773,7 @@ async fn interrupt_stamps_streaming_entry_aborted() {
         other => panic!("unexpected part {other:?}"),
     }
     assert_eq!(
-        command_status(&core, "cmd-int-1"),
+        settled_command_status(&core, "cmd-int-1").await,
         Some((SessionCommandStatus::Applied, None))
     );
     // Journal closed with a Done — nothing left to recover.
@@ -811,10 +826,9 @@ async fn interrupt_is_scoped_to_the_target_chat() {
     .await;
 
     assert!(core.sessions.interrupt(CHAT_A).await.unwrap());
-    assert_eq!(
-        core.sessions.session_status(CHAT_A).map(|s| s.status),
-        Some(SessionStatus::Idle)
-    );
+    // `interrupt` returns once A's run has settled; its child is torn down,
+    // so A's session projection is gone rather than parked Idle.
+    assert_eq!(core.sessions.session_status(CHAT_A).map(|s| s.status), None);
     assert!(
         entries_for(&core, CHAT_A)
             .iter()
@@ -840,9 +854,17 @@ async fn interrupt_is_scoped_to_the_target_chat() {
     );
     release_b.notify_one();
 
+    // B's finite child completes, parks, and exits; teardown then removes its
+    // projection. The Complete (not Aborted) entry below proves A's interrupt
+    // never reached B.
     wait_for(
-        || core.sessions.session_status(CHAT_B).map(|s| s.status) == Some(SessionStatus::Idle),
-        "chat B to complete independently",
+        || {
+            core.sessions.session_status(CHAT_B).is_none()
+                && entries_for(&core, CHAT_B)
+                    .iter()
+                    .any(|entry| entry.status == Some(MessageStatus::Complete))
+        },
+        "chat B to complete independently and tear down",
     )
     .await;
 
@@ -1609,7 +1631,7 @@ async fn respond_input_resolves_pending_question() {
     )
     .await;
     assert_eq!(
-        command_status(&core, "cmd-answer-1"),
+        settled_command_status(&core, "cmd-answer-1").await,
         Some((SessionCommandStatus::Applied, None))
     );
     // The input part is marked resolved in the doc.
@@ -2130,7 +2152,7 @@ async fn harness_emitted_input_twin_is_dropped_and_answer_resumes() {
     )
     .await;
     assert_eq!(
-        command_status(&core, "cmd-answer-twin"),
+        settled_command_status(&core, "cmd-answer-twin").await,
         Some((SessionCommandStatus::Applied, None))
     );
     assert!(entries(&core).iter().any(|e| {
@@ -3027,12 +3049,10 @@ async fn generated_image_is_materialized_before_publication_and_survives_reopen(
         .dispatch(CHAT, HarnessId::Mock, run_request("image"), None)
         .await
         .unwrap();
+    // `dispatch` publishes Working before returning, so a missing projection
+    // means the finite child has completed and been torn down.
     wait_for(
-        || {
-            sessions
-                .session_status(CHAT)
-                .is_some_and(|s| s.status == SessionStatus::Idle)
-        },
+        || sessions.session_status(CHAT).is_none(),
         "image completion",
     )
     .await;
@@ -3050,7 +3070,9 @@ async fn generated_image_is_materialized_before_publication_and_survives_reopen(
         })
         .collect();
     assert_eq!(images.len(), 1);
-    assert!(std::path::Path::new(&images[0]).starts_with(uploads.dir()));
+    // The import publishes a canonical path; tempdirs can sit behind a
+    // symlink (macOS `/var` -> `/private/var`), so compare canonical forms.
+    assert!(std::path::Path::new(&images[0]).starts_with(uploads.dir().canonicalize().unwrap()));
     let serialized = serde_json::to_string(&journal.replay(CHAT, 0).unwrap()).unwrap();
     assert!(!serialized.contains(source.to_str().unwrap()));
     assert!(!serialized.contains("BASE64_SENTINEL"));
@@ -3072,12 +3094,10 @@ async fn generated_image_is_materialized_before_publication_and_survives_reopen(
         .dispatch(CHAT, HarnessId::Mock, run_request("resume"), None)
         .await
         .unwrap();
+    // `dispatch` publishes Working before returning, so a missing projection
+    // means the finite child has completed and been torn down.
     wait_for(
-        || {
-            sessions
-                .session_status(CHAT)
-                .is_some_and(|s| s.status == SessionStatus::Idle)
-        },
+        || sessions.session_status(CHAT).is_none(),
         "resume completion",
     )
     .await;

@@ -267,7 +267,7 @@ async fn turn(core: &EngineCore, cwd: &std::path::Path, live: bool, second: bool
     wait(|| {
         core.sessions
             .session_status(CHAT)
-            .is_some_and(|s| s.status == SessionStatus::Idle)
+            .is_none_or(|s| s.status == SessionStatus::Idle)
             && core
                 .doc_host
                 .open(CHAT)

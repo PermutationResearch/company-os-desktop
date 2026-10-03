@@ -353,6 +353,15 @@ impl SessionNotificationState {
         }
         None
     }
+
+    /// The ping owed when a row vanishes. The engine retires a run by
+    /// publishing its settled status and then deleting the row under one lock,
+    /// so a watcher can observe only the deletion. A row last seen Working
+    /// therefore ended its turn; anything else was already announced (or
+    /// never needed to be). A send in flight consumes it, as above.
+    pub(crate) fn sound_on_removal(&self, send_pending: bool) -> Option<Sound> {
+        (self.indicator == Indicator::Working && !send_pending).then_some(Sound::Done)
+    }
 }
 
 /// The engine already holds raw transport degradation for four seconds before
@@ -450,6 +459,27 @@ mod tests {
             baseline(Indicator::None, None).sound_since(&baseline(Indicator::Working, None), false),
             None
         );
+    }
+
+    #[test]
+    fn a_vanished_working_row_finished_its_turn() {
+        // The engine settles and deletes a retired run's row under one lock,
+        // so a watcher can see Working and then nothing at all.
+        let working = baseline(Indicator::Working, Some("old"));
+        assert_eq!(working.sound_on_removal(false), Some(Sound::Done));
+        assert_eq!(
+            working.sound_on_removal(true),
+            None,
+            "a pending send or a requested stop consumes it"
+        );
+        // Settled rows were already announced when they settled.
+        for settled in [
+            Indicator::None,
+            Indicator::Errored,
+            Indicator::AwaitingInput,
+        ] {
+            assert_eq!(baseline(settled, Some("old")).sound_on_removal(false), None);
+        }
     }
 
     #[test]

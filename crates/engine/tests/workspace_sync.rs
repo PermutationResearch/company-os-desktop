@@ -277,7 +277,19 @@ async fn two_engines_share_a_workspace() {
         }
     };
     wait_for(b_status(SessionStatus::Working), "Working on B").await;
-    wait_for(b_status(SessionStatus::Idle), "Idle on B").await;
+    // Settled on B: an Idle row, or none once A retires the finished child's
+    // projection. The preview check below proves the turn completed.
+    let b_settled = {
+        let ws = b.workspace.clone();
+        move || {
+            !ws.read_sessions().unwrap_or_default().iter().any(|s| {
+                s.chat_id == "chat-1"
+                    && s.device_id == "dev-a"
+                    && s.status == SessionStatus::Working
+            })
+        }
+    };
+    wait_for(b_settled, "settled on B").await;
 
     // Sidebar freshness crossed too: the chat row's preview settles on the
     // assistant's final text (first-120-chars policy).
