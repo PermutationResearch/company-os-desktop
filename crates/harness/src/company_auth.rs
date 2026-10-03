@@ -2010,14 +2010,27 @@ mod tests {
             let listener = TcpListener::bind(address)
                 .await
                 .expect("start delayed Company OS listener");
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut bytes = Vec::new();
-            let mut buffer = [0_u8; 4096];
-            while !bytes.windows(4).any(|part| part == b"\r\n\r\n") {
-                let count = stream.read(&mut buffer).await.unwrap();
-                assert!(count > 0, "client closed before sending HTTP headers");
-                bytes.extend_from_slice(&buffer[..count]);
-            }
+            // A running Zeron app's preview discovery probes freshly bound
+            // loopback ports with a bare `HEAD /`; answer those and keep
+            // waiting for the desktop's principal-session request.
+            let mut stream = loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                while !bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let count = stream.read(&mut buffer).await.unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..count]);
+                }
+                if String::from_utf8_lossy(&bytes).contains("/principal-session") {
+                    break stream;
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+            };
             let body = serde_json::to_vec(&serde_json::json!({
                 "company_id": company_id,
                 "principal": "owner",

@@ -8921,11 +8921,18 @@ mod tests {
             &broker,
             format!(
                 "#!/bin/sh\n\
+                 if [ \"$1\" = \"--version\" ]; then\n\
+                   echo 'company-os-provider-broker 0.0.0-test'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = \"--readiness-batch\" ]; then\n\
+                   exit 1\n\
+                 fi\n\
                  if [ \"$1\" = \"--readiness\" ]; then\n\
                    printf '%s\\n' '{{\"schema\":\"hsm.company_os.provider_readiness.v1\",\"harness\":\"omp\",\"model\":\"openai-codex/gpt-5.4-mini\",\"status\":\"quota_exhausted\",\"message\":\"Codex subscription usage is exhausted\",\"retryAt\":\"2026-08-23T03:48:54+00:00\"}}'\n\
                    exit 0\n\
                  fi\n\
-                 printf launched > '{}'\n\
+                 printf 'launched: %s' \"$*\" > '{}'\n\
                  exit 97\n",
                 provider_launch_marker.display()
             ),
@@ -8954,7 +8961,11 @@ mod tests {
                 "no governed provider turn, Company OS admission, or MCP call was started"
             )
         );
-        assert!(!provider_launch_marker.exists());
+        assert!(
+            !provider_launch_marker.exists(),
+            "the broker was invoked beyond readiness probes: {:?}",
+            std::fs::read_to_string(&provider_launch_marker).ok()
+        );
     }
 
     #[test]
