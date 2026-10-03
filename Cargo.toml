@@ -104,7 +104,7 @@ clap = { version = "4", features = ["derive"] }
 chrono = { version = "0.4", features = ["serde"] }
 sha2 = "0.10"
 # device plane: release/policy/command signatures, sealed caches, secret handles
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8"] }
 hmac = "0.12"
 base64 = "0.22"
 zeroize = { version = "1", features = ["derive"] }

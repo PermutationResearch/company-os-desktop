@@ -17,6 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+#[cfg(target_os = "macos")]
+mod device_refresh;
+
 const DEFAULT_API_BASE: &str = "http://127.0.0.1:3847";
 const TASK_SCOPE: &str = "company_os:tasks";
 const ACTIVE_COMPANY_SCHEMA_V1: &str = "hsm.company_os.active_company.v1";
@@ -483,6 +486,21 @@ impl TurnReceiptUsage {
 }
 
 impl CompanyOsBinding {
+    /// Keep the saved company selected while its short-lived device principal
+    /// rotates. A revoked device still fails closed at the server exchange.
+    pub async fn ensure_current(self) -> Result<Self, String> {
+        match self.verify().await {
+            Ok(_) => Ok(self),
+            Err(error) if error == "Company OS rejected the principal authorization" => {
+                #[cfg(target_os = "macos")]
+                { device_refresh::renew(&self).await }
+                #[cfg(not(target_os = "macos"))]
+                { Err(error) }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Resolve the explicit environment first, then the repository's protected
     /// local binding and the standard private Company OS bearer file. Missing
     /// material is an ordinary unauthenticated state; the caller can still

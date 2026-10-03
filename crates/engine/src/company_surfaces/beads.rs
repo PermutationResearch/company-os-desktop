@@ -1,6 +1,10 @@
 //! Read the host-bound engineering ledger without syncing or importing tasks.
 
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    path::PathBuf,
+    process::Stdio,
+    time::Duration,
+};
 
 use company_os_viewport::sanitize_public_text;
 use serde_json::Value;
@@ -11,8 +15,8 @@ const MAX_ISSUES: usize = 500;
 const MAX_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(super) async fn read_repository_beads() -> Result<RepositoryBeadsSnapshot, String> {
-    let root = super::env_value("HSMII_HOME").ok_or("Connect a repository before reading Beads")?;
-    let root = Path::new(&root);
+    let root = repository_root().ok_or("Connect a repository before reading Beads")?;
+    let root = root.as_path();
     if !root.is_absolute() || !root.join(".beads").is_dir() {
         return Err("The configured repository has no Beads ledger".into());
     }
@@ -22,7 +26,7 @@ pub(super) async fn read_repository_beads() -> Result<RepositoryBeadsSnapshot, S
         .unwrap_or("Repository");
     // Finder-launched desktop apps may not inherit the login shell's PATH.
     let installed_br = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .and_then(|home| {
             [home.join(".local/bin/br"), home.join(".cargo/bin/br")]
                 .into_iter()
@@ -70,6 +74,20 @@ pub(super) async fn read_repository_beads() -> Result<RepositoryBeadsSnapshot, S
     tokio::time::timeout(Duration::from_secs(8), read)
         .await
         .map_err(|_| "Beads took too long to respond".to_owned())?
+}
+
+fn repository_root() -> Option<PathBuf> {
+    if let Some(root) = super::env_value("HSMII_HOME") {
+        return Some(PathBuf::from(root));
+    }
+    // Finder does not inherit the login shell's environment. The installed
+    // bundle already records the verified source checkout for its launcher;
+    // use that same pointer for this read-only repository view.
+    let executable = std::env::current_exe().ok()?;
+    let pointer = executable.parent()?.parent()?.join("Resources/hsmii-home");
+    let root = std::fs::read_to_string(pointer).ok()?;
+    let root = root.trim();
+    (!root.is_empty()).then(|| PathBuf::from(root))
 }
 
 fn public_text(value: &str, limit: usize) -> String {
