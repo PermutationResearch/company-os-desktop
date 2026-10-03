@@ -39,6 +39,21 @@ fn fixture_path() -> PathBuf {
     path
 }
 
+/// The scripted generic ACP peer whose `scenario:*` prompts drive the
+/// silence/dropped-reply cases.
+fn fake_acp_path() -> PathBuf {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("fake-acp.sh");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+    }
+    path
+}
+
 fn request(prompt: &str) -> RunRequest {
     RunRequest {
         mcp: None,
@@ -122,7 +137,14 @@ async fn run_and_collect(
     timeout: Duration,
 ) -> Vec<(std::time::Instant, AgentEvent)> {
     let (controls, _steer, _token) = controls();
-    let harness = harness.with_executable(fixture_path());
+    // `scenario:*` prompts belong to the scripted fake-acp peer; everything
+    // else drives the stateful lifecycle peer.
+    let fixture = if prompt.starts_with("scenario:") {
+        fake_acp_path()
+    } else {
+        fixture_path()
+    };
+    let harness = harness.with_executable(fixture);
     let stream = harness
         .run(request(prompt), controls)
         .await

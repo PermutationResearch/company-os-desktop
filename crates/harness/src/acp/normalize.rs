@@ -204,6 +204,11 @@ fn split_task_title(title: &str) -> Option<(Option<String>, Option<String>)> {
 /// arguments look like. Only marker 1 outranks the declared kind, because it
 /// names the tool rather than inferring it.
 fn task_call(update: &Value) -> Option<ToolCall> {
+    // Grok's spawn_subagent has its own chip naming ("Agent: {description}")
+    // that its subagent tab and disk-transcript tail key on.
+    if xai_tool_name(update) == Some("spawn_subagent") {
+        return None;
+    }
     let raw = update.get("rawInput").filter(|v| !v.is_null());
     let field = |key: &str| -> Option<String> {
         raw.and_then(|r| r.get(key))
@@ -651,7 +656,13 @@ pub(crate) fn map_update(update: &Value) -> Vec<AgentEvent> {
         // tokens: mapping it to `Usage` would corrupt the rate-limit probes,
         // which is why it mapped to nothing until `ContextWindow` existed to
         // carry it honestly. Frames without both numbers still map to nothing.
-        "usage_update" => context_window_event(update).into_iter().collect(),
+        // One frame feeds both gauges: the session-row context window (both
+        // numbers required) and the transcript's context usage, where a
+        // missing field preserves the previous measurement.
+        "usage_update" => context_window_event(update)
+            .into_iter()
+            .chain(context_usage_event(update))
+            .collect(),
         "current_mode_update" | "config_option_update" | "session_info_update" => Vec::new(),
         _ => Vec::new(),
     }
@@ -670,6 +681,16 @@ fn context_window_event(update: &Value) -> Option<AgentEvent> {
         used_tokens,
         window_tokens,
     })
+}
+
+/// The transcript context-usage measurement carried by `usage_update`.
+fn context_usage_event(update: &Value) -> Option<AgentEvent> {
+    let tokens = update.get("used").and_then(Value::as_u64);
+    let window = ["max", "limit", "size", "contextWindow", "context_window"]
+        .iter()
+        .find_map(|key| update.get(*key).and_then(Value::as_u64))
+        .filter(|n| *n > 0);
+    (tokens.is_some() || window.is_some()).then_some(AgentEvent::ContextUsage { tokens, window })
 }
 
 /// A terminal `status` on a tool_call/tool_call_update resolves the call:
@@ -1187,10 +1208,16 @@ mod tests {
         let update = json!({"sessionUpdate": "usage_update", "used": 21429, "size": 200000});
         assert_eq!(
             map_update(&update),
-            vec![AgentEvent::ContextWindow {
-                used_tokens: 21429,
-                window_tokens: 200_000,
-            }]
+            vec![
+                AgentEvent::ContextWindow {
+                    used_tokens: 21429,
+                    window_tokens: 200_000,
+                },
+                AgentEvent::ContextUsage {
+                    tokens: Some(21429),
+                    window: Some(200_000),
+                },
+            ]
         );
         // A cost-bearing terminal frame still carries the gauge.
         let with_cost = json!({
@@ -1201,16 +1228,32 @@ mod tests {
         });
         assert_eq!(
             map_update(&with_cost),
-            vec![AgentEvent::ContextWindow {
-                used_tokens: 30000,
-                window_tokens: 200_000,
-            }]
+            vec![
+                AgentEvent::ContextWindow {
+                    used_tokens: 30000,
+                    window_tokens: 200_000,
+                },
+                AgentEvent::ContextUsage {
+                    tokens: Some(30000),
+                    window: Some(200_000),
+                },
+            ]
         );
-        // Numerator with no denominator, or a zero window: nothing to draw.
-        assert!(map_update(&json!({"sessionUpdate": "usage_update", "used": 10})).is_empty());
-        assert!(
-            map_update(&json!({"sessionUpdate": "usage_update", "used": 10, "size": 0})).is_empty()
+        // Numerator with no denominator, or a zero window: no window gauge,
+        // but the transcript keeps the token count (window preserved).
+        let partial = AgentEvent::ContextUsage {
+            tokens: Some(10),
+            window: None,
+        };
+        assert_eq!(
+            map_update(&json!({"sessionUpdate": "usage_update", "used": 10})),
+            vec![partial.clone()]
         );
+        assert_eq!(
+            map_update(&json!({"sessionUpdate": "usage_update", "used": 10, "size": 0})),
+            vec![partial]
+        );
+        assert!(map_update(&json!({"sessionUpdate": "usage_update"})).is_empty());
     }
 
     #[test]

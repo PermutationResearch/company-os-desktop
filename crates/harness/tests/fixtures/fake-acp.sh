@@ -436,6 +436,28 @@ case "$promptline" in
   emit "{\"id\":$pid,\"result\":{\"stopReason\":\"end_turn\"}}"
   ;;
 
+*scenario:quiet-starve*)
+  # A dropped prompt response with no adapter-specific evidence: content
+  # streamed, no open tool, then silence until the stream's 8s EOF. Silence
+  # is not a turn boundary, so the harness must not settle early; the child
+  # exit surfaces as an error.
+  update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}'
+  sleep 8
+  exit 0
+  ;;
+
+*scenario:quiet-thinking*)
+  # Every tool RESOLVED, then a long silent thinking stretch, then the turn
+  # continues and ends normally. This "looks finished" state must hold until
+  # the authoritative prompt response (the 2026-08-13 false settle).
+  update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}'
+  update '{"sessionUpdate":"tool_call","toolCallId":"th-1","title":"quick read","kind":"read","status":"pending","rawInput":{"path":"/w/src/x.rs"}}'
+  update '{"sessionUpdate":"tool_call_update","toolCallId":"th-1","status":"completed","content":[]}'
+  sleep 4
+  update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"finished"}}'
+  emit "{\"id\":$pid,\"result\":{\"stopReason\":\"end_turn\"}}"
+  ;;
+
 *scenario:interrupt*)
   update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}'
   read -r intline || exit 1
