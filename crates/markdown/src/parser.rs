@@ -130,6 +130,10 @@ pub enum Block {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskItem {
     pub state: TaskState,
+    /// The GFM checkbox this item was promoted from (`[ ]`/`[x]` and its
+    /// source range), so editable previews can still toggle it. `None` for
+    /// items from a structured `task-list` fence, which have no checkbox.
+    pub marker: Option<TaskMarker>,
     pub content: Vec<Block>,
 }
 
@@ -846,6 +850,7 @@ fn parse_task_list_value(value: &Value) -> Option<Block> {
         };
         items.push(TaskItem {
             state,
+            marker: None,
             content: vec![Block::Paragraph {
                 runs: plain_runs(label),
             }],
@@ -873,6 +878,9 @@ fn task_list_from_items(items: &[Vec<Block>]) -> Option<Vec<TaskItem>> {
         } else {
             return None;
         };
+        // The checkbox run carries the marker's source range; keep it before
+        // the run is stripped, or toggling from a preview has nothing to edit.
+        let marker = first.style.task.clone();
         let mut content = item.to_vec();
         let Block::Paragraph { runs } = &mut content[0] else {
             return None;
@@ -881,7 +889,11 @@ fn task_list_from_items(items: &[Vec<Block>]) -> Option<Vec<TaskItem>> {
         if runs[0].text.is_empty() {
             runs.remove(0);
         }
-        out.push(TaskItem { state, content });
+        out.push(TaskItem {
+            state,
+            marker,
+            content,
+        });
     }
     Some(out)
 }
@@ -1619,6 +1631,12 @@ mod tests {
                 Block::BlockQuote { children } => {
                     children.iter().for_each(|block| collect(block, tasks))
                 }
+                // Unordered task lists are promoted to plan blocks; their
+                // checkboxes ride on each item.
+                Block::TaskList { items, .. } => items.iter().for_each(|item| {
+                    tasks.extend(item.marker.clone());
+                    item.content.iter().for_each(|block| collect(block, tasks))
+                }),
                 _ => {}
             }
         }

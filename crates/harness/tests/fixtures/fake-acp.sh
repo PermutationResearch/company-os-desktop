@@ -180,6 +180,13 @@ case "$promptline" in
   # prompt in flight, then announces its end with the turn-ended extension.
   # The sleep orders it AFTER the prompt response settles (responses resolve
   # through a different channel than notifications and can race).
+  sleep 1
+  update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"background finished"}}'
+  emit "{\"method\":\"_session/turn_ended\",\"params\":{\"sessionId\":\"$SID\",\"stopReason\":\"end_turn\"}}"
+  # Another session's marker must map to nothing.
+  emit "{\"method\":\"_session/turn_ended\",\"params\":{\"sessionId\":\"other\",\"stopReason\":\"end_turn\"}}"
+  ;;
+
 *scenario:prompt-complete-hang*)
   # The grok field hang: the turn really finishes — prompt_complete fires
   # with the echoed _meta.promptId — but the session/prompt RPC is NEVER

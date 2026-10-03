@@ -891,6 +891,22 @@ fn render_task_list(
                         .border_color(theme.text_faint)
                         .into_any_element(),
                 };
+                // An item promoted from a GFM checkbox stays editable where the
+                // host supplies a toggle (file previews); transcripts don't.
+                let toggle = opts.tasks.as_ref().and_then(|ui| ui.toggle.clone());
+                let marker: AnyElement = match (item.marker.clone(), toggle) {
+                    (Some(task), Some(toggle)) => div()
+                        .id(SharedString::from(format!(
+                            "{}-task-{top_ix}-{ix}-{item_ix}",
+                            opts.row_key
+                        )))
+                        .flex_none()
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| (toggle)(&task, window, cx))
+                        .child(marker)
+                        .into_any_element(),
+                    _ => marker,
+                };
                 div()
                     .flex()
                     .items_start()
