@@ -675,7 +675,7 @@ impl CompanyHomePage {
             let result = engine
                 .client()
                 .call(
-                    methods::READ_WORKSPACE_FILE,
+                    methods::READ_COMPANY_WORKSPACE_FILE,
                     serde_json::json!({ "path": path }),
                 )
                 .await
@@ -809,7 +809,7 @@ impl CompanyHomePage {
             let result = engine
                 .client()
                 .call(
-                    methods::WRITE_WORKSPACE_FILE,
+                    methods::WRITE_COMPANY_WORKSPACE_FILE,
                     serde_json::json!({ "path": path, "content": content }),
                 )
                 .await
@@ -3376,7 +3376,7 @@ async fn load_evidence_document(
         let workspace = engine
             .client()
             .call(
-                methods::READ_WORKSPACE_FILE,
+                methods::READ_COMPANY_WORKSPACE_FILE,
                 serde_json::json!({ "path": source.path }),
             )
             .await;

@@ -137,6 +137,13 @@ pub mod methods {
     /// List one bounded directory beneath the server-configured company
     /// workspace root. The renderer can never select an absolute host path.
     pub const LIST_WORKSPACE_FILES: &str = "ListWorkspaceFiles";
+    /// Read one file beneath the server-configured company workspace root.
+    /// Distinct from the device-local [`READ_WORKSPACE_FILE`]: sharing that
+    /// wire name let the Company OS surface claim every local file read.
+    pub const READ_COMPANY_WORKSPACE_FILE: &str = "ReadCompanyWorkspaceFile";
+    /// Submit a governed edit to one company workspace file (see
+    /// [`READ_COMPANY_WORKSPACE_FILE`] for why it is not `WriteWorkspaceFile`).
+    pub const WRITE_COMPANY_WORKSPACE_FILE: &str = "WriteCompanyWorkspaceFile";
     /// Read one bounded, digest-verified Company OS evidence artifact.
     pub const READ_COMPANY_EVIDENCE: &str = "ReadCompanyEvidence";
     /// Accept an advisory follow-up through Company OS' task/action route.
@@ -660,6 +667,14 @@ mod tests {
     #[test]
     fn company_surface_rpc_method_names_are_stable() {
         assert_eq!(methods::READ_COMPANY_AGENTS, "ReadCompanyAgents");
+        assert_eq!(
+            methods::READ_COMPANY_WORKSPACE_FILE,
+            "ReadCompanyWorkspaceFile"
+        );
+        assert_eq!(
+            methods::WRITE_COMPANY_WORKSPACE_FILE,
+            "WriteCompanyWorkspaceFile"
+        );
         assert_eq!(methods::READ_COMPANY_SKILLS, "ReadCompanySkills");
         assert_eq!(methods::READ_COMPANY_CONNECTORS, "ReadCompanyConnectors");
         assert_eq!(methods::QUERY_COMPANY_TRACES, "QueryCompanyTraces");

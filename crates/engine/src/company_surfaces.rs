@@ -3928,9 +3928,9 @@ impl CompanySurfacesRpc {
                 | methods::SEND_COMPANY_AGENT_GROUP_TURN
                 | methods::WATCH_COMPANY_ACTIVITY
                 | methods::LIST_WORKSPACE_FILES
-                | methods::READ_WORKSPACE_FILE
+                | methods::READ_COMPANY_WORKSPACE_FILE
                 | methods::READ_COMPANY_EVIDENCE
-                | methods::WRITE_WORKSPACE_FILE
+                | methods::WRITE_COMPANY_WORKSPACE_FILE
                 | methods::ACCEPT_COMPANY_FOLLOW_UP
                 | methods::DECIDE_COMPANY_PULSE
                 | methods::READ_COMPANY_AGENTS
@@ -4188,7 +4188,7 @@ impl RpcService for CompanySurfacesRpc {
                         .map_err(RpcError::Failed)?,
                 )
             }
-            methods::READ_WORKSPACE_FILE => {
+            methods::READ_COMPANY_WORKSPACE_FILE => {
                 let params: ReadWorkspaceParams = serde_json::from_value(params)
                     .map_err(|error| RpcError::BadParams(error.to_string()))?;
                 RpcReply::value(
@@ -4218,7 +4218,7 @@ impl RpcService for CompanySurfacesRpc {
                         .map_err(RpcError::Failed)?,
                 )
             }
-            methods::WRITE_WORKSPACE_FILE => {
+            methods::WRITE_COMPANY_WORKSPACE_FILE => {
                 let params: WriteWorkspaceParams = serde_json::from_value(params)
                     .map_err(|error| RpcError::BadParams(error.to_string()))?;
                 RpcReply::value(
@@ -4740,6 +4740,12 @@ mod tests {
     #[tokio::test]
     async fn workspace_listing_is_registered_and_rejects_path_escape_before_network_io() {
         assert!(CompanySurfacesRpc::handles(methods::LIST_WORKSPACE_FILES));
+        assert!(CompanySurfacesRpc::handles(methods::READ_COMPANY_WORKSPACE_FILE));
+        assert!(CompanySurfacesRpc::handles(methods::WRITE_COMPANY_WORKSPACE_FILE));
+        // Device-local file RPCs belong to the engine's workspace service; a
+        // Company OS claim here sends every Files-panel read to the server.
+        assert!(!CompanySurfacesRpc::handles(methods::READ_WORKSPACE_FILE));
+        assert!(!CompanySurfacesRpc::handles(methods::WRITE_WORKSPACE_FILE));
         let rpc = CompanySurfacesRpc::new(CompanySurfacesConfig {
             api_base: "http://127.0.0.1:1".into(),
             company_id: "00000000-0000-0000-0000-000000000001".into(),

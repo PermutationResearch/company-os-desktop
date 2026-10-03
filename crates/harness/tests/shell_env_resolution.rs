@@ -25,6 +25,8 @@ async fn cli_on_login_shell_path_only_is_resolved() {
     write_executable(&shell_bin.join("hermes"), "#!/bin/sh\nexit 0\n");
     write_executable(&shell_bin.join("pi-acp"), "#!/bin/sh\nexit 0\n");
     write_executable(&shell_bin.join("omp"), "#!/bin/sh\nexit 0\n");
+    // The native Claude driver resolves its CLI from the same snapshot.
+    write_executable(&shell_bin.join("claude"), "#!/bin/sh\nexit 0\n");
 
     // A $SHELL whose init shapes PATH — the shape resolution must survive.
     let fake_shell = dir.path().join("fake-shell");
