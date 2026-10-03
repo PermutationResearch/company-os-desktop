@@ -45,6 +45,48 @@ mod executor_connect_tests;
 
 const PRINCIPAL_TOKEN_HEADER: &str = "x-hsm-principal-token";
 const COMPANY_OS_STARTUP_ISSUE_ENV: &str = "COMPANY_OS_DESKTOP_STARTUP_ISSUE_CODE";
+/// How many of the newest group rooms the roster list enriches with members
+/// and last activity; each costs two Company OS reads.
+const GROUP_SUMMARY_LIMIT: usize = 24;
+
+/// A group room's agent members (roster order of membership, names
+/// sanitized) and the time of its newest message, or `null` when the room is
+/// silent. Only `company_agent` members that are still on the roster count:
+/// the human who created the room is not one of its agents.
+fn agent_group_summary(
+    members: &Value,
+    messages: &Value,
+    roster: &[CompanyAgentProjection],
+) -> (Vec<Value>, Value) {
+    let agents = members
+        .get("members")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|member| {
+            member.get("principal_kind").and_then(Value::as_str) == Some("company_agent")
+        })
+        .filter_map(|member| {
+            let principal = member.get("principal").and_then(Value::as_str)?;
+            let agent = roster.iter().find(|agent| agent.agent_id == principal)?;
+            Some(serde_json::json!({
+                "agentId": agent.agent_id,
+                "agentName": sanitize_public_text(&agent.name),
+            }))
+        })
+        .collect();
+    let last_activity_at = messages
+        .get("messages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message.get("created_at").and_then(Value::as_str))
+        .filter_map(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .max()
+        .map(|at| Value::String(at.with_timezone(&chrono::Utc).to_rfc3339()))
+        .unwrap_or(Value::Null);
+    (agents, last_activity_at)
+}
 
 #[derive(Clone)]
 pub struct CompanySurfacesConfig {
@@ -1076,6 +1118,49 @@ impl CompanySurfacesClient {
                     "title": sanitize_public_text(title),
                     "createdAt": channel.get("created_at"),
                 }))
+            })
+            .collect::<Vec<_>>();
+        // The roster list shows who is in each room and when it last moved.
+        // The channel list carries neither, so the newest rooms are enriched
+        // from their member and message routes; a room whose reads fail keeps
+        // its bare row rather than failing the whole list.
+        let Ok(roster) = self.agents(&AgentsParams::default()).await else {
+            return Ok(serde_json::json!({"groups":groups}));
+        };
+        let reads = groups
+            .iter()
+            .take(GROUP_SUMMARY_LIMIT)
+            .map(|group| {
+                let id = group
+                    .get("groupId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                async move {
+                    let members = self.get(&format!("agent-channels/{id}/members")).await;
+                    let messages = self
+                        .get(&format!(
+                            "agent-channels/{id}/messages?after_seq=-1&limit=500"
+                        ))
+                        .await;
+                    members.ok().zip(messages.ok())
+                }
+            })
+            .collect::<Vec<_>>();
+        let summaries = futures::future::join_all(reads).await;
+        let groups = groups
+            .into_iter()
+            .enumerate()
+            .map(|(index, mut group)| {
+                if let Some(Some((members, messages))) = summaries.get(index)
+                    && let Some(object) = group.as_object_mut()
+                {
+                    let (agents, last_activity_at) =
+                        agent_group_summary(members, messages, &roster.agents);
+                    object.insert("agents".into(), Value::Array(agents));
+                    object.insert("lastActivityAt".into(), last_activity_at);
+                }
+                group
             })
             .collect::<Vec<_>>();
         Ok(serde_json::json!({"groups":groups}))
@@ -4443,6 +4528,49 @@ impl RpcService for CompanySurfacesRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_summary_lists_roster_agents_and_the_newest_message_time() {
+        let agent = |id: &str, name: &str| CompanyAgentProjection {
+            agent_id: id.into(),
+            company_id: "c".into(),
+            name: name.into(),
+            role: "worker".into(),
+            title: None,
+            briefing: None,
+            reports_to: None,
+            adapter_type: None,
+            budget_monthly_cents: None,
+            status: "active".into(),
+            sort_order: 0,
+            skill_refs: Vec::new(),
+        };
+        let roster = [agent("a-1", "Hermes"), agent("a-2", "Berdy")];
+        let members = serde_json::json!({"members": [
+            {"principal": "owner@example.com", "principal_kind": "human"},
+            {"principal": "a-2", "principal_kind": "company_agent"},
+            {"principal": "a-9", "principal_kind": "company_agent"},
+            {"principal": "a-1", "principal_kind": "company_agent"},
+        ]});
+        let messages = serde_json::json!({"messages": [
+            {"created_at": "2026-10-03T10:00:00Z"},
+            {"created_at": "2026-10-03T12:30:00+00:00"},
+            {"created_at": "2026-10-03T11:00:00Z"},
+        ]});
+        let (agents, last) = agent_group_summary(&members, &messages, &roster);
+        let names = agents
+            .iter()
+            .map(|agent| agent["agentName"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            ["Berdy", "Hermes"],
+            "humans and agents no longer on the roster are not group agents"
+        );
+        assert_eq!(last, Value::String("2026-10-03T12:30:00+00:00".into()));
+        let (_, silent) = agent_group_summary(&members, &serde_json::json!({}), &roster);
+        assert_eq!(silent, Value::Null, "a silent room has no activity time");
+    }
 
     #[tokio::test]
     async fn startup_issue_clears_when_the_api_recovers() {

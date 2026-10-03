@@ -669,6 +669,13 @@ pub fn canvas_panel_key(space_id: Option<&str>) -> String {
     format!("{CANVAS_PANEL_PREFIX}{}", space_id.unwrap_or(""))
 }
 
+/// A chat runs in a git checkout once the engine has resolved one for its
+/// cwd (`checkoutId`) or the command host captured its repository before a
+/// run (`sourceContext`). Neither is ever set for a non-git folder.
+pub(crate) fn chat_in_git_checkout(chat: &Chat) -> bool {
+    chat.checkout_id.as_deref().is_some_and(|id| !id.is_empty()) || chat.source_context.is_some()
+}
+
 /// Root application state. Reducer methods (`apply_*`, [`Self::session_for`], …)
 /// are plain `&mut self` functions so tests construct the struct directly; gpui
 /// glue ([`Self::bootstrap`], [`Self::select_chat`]) layers subscriptions on top.
@@ -1904,6 +1911,13 @@ impl AppState {
     /// the diff sidebar (owner-stamped, synced — no RPC).
     pub fn selected_space_git(&self) -> bool {
         self.selected_space_row().is_some_and(|s| s.git_detected)
+    }
+
+    /// Does the selected chat run inside a git checkout? Project-less
+    /// sessions have no space to ask, but their cwd can still be a repo; the
+    /// engine stamps `checkoutId` only after `git rev-parse` succeeds there.
+    pub fn selected_chat_in_git_checkout(&self) -> bool {
+        self.selected_chat_row().is_some_and(chat_in_git_checkout)
     }
 
     /// Full display status for a chat (tab dots, Active list). A send in
@@ -3685,6 +3699,38 @@ mod tests {
             last_seen_at: None,
             room_gen: None,
         }
+    }
+
+    #[test]
+    fn a_project_less_chat_in_a_repo_counts_as_a_git_checkout() {
+        let mut plain = chat("c-1", 0, None);
+        plain.cwd = Some("/tmp/not-a-repo".into());
+        assert!(
+            !chat_in_git_checkout(&plain),
+            "a cwd alone does not prove a repository"
+        );
+        let mut resolved = plain.clone();
+        resolved.checkout_id = Some("checkout-1".into());
+        assert!(
+            chat_in_git_checkout(&resolved),
+            "the engine's checkoutId marks a git cwd even without a space"
+        );
+        let mut captured = plain.clone();
+        captured.source_context = Some(zeron_proto::ConversationSourceContext {
+            checkout_id: "checkout-1".into(),
+            repo_root: "/repo".into(),
+            cwd: "/repo".into(),
+            branch: "main".into(),
+            head_sha: None,
+            observed_at: chrono::Utc::now(),
+        });
+        assert!(chat_in_git_checkout(&captured));
+        let mut blank = plain;
+        blank.checkout_id = Some(String::new());
+        assert!(
+            !chat_in_git_checkout(&blank),
+            "an empty id is not a checkout"
+        );
     }
 
     fn space(id: &str, device_id: &str, path: &str, created_min: i64) -> Space {

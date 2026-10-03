@@ -3118,6 +3118,15 @@ impl Shell {
         self.state.read(cx).selected_space_git()
     }
 
+    /// Whether Diffs and History have a repository to show: the selected
+    /// space is git, or the selected chat itself runs in a checkout (a
+    /// project-less session started inside a repo). Both surfaces resolve
+    /// from the chat's own cwd/checkout, never from the space.
+    fn git_surfaces_available(&self, cx: &App) -> bool {
+        let state = self.state.read(cx);
+        state.selected_space_git() || state.selected_chat_in_git_checkout()
+    }
+
     /// The current chat's changes-pane flag (per-session, in-memory), gated on
     /// the space having git at all: a stale per-chat open flag must not reopen
     /// the pane after switching into a non-git space.
@@ -12038,7 +12047,7 @@ impl Shell {
                     )
                     // Git surfaces only where there IS git — the pane itself
                     // no longer gates on it (terminals work anywhere).
-                    .when(self.space_git_detected(cx), |el| {
+                    .when(self.git_surfaces_available(cx), |el| {
                         el.child(row("surface-card-diffs", icons::LIST, "Diffs").on_click(
                             cx.listener(|this, _, window, cx| {
                                 this.add_diff_surface(window, cx);
