@@ -212,6 +212,17 @@ where
                 }
             };
             let headers = String::from_utf8(request[..split].to_vec()).unwrap();
+            // A running Zeron's preview discovery HTTP-probes listeners owned
+            // by processes inside a project, this test binary included. Answer
+            // that bare probe and keep every client request strictly checked.
+            if headers.starts_with("HEAD / HTTP/1.1\r\n")
+                && !headers.to_ascii_lowercase().contains("\r\nauthorization:")
+            {
+                let _ = socket
+                    .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+                continue;
+            }
             assert!(
                 headers
                     .to_ascii_lowercase()
@@ -390,8 +401,7 @@ async fn direct_connector_sign_in_opens_provider_then_saves_through_company_auth
         let begin = start(&rpc).await;
         assert_eq!(begin["status"],"waiting");
         assert!(begin["authorizationUrl"].as_str().unwrap().starts_with("https://accounts.google.com/"), "open provider approval directly");
-        let browser = reqwest::get(callback(&begin,"fixture-state"));
-        let (browser, result) = tokio::join!(browser, rpc_value(&rpc, methods::READ_COMPANY_CONNECTOR_SIGN_IN, serde_json::json!({"sessionId":begin["sessionId"]})));
+        let (browser, result) = deliver_callback(&rpc, &begin, "fixture-state").await;
         assert_eq!(browser.unwrap().status(),200);
         assert_eq!(result["status"],"saved");
         assert!(!result.to_string().contains("must-never-reach-ui"));
@@ -408,14 +418,7 @@ async fn direct_connector_sign_in_opens_provider_then_saves_through_company_auth
 async fn direct_connector_sign_in_rejects_wrong_callback_without_consuming_attempt() {
     fixture(true, "saved", |rpc, requests| async move {
         let begin = start(&rpc).await;
-        let (browser, result) = tokio::join!(
-            reqwest::get(callback(&begin, "wrong-state")),
-            rpc_value(
-                &rpc,
-                methods::READ_COMPANY_CONNECTOR_SIGN_IN,
-                serde_json::json!({"sessionId":begin["sessionId"]})
-            )
-        );
+        let (browser, result) = deliver_callback(&rpc, &begin, "wrong-state").await;
         assert_eq!(browser.unwrap().status(), 400);
         assert_eq!(result["status"], "waiting");
         assert!(
@@ -425,14 +428,7 @@ async fn direct_connector_sign_in_rejects_wrong_callback_without_consuming_attem
                 .iter()
                 .any(|(path, _)| path.contains("/complete "))
         );
-        let (_, result) = tokio::join!(
-            reqwest::get(callback(&begin, "fixture-state")),
-            rpc_value(
-                &rpc,
-                methods::READ_COMPANY_CONNECTOR_SIGN_IN,
-                serde_json::json!({"sessionId":begin["sessionId"]})
-            )
-        );
+        let (_, result) = deliver_callback(&rpc, &begin, "fixture-state").await;
         assert_eq!(result["status"], "saved");
     })
     .await;
@@ -497,14 +493,7 @@ async fn direct_connector_sign_in_cancel_closes_callback_and_preserves_server_de
 async fn direct_connector_sign_in_requires_explicit_account_save_confirmation() {
     fixture(true, "pending", |rpc, _| async move {
         let begin = start(&rpc).await;
-        let (_, result) = tokio::join!(
-            reqwest::get(callback(&begin, "fixture-state")),
-            rpc_value(
-                &rpc,
-                methods::READ_COMPANY_CONNECTOR_SIGN_IN,
-                serde_json::json!({"sessionId":begin["sessionId"]})
-            )
-        );
+        let (_, result) = deliver_callback(&rpc, &begin, "fixture-state").await;
         assert_eq!(
             result["status"], "error",
             "HTTP success does not prove the account was saved"
@@ -520,6 +509,24 @@ async fn start_connector(rpc: &CompanySurfacesRpc, connector: &str) -> Value {
         serde_json::json!({"connectorKey":connector}),
     )
     .await
+}
+
+/// Deliver one browser callback while polling the sign-in the way the UI does.
+/// Each read services at most one loopback connection, and a running Zeron's
+/// preview discovery also probes this test's callback listener, so keep
+/// reading until the browser's own request has been answered.
+async fn deliver_callback(
+    rpc: &CompanySurfacesRpc,
+    begin: &Value,
+    state: &str,
+) -> (reqwest::Result<reqwest::Response>, Value) {
+    let browser = tokio::spawn(reqwest::get(callback(begin, state)));
+    let mut status = poll(rpc, begin).await;
+    while !browser.is_finished() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        status = poll(rpc, begin).await;
+    }
+    (browser.await.expect("browser callback task"), status)
 }
 
 async fn poll(rpc: &CompanySurfacesRpc, begin: &Value) -> Value {
@@ -570,7 +577,7 @@ async fn exact_provider_endpoints_support_loopback_and_provider_specific_pkce() 
             assert_eq!(begin["status"], "waiting", "provider: {provider}");
             let approval = reqwest::Url::parse(begin["authorizationUrl"].as_str().unwrap()).unwrap();
             assert_eq!(approval.as_str().split('?').next().unwrap(), endpoint);
-            let (browser, saved) = tokio::join!(reqwest::get(callback(&begin, "fixture-state")), poll(&rpc, &begin));
+            let (browser, saved) = deliver_callback(&rpc, &begin, "fixture-state").await;
             assert_eq!(browser.unwrap().status(), 200);
             assert_eq!(saved["status"], "saved");
             assert!(saved["message"].as_str().unwrap().contains("has not been tested"));
@@ -847,10 +854,7 @@ async fn saved_message_requires_explicit_boolean_access_verification() {
                     let saved = if server {
                         poll(&rpc, &begin).await
                     } else {
-                        let (browser, saved) = tokio::join!(
-                            reqwest::get(callback(&begin, "fixture-state")),
-                            poll(&rpc, &begin)
-                        );
+                        let (browser, saved) = deliver_callback(&rpc, &begin, "fixture-state").await;
                         assert_eq!(browser.unwrap().status(), 200);
                         saved
                     };

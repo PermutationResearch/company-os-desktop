@@ -1221,8 +1221,8 @@ mod tests {
         test_slot(&registry, HarnessId::Grok, true);
         test_slot(&registry, HarnessId::Hermes, false);
 
-        // Enablement follows detection: the three found CLIs are on with no
-        // prefs file at all, and the missing one is off.
+        // Enablement follows detection: Company OS and the three found CLIs
+        // are on with no prefs file at all, and the missing one is off.
         let flags: Vec<(HarnessId, Option<bool>)> = registry
             .descriptors()
             .into_iter()
@@ -1231,6 +1231,7 @@ mod tests {
         assert_eq!(
             flags,
             vec![
+                (HarnessId::CompanyOs, Some(true)),
                 (HarnessId::ClaudeCode, Some(true)),
                 (HarnessId::Codex, Some(true)),
                 (HarnessId::Grok, Some(true)),
@@ -1246,6 +1247,8 @@ mod tests {
         registry.set_enabled(HarnessId::Grok, true).unwrap();
         registry.set_enabled(HarnessId::Grok, true).unwrap();
         registry.set_enabled(HarnessId::CompanyOs, false).unwrap();
+        registry.set_enabled(HarnessId::Codex, false).unwrap();
+        registry.set_enabled(HarnessId::ClaudeCode, false).unwrap();
         // Grok is the last one standing — refusing keeps the composer usable.
         assert!(registry.set_enabled(HarnessId::Grok, false).is_err());
         assert_eq!(registry.enabled_set(), vec![HarnessId::Grok]);
