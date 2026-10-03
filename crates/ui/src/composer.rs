@@ -11292,7 +11292,12 @@ mod tests {
     #[gpui::test]
     fn enter_on_empty_composer_during_a_live_run_never_interrupts(cx: &mut gpui::TestAppContext) {
         // RpcClient::new spawns its reader on tokio — give the test a reactor.
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        // Current-thread, so RPC activity stays on the deterministic test
+        // scheduler's thread.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let _guard = runtime.enter();
         // The client's write end: any RPC Enter dispatches lands here.
         let (out, mut server_in) = tokio::sync::mpsc::channel::<String>(16);
