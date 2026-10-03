@@ -1096,13 +1096,9 @@ mod tests {
         ] {
             test_slot(&registry, id, true);
         }
-        registry.prefs().enabled = Some(vec![
-            HarnessId::CompanyOs,
-            HarnessId::ClaudeCode,
-            HarnessId::Grok,
-            HarnessId::Hermes,
-            HarnessId::OpenRouter,
-        ]);
+        // Enablement follows detection; the device's opt-out is the only way
+        // an installed brokered adapter is turned off.
+        registry.prefs().disabled = vec![HarnessId::Codex];
 
         assert!(matches!(
             registry.resolve_for_run(HarnessId::Codex),

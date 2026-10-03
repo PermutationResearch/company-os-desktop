@@ -5857,6 +5857,8 @@ mod tests {
                 pickers
                     .models
                     .insert(HarnessId::Codex, Loadable::Ready(vec![model]));
+                // Stands in for the host's ListModels reply.
+                pickers.confirmed_models.insert(HarnessId::Codex);
                 pickers
                     .defaults
                     .toggle_favorite(HarnessId::Codex, "codex-model");
@@ -6702,10 +6704,11 @@ mod tests {
                         &[("standard", "Standard"), ("fast", "Fast")],
                     ),
                 ];
-                pickers.config.harness = Some(HarnessId::Devin);
-                pickers.harnesses = Loadable::Ready(vec![descriptor(HarnessId::Devin, "Devin")]);
+                pickers.config.harness = Some(HarnessId::Omp);
+                pickers.harnesses = Loadable::Ready(vec![descriptor(HarnessId::Omp, "Oh My Pi")]);
+                pickers.confirmed_models.insert(HarnessId::Omp);
                 pickers.models.insert(
-                    HarnessId::Devin,
+                    HarnessId::Omp,
                     Loadable::Ready(vec![
                         bare_model("adaptive", "Adaptive"),
                         fusion,
@@ -6857,10 +6860,11 @@ mod tests {
                         &[("standard", "Standard"), ("fast", "Fast")],
                     ),
                 ];
-                pickers.config.harness = Some(HarnessId::Devin);
-                pickers.harnesses = Loadable::Ready(vec![descriptor(HarnessId::Devin, "Devin")]);
+                pickers.config.harness = Some(HarnessId::Omp);
+                pickers.harnesses = Loadable::Ready(vec![descriptor(HarnessId::Omp, "Oh My Pi")]);
+                pickers.confirmed_models.insert(HarnessId::Omp);
                 pickers.models.insert(
-                    HarnessId::Devin,
+                    HarnessId::Omp,
                     Loadable::Ready(vec![bare_model("adaptive", "Adaptive"), fusion]),
                 );
                 pickers.open.open(PickerKind::HarnessModel);
@@ -7969,11 +7973,12 @@ mod tests {
             ]
         };
         // A catalog from an engine predating the flag (all None) follows its
-        // installed probes, so every detected real harness is offered.
+        // installed probes, so every detected governed harness is offered;
+        // Grok has no Company OS broker lane and never is.
         let offered = offered_harnesses_impl(&catalog(None, None, None, None), false);
         assert_eq!(
             offered.iter().map(|d| d.id).collect::<Vec<_>>(),
-            vec![HarnessId::ClaudeCode, HarnessId::Codex, HarnessId::Grok]
+            vec![HarnessId::CompanyOs, HarnessId::ClaudeCode, HarnessId::Codex]
         );
         // Enabled alone cannot admit a harness without a brokered adapter.
         let offered = offered_harnesses_impl(
@@ -7984,12 +7989,12 @@ mod tests {
             offered.iter().map(|d| d.id).collect::<Vec<_>>(),
             vec![HarnessId::ClaudeCode]
         );
-        // The dev-rig mock opt-in survives the enabled filter (and Grok's
-        // unknown flag still resolves through its installed probe).
+        // The dev-rig mock opt-in survives the enabled filter, and Codex's
+        // unknown flag still resolves through its installed probe.
         let offered = offered_harnesses_impl(&catalog(Some(true), Some(false), None, None), true);
         assert_eq!(
             offered.iter().map(|d| d.id).collect::<Vec<_>>(),
-            vec![HarnessId::Mock, HarnessId::ClaudeCode, HarnessId::Grok]
+            vec![HarnessId::Mock, HarnessId::CompanyOs, HarnessId::Codex]
         );
         // Nothing enabled offers nothing — the composer renders the
         // no-agents empty state instead of resurrecting disabled agents.
@@ -8023,12 +8028,12 @@ mod tests {
         let catalog = vec![
             descriptor(HarnessId::ClaudeCode, "Claude Code", Some(true), false),
             descriptor(HarnessId::Codex, "Codex", Some(true), false),
-            descriptor(HarnessId::Grok, "Grok", Some(true), true),
+            descriptor(HarnessId::Omp, "Oh My Pi", Some(true), true),
         ];
         let offered = offered_harnesses_impl(&catalog, false);
         assert_eq!(
             offered.iter().map(|d| d.id).collect::<Vec<_>>(),
-            vec![HarnessId::Grok]
+            vec![HarnessId::Omp]
         );
         // Nothing enabled AND installed: an empty offered set — the fresh
         // machine where the default-enabled Claude/Codex have no CLIs (#128).
@@ -8038,7 +8043,7 @@ mod tests {
         let catalog = vec![
             descriptor(HarnessId::ClaudeCode, "Claude Code", Some(true), false),
             descriptor(HarnessId::Codex, "Codex", Some(false), false),
-            descriptor(HarnessId::Grok, "Grok", Some(false), true),
+            descriptor(HarnessId::Omp, "Oh My Pi", Some(false), true),
         ];
         let offered = offered_harnesses_impl(&catalog, false);
         assert!(offered.is_empty());
