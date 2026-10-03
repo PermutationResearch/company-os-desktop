@@ -7747,15 +7747,16 @@ impl Composer {
         if state.review_comment_flush_pending(&self.current_key) {
             return true;
         }
-        // Run admission needs a host-confirmed harness and model, never the
-        // local preview painted while discovery is in flight or after it
-        // failed. The engine repeats the harness gate before any run starts.
+        // A loaded catalog that rules the selection out blocks the send;
+        // offline and still-loading states must not (the engine repeats the
+        // harness gate before any run starts and reports real failures).
         let pickers = self.pickers.read(cx);
         if state.selected_chat.is_some() {
-            return !pickers.run_selection_ready(cx);
+            return pickers.run_selection_blocked(cx);
         }
-        // New-chat canvas: also needs a runnable agent in the loaded catalog.
-        pickers.no_agents_available() || !pickers.run_selection_ready(cx)
+        // New-chat canvas: needs a runnable agent. The no-agents check only
+        // fires once the catalog is loaded.
+        pickers.no_agents_available() || pickers.run_selection_blocked(cx)
     }
 
     fn button_mode(&self, cx: &App) -> SendButtonMode {
