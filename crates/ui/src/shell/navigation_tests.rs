@@ -107,6 +107,9 @@ fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
                 state.selected_chat = Some("parent".into());
             });
             shell.active_chat = "parent".into();
+            // The shell boots on Company Home; opening a chat (`open_chat`)
+            // is what moves it to the session route these panes live on.
+            shell.route = Route::Chat;
             shell.reduced_motion = true;
             for doc in ["first", "second"] {
                 shell.add_subagent_surface("parent".into(), doc.into(), doc.into(), false, cx);
