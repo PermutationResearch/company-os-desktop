@@ -5,7 +5,7 @@ use company_os_viewport::TaskSessionProjection;
 use gpui::Focusable;
 
 use super::queue::{
-    QueueGroup, needs_attention, next_step, ordered_tasks, queue_group, unfinished,
+    QueueGroup, action_label, needs_attention, next_step, ordered_tasks, queue_group, unfinished,
 };
 
 fn section(theme: &Theme, title: &str, subtitle: &str) -> gpui::Div {
@@ -534,6 +534,8 @@ impl CompanyHomePage {
         let theme = Theme::of(cx).clone();
         let task_id = task.task_id.clone();
         let key_task_id = task_id.clone();
+        let action_task_id = task_id.clone();
+        let key_action_task_id = task_id.clone();
         let latest_run_id = self.latest_run_by_task.get(&task_id).cloned();
         let owner = task.assigned_agent.as_deref().unwrap_or("Unassigned");
         let due = task
@@ -612,37 +614,46 @@ impl CompanyHomePage {
                     .text_color(theme.text_muted)
                     .child("›"),
             )
-            .when_some(latest_run_id, |row, run_id| {
-                let key_run_id = run_id.clone();
-                row.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "company-task-open-run-{}",
-                            task.task_id
-                        )))
-                        .role(gpui::Role::Button)
-                        .aria_label("Open latest recorded run")
-                        .tab_index(0)
-                        .px(px(9.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .text_size(px(11.0))
-                        .text_color(theme.accent)
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme.element_active))
-                        .focus_visible(|style| style.bg(theme.element_active))
-                        .on_click(cx.listener(move |_, _, _, cx| {
+            .child({
+                let has_run = latest_run_id.is_some();
+                let label = action_label(task, has_run);
+                let action_run_id = latest_run_id.clone();
+                let key_run_id = latest_run_id.clone();
+                div()
+                    .id(SharedString::from(format!(
+                        "company-task-next-action-{}",
+                        task.task_id
+                    )))
+                    .role(gpui::Role::Button)
+                    .aria_label(SharedString::from(label.trim_end_matches(" →")))
+                    .tab_index(0)
+                    .px(px(9.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .text_size(px(11.0))
+                    .text_color(theme.accent)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.element_active))
+                    .focus_visible(|style| style.bg(theme.element_active))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(run_id) = action_run_id.clone() {
+                            cx.emit(CompanyHomeEvent::OpenRun(run_id));
+                        } else {
+                            this.select_task(action_task_id.clone(), cx);
+                        }
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
                             cx.stop_propagation();
-                            cx.emit(CompanyHomeEvent::OpenRun(run_id.clone()));
-                        }))
-                        .on_key_down(cx.listener(move |_, event: &gpui::KeyDownEvent, _, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
-                                cx.stop_propagation();
-                                cx.emit(CompanyHomeEvent::OpenRun(key_run_id.clone()));
+                            if let Some(run_id) = key_run_id.clone() {
+                                cx.emit(CompanyHomeEvent::OpenRun(run_id));
+                            } else {
+                                this.select_task(key_action_task_id.clone(), cx);
                             }
-                        }))
-                        .child("Open latest run →"),
-                )
+                        }
+                    }))
+                    .child(label)
             })
             .into_any_element()
     }

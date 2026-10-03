@@ -104,6 +104,25 @@ pub(super) fn next_step(task: &TaskSessionProjection) -> &'static str {
     }
 }
 
+/// A short, direct action for the Home queue. Run links only open recorded
+/// evidence; they never approve or resume work.
+pub(super) fn action_label(task: &TaskSessionProjection, has_run: bool) -> &'static str {
+    if !has_run {
+        return if needs_attention(task) {
+            "Review brief →"
+        } else {
+            "Open brief →"
+        };
+    }
+    match queue_group(task) {
+        QueueGroup::NeedsYou => "Inspect run →",
+        QueueGroup::Review if task.attention == AttentionKind::CompletedUnseen => "Review result →",
+        QueueGroup::Review => "Review request →",
+        QueueGroup::InProgress => "Open activity →",
+        QueueGroup::Queued | QueueGroup::History => "Open latest run →",
+    }
+}
+
 pub(super) fn ordered_tasks(home: &CompanyHomeProjection) -> Vec<TaskSessionProjection> {
     let mut tasks = home.tasks.clone();
     tasks.sort_by(|a, b| {
@@ -149,6 +168,36 @@ mod tests {
         assert_eq!(
             queue_group(&task("two", "cancelled", AttentionKind::CompletedUnseen)),
             QueueGroup::History
+        );
+    }
+
+    #[test]
+    fn home_action_routes_attention_to_review_or_run_without_approving_it() {
+        assert_eq!(
+            action_label(
+                &task(
+                    "approval",
+                    "requires_human",
+                    AttentionKind::ApprovalRequired
+                ),
+                true
+            ),
+            "Review request →"
+        );
+        assert_eq!(
+            action_label(&task("failed", "failed", AttentionKind::Exception), true),
+            "Inspect run →"
+        );
+        assert_eq!(
+            action_label(
+                &task("done", "completed", AttentionKind::CompletedUnseen),
+                true
+            ),
+            "Review result →"
+        );
+        assert_eq!(
+            action_label(&task("blocked", "blocked", AttentionKind::Exception), false),
+            "Review brief →"
         );
     }
     #[test]
