@@ -63,24 +63,7 @@ pub fn post(title: &str, body: &str, chat_id: Option<&str>) {
     if std::env::var_os(DISABLE_ENV).is_some() {
         return;
     }
-    post_impl(title, body, identifier);
-}
-
-/// Decode a click payload back to its target. The `run:` prefix marks a
-/// workflow-run deep-link; a bare or `chat:`-prefixed id is a chat. Bare ids
-/// stay valid so a banner posted by an older build still routes to a chat.
-#[cfg(any(target_os = "macos", test))]
-fn decode_activation(identifier: &str) -> Activation {
-    if let Some(run_id) = identifier.strip_prefix("run:") {
-        Activation::Run(run_id.to_string())
-    } else {
-        Activation::Chat(
-            identifier
-                .strip_prefix("chat:")
-                .unwrap_or(identifier)
-                .to_string(),
-        )
-    }
+    post_impl(title, body, chat_id);
 }
 
 /// Post a banner linked to the exact Company OS run that needs attention.
@@ -148,7 +131,7 @@ fn post_user_notification(title: &str, body: &str, chat_id: Option<&str>) -> boo
     let Some(center_class) = Class::get("NSUserNotificationCenter") else {
         return false;
     };
-    let (Ok(title), Ok(body), Ok(identifier)) = (
+    let (Ok(title), Ok(body), Ok(chat_id)) = (
         std::ffi::CString::new(title.replace('\0', "")),
         std::ffi::CString::new(body.replace('\0', "")),
         chat_id.map(std::ffi::CString::new).transpose(),
@@ -437,22 +420,5 @@ mod tests {
             let _: () = msg_send![bare, release];
         }
         assert_eq!(*clicked.borrow(), vec!["chat-42".to_string()]);
-    }
-
-    #[test]
-    fn decode_activation_routes_run_and_chat_payloads() {
-        assert_eq!(
-            decode_activation("run:r-1"),
-            Activation::Run("r-1".into())
-        );
-        assert_eq!(
-            decode_activation("chat:c-1"),
-            Activation::Chat("c-1".into())
-        );
-        // Bare ids from an older build still mean a chat.
-        assert_eq!(
-            decode_activation("c-1"),
-            Activation::Chat("c-1".into())
-        );
     }
 }

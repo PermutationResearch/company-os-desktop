@@ -935,7 +935,6 @@ impl Pickers {
         });
         self.config.model = None;
         self.config.reasoning = None;
-        self.config.model_options.clear();
         self.ensure_harnesses(false, cx);
         self.prefetch_models(false, cx);
         cx.notify();
