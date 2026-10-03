@@ -242,6 +242,11 @@ fn reasoning_level(value: &str) -> Option<ReasoningLevel> {
 }
 
 fn read_cached_models() -> Vec<CachedRow> {
+    // Unit tests compose catalogs from explicit fixture rows. Reading the
+    // developer's real OMP cache made their results depend on the machine.
+    if cfg!(test) {
+        return Vec::new();
+    }
     let mut rows = Vec::new();
     for path in model_db_paths() {
         if let Ok(mut cached) = read_cached_models_from_db(&path) {
@@ -351,7 +356,7 @@ mod tests {
             model.id == "openai-codex/gpt-5.5" && model.label.contains("Codex subscription")
         }));
         assert!(models.iter().any(|model| {
-            model.id == "anthropic/claude-opus-5" && model.label.contains("Claude subscription")
+            model.id == "anthropic/claude-opus-5-5" && model.label.contains("Claude subscription")
         }));
         assert!(models.iter().all(|model| model.id.contains('/')));
     }

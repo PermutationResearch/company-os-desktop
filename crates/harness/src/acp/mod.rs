@@ -3030,6 +3030,11 @@ impl AcpHarness {
                 .request("session/new", json!({ "cwd": cwd, "mcpServers": [] }))
                 .await?;
             let mut models = models_from_session(&session, &(self.spec.models)());
+            // Cursor: parameterized picker (base ids + optimize_for / effort /
+            // fast) when the client opts in; exploded-variant fallback otherwise.
+            if self.spec.id == HarnessId::Cursor {
+                models = cursor::enrich_models(models, &session);
+            }
             // Prompt-convention modes (Claude Ultrathink) extend any real
             // ladder — never an effort-less model's empty one.
             for model in &mut models {
@@ -3787,6 +3792,12 @@ fn initialize_params(harness: HarnessId) -> Value {
         // separate subagentControl extension: Zeron has no matching UI yet.
         capabilities["_meta"] = json!({ "cognition.ai/subagentSupport": true });
     }
+    // Cursor's ACP server exposes Auto's Optimize For (and other model
+    // parameters) when the client opts into parameterizedModelPicker;
+    // without it the catalog uses exploded variant ids.
+    if harness == HarnessId::Cursor {
+        capabilities["_meta"] = json!({ "parameterizedModelPicker": true });
+    }
     let (name, title) = if harness == HarnessId::CompanyOs {
         ("company-os-desktop", "Company OS")
     } else {
@@ -4084,9 +4095,18 @@ fn config_option_sets(
             .collect();
 
         let wanted: Option<Value> = match (kind, category) {
-            ("select", Some("model")) => model
-                .and_then(|m| pick_model_value(m, &available, context_1m))
-                .map(Value::String),
+            ("select", Some("model")) => {
+                // Parameterized Cursor uses base ids; a saved exploded id
+                // (`auto-smart[optimize_for=cost]`) still has to match. When
+                // the catalog is still exploded, effort siblings switch via
+                // `pick_model_id`.
+                let requested = model.map(cursor::strip_variant_suffix);
+                requested
+                    .and_then(|m| cursor::pick_model_id(m, efforts, &available))
+                    .or_else(|| requested.and_then(|m| pick_model_value(m, &available, context_1m)))
+                    .or_else(|| model.and_then(|m| pick_model_value(m, &available, context_1m)))
+                    .map(Value::String)
+            }
             // Unattended parity with the retired custom adapters (claude
             // bypassPermissions / codex approvalPolicy never): pick the
             // no-prompts mode when the agent offers one. claude-agent-acp
@@ -6868,9 +6888,11 @@ async fn run_session_inner(
             &efforts,
             &request.model_options,
         );
-        // Devin's effort and speed choices depend on the selected model:
-        // switch the model first, then choose them from what it offers.
-        let deferred = harness == HarnessId::Devin
+        // Devin's effort and speed choices depend on the selected model, and
+        // Cursor's parameterized mode lists optimize_for / effort / fast only
+        // for the current model: switch the model first, then choose them
+        // from what it offers.
+        let deferred = matches!(harness, HarnessId::Devin | HarnessId::Cursor)
             && sets
                 .iter()
                 .any(|(id, _)| is_model_config_option(&options_snapshot, id));
