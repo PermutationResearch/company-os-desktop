@@ -429,14 +429,14 @@ mod tests {
             Err(SigningError::BadSignature),
             "re-serialised bytes must not verify"
         );
-        // serde_json sorts keys, which moves `version` after `sig`; that shape
-        // is rejected as malformed before any crypto runs.
-        let value: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        // A key-sorting re-serialiser moves `version` after `sig`; that shape
+        // is rejected as malformed before any crypto runs. Sort through a
+        // BTreeMap: serde_json's own map order flips with its preserve_order
+        // feature, which a workspace build unifies on (gpui enables it).
+        let value: std::collections::BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(&lines[0]).unwrap();
         let sorted = serde_json::to_string(&value).unwrap();
-        assert_ne!(
-            sorted, lines[0],
-            "serde_json sorts keys; the producer does not"
-        );
+        assert_ne!(sorted, lines[0], "sorted keys differ from the producer's");
         let sorted_log = format!("{sorted}\n");
         assert!(
             matches!(parse_and_verify_with_keys(sorted_log.as_bytes(), &keys), Err(SigningError::Malformed(msg)) if msg.contains("sig")),
