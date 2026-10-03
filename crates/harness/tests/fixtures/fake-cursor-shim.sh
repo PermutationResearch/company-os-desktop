@@ -22,10 +22,16 @@ esac
 case "$first" in
 
 *scenario:mcp*)
-  case "$first" in
-    *'"mcp":{"args":["mcp"],"command":"/path with spaces/zeron","env":{"ZERON_CHAT_ID":"origin-chat"},"name":"zeron"}'*) ;;
-    *) exit 1 ;;
-  esac
+  # Check each field, not one serialization: JSON key order is not meaning,
+  # and it changes with serde_json's preserve_order feature (which any crate
+  # in the workspace build can switch on).
+  for want in '"name":"zeron"' '"command":"/path with spaces/zeron"' \
+      '"args":["mcp"]' '"env":{"ZERON_CHAT_ID":"origin-chat"}'; do
+    case "$first" in
+      *"$want"*) ;;
+      *) exit 1 ;;
+    esac
+  done
   emit '{"ev":"ready","agentId":"agent-1","model":"auto"}'
   emit '{"ev":"text","text":"mcp configured"}'
   emit '{"ev":"turn","status":"finished"}'
