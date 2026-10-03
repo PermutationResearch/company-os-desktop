@@ -251,16 +251,20 @@ fn provider(id: HarnessId) -> ProviderSpec {
             update_args: None,
             manual_command: "",
         },
-        // Governed/config-based providers have no independently-installed CLI
-        // to update.
-        HarnessId::CompanyOs | HarnessId::OpenRouter | HarnessId::Local | HarnessId::Omp => {
-            ProviderSpec {
-                version_args: &[],
-                latest: LatestSource::Manual,
-                update_args: None,
-                manual_command: "",
-            }
-        }
+        HarnessId::Omp => ProviderSpec {
+            version_args: &["--version"],
+            latest: LatestSource::Manual,
+            update_args: None,
+            manual_command: "Update Oh My Pi with its original installer or package manager",
+        },
+        // These are managed by the desktop and have no independent CLI
+        // release to probe. Running their ACP launcher starts a session.
+        HarnessId::CompanyOs | HarnessId::OpenRouter | HarnessId::Local => ProviderSpec {
+            version_args: &[],
+            latest: LatestSource::Manual,
+            update_args: None,
+            manual_command: "",
+        },
     }
 }
 
@@ -592,6 +596,24 @@ impl HarnessUpdateCoordinator {
             status.progress = None;
             status.error = None;
         });
+        if matches!(
+            harness,
+            HarnessId::CompanyOs | HarnessId::OpenRouter | HarnessId::Local
+        ) {
+            // An ACP launcher without arguments is interactive and may require
+            // a host-authenticated model binding. It is not a version probe.
+            self.mutate(harness, |status| {
+                status.installed_version = None;
+                status.latest_version = None;
+                status.channel = None;
+                status.can_apply = false;
+                status.manual_command = None;
+                status.phase = HarnessUpdatePhase::Current;
+                status.checked_at = Some(now_ms());
+                status.error = None;
+            });
+            return Ok(());
+        }
         let executable = match self.executable(harness) {
             Ok(path) => path,
             Err(error) => {

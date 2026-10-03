@@ -59,12 +59,17 @@ pub struct CompanyAgentChatPage {
     sending: bool,
     status: Option<SharedString>,
     request: Option<Task<()>>,
+    groups_open: bool,
+    groups_page: Entity<super::agent_groups::CompanyAgentGroupsPage>,
     _input: Subscription,
     _submit: Subscription,
 }
 
 impl CompanyAgentChatPage {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let groups_state = state.clone();
+        let groups_page =
+            cx.new(|cx| super::agent_groups::CompanyAgentGroupsPage::new(groups_state, cx));
         let input = cx.new(|cx| {
             ComposerInput::new(
                 "Ask Company OS to plan, investigate, or carry work forward…",
@@ -87,6 +92,8 @@ impl CompanyAgentChatPage {
             sending: false,
             status: None,
             request: None,
+            groups_open: false,
+            groups_page,
             _input: input_observation,
             _submit: submit,
         }
@@ -237,6 +244,15 @@ impl CompanyAgentChatPage {
         cx.notify();
     }
 
+    fn show_groups(&mut self, cx: &mut Context<Self>) {
+        self.groups_open = true;
+        self.groups_page.update(cx, |page, cx| {
+            page.refresh(cx);
+            page.resume(cx);
+        });
+        cx.notify();
+    }
+
     fn turn_row(turn: &Turn, index: usize, theme: &Theme) -> impl gpui::IntoElement {
         let mut row = div()
             .id(("company-agent-chat-turn", index))
@@ -304,6 +320,29 @@ impl CompanyAgentChatPage {
 impl Render for CompanyAgentChatPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
+        if self.groups_open {
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .id("company-agent-chat-single")
+                        .role(gpui::Role::Button)
+                        .aria_label("Open single Company AgentChat")
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .text_color(theme.accent)
+                        .on_click(cx.listener(|page, _, _, cx| {
+                            page.groups_open = false;
+                            page.groups_page.update(cx, |groups, _| groups.pause());
+                            cx.notify();
+                        }))
+                        .child("← Single chat"),
+                )
+                .child(self.groups_page.clone())
+                .into_any_element();
+        }
         let mode_copy = self.mode;
         let routing = match mode_copy {
             SkillMode::Off => "Skill routing off",
@@ -329,6 +368,11 @@ impl Render for CompanyAgentChatPage {
                         .px(px(10.0)).py(px(6.0)).rounded(px(6.0)).border_1().border_color(theme.border).text_size(px(11.0)).cursor_pointer()
                         .on_click(cx.listener(|page, _, _, cx| page.new_conversation(cx))).child("New conversation")),
             )
+            .child(div().id("company-agent-chat-groups").role(gpui::Role::Button)
+                .aria_label("Open agent groups").tab_index(0).cursor_pointer()
+                .text_color(theme.accent)
+                .on_click(cx.listener(|page, _, _, cx| page.show_groups(cx)))
+                .child("Agent groups →"))
             .child(
                 div().flex().flex_col().gap(px(6.0)).p(px(10.0)).rounded(px(8.0)).bg(theme.element_hover)
                     .child(div().flex().items_center().gap(px(8.0))
@@ -353,5 +397,6 @@ impl Render for CompanyAgentChatPage {
                     .px(px(14.0)).py(px(8.0)).rounded(px(7.0)).bg(theme.solid).text_color(theme.on_solid).text_size(px(12.0))
                     .when(!self.sending, |element| element.cursor_pointer().on_click(cx.listener(|page, _, _, cx| page.send(cx))))
                     .child(if self.sending { "Working…" } else { "Send" })))
+            .into_any_element()
     }
 }

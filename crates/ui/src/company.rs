@@ -1410,6 +1410,7 @@ mod agent_adapt;
 mod agent_builder;
 mod agent_capabilities;
 mod agent_chat;
+mod agent_groups;
 mod agent_settings;
 mod agent_work;
 mod beads;

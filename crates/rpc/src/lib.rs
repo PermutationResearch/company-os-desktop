@@ -127,6 +127,11 @@ pub mod methods {
     pub const ENQUEUE_COMPANY_CHAT: &str = "EnqueueCompanyChat";
     /// Obtain one response over the pending AgentChat inputs for `threadId`.
     pub const OBTAIN_COMPANY_CHAT: &str = "ObtainCompanyChat";
+    /// Durable Zeron group rooms over Company OS channels and agent-owned tasks.
+    pub const LIST_COMPANY_AGENT_GROUPS: &str = "ListCompanyAgentGroups";
+    pub const CREATE_COMPANY_AGENT_GROUP: &str = "CreateCompanyAgentGroup";
+    pub const READ_COMPANY_AGENT_GROUP: &str = "ReadCompanyAgentGroup";
+    pub const SEND_COMPANY_AGENT_GROUP_TURN: &str = "SendCompanyAgentGroupTurn";
     /// Stream sanitized activity rows; raw inputs and reasoning never cross.
     pub const WATCH_COMPANY_ACTIVITY: &str = "WatchCompanyActivity";
     /// List one bounded directory beneath the server-configured company

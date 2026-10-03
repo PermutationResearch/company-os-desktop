@@ -123,6 +123,21 @@ pub fn cli_name(harness: HarnessId) -> &'static str {
 }
 
 fn harness_update_label(status: &HarnessUpdateStatus, theme: &Theme) -> (SharedString, gpui::Hsla) {
+    if status.phase == HarnessUpdatePhase::Current
+        && matches!(
+            status.harness,
+            HarnessId::CompanyOs | HarnessId::OpenRouter | HarnessId::Local
+        )
+    {
+        return (
+            if status.harness == HarnessId::Local {
+                "No separate CLI update".into()
+            } else {
+                "Managed by Company OS Desktop".into()
+            },
+            theme.text_muted.opacity(0.75),
+        );
+    }
     let installed = status
         .installed_version
         .as_deref()
