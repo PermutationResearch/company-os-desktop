@@ -4,13 +4,14 @@
 //! This surface keeps only an operator-facing delivery outbox so a question
 //! survives a desktop crash between enqueue and obtain.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use gpui::{
     AnyElement, Context, Entity, EventEmitter, Render, SharedString, Subscription, Task, Window,
     div, prelude::*, px,
@@ -21,8 +22,10 @@ use zeron_proto::GitHistoryCommit;
 use zeron_rpc::methods;
 
 use crate::composer::{ComposerInput, ComposerInputEvent};
+use crate::data_table::{Cell, Column, DataTable, Row, Tone, format_nanos};
 use crate::state::AppState;
 use crate::theme::Theme;
+use crate::waterfall::{Waterfall, WaterfallSpan};
 
 const TRACE_SOURCE: &str = "source=otel-v1-apm-span-*";
 const TRACE_STATE_FILE: &str = "company-os-trace-debugger.json";
@@ -1072,145 +1075,33 @@ impl TraceExplorerPage {
         }
     }
 
-    fn render_run_rows(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut rows = Vec::new();
-        let mut live_runs = self.live_runs.values().collect::<Vec<_>>();
-        live_runs.sort_by(|left, right| {
-            right
-                .started_at
-                .cmp(&left.started_at)
-                .then_with(|| right.trace_id.cmp(&left.trace_id))
-        });
-        for run in live_runs.into_iter().take(30) {
-            rows.push(self.run_row(
-                &run.trace_id,
-                run.run_id.as_deref(),
-                &run.agent_name,
-                &run.status,
-                run.duration_nanos,
-                true,
-                theme,
-                cx,
-            ));
-        }
-        if let Some(latest) = &self.latest {
-            for row in latest.rows.iter().take(50) {
-                let trace_id = row_text(row, &["traceId", "trace_id"]);
-                if trace_id.is_empty() || self.live_runs.contains_key(&trace_id) {
-                    continue;
-                }
-                let run_id = row_text(row, &["attributes.hsm.run_id", "run_id"]);
-                let agent = row_text(row, &["attributes.gen_ai.agent.name", "agent_name", "name"]);
-                let status = row_text(row, &["attributes.hsm.run_status", "status"]);
-                let duration = row_number(row, &["durationInNanos", "duration_in_nanos"]);
-                rows.push(self.run_row(
-                    &trace_id,
-                    (!run_id.is_empty()).then_some(run_id.as_str()),
-                    &agent,
-                    &status,
-                    duration,
-                    false,
-                    theme,
-                    cx,
-                ));
-            }
-        }
-        rows
+    /// Live runs first (newest start first), then recorded runs not already live.
+    fn run_table(&self, cx: &mut Context<Self>) -> DataTable {
+        let (rows, run_ids) = run_rows(&self.live_runs, self.latest.as_ref());
+        let page = cx.entity().downgrade();
+        DataTable::new("trace-runs-table", run_columns())
+            .rows(rows)
+            .selected(self.selected_trace_id.clone().map(Into::into))
+            .body_height(px(360.0))
+            .empty("No runs yet. Live runs appear as they start; recorded runs load from trace history.")
+            .on_select(move |trace_id, _, cx| {
+                let run_id = run_ids.get(trace_id.as_ref()).cloned().flatten();
+                let _ = page.update(cx, |page, cx| {
+                    page.select_trace(trace_id.to_string(), run_id, cx)
+                });
+            })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn run_row(
-        &self,
-        trace_id: &str,
-        run_id: Option<&str>,
-        agent: &str,
-        status: &str,
-        duration: Option<i64>,
-        live: bool,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let selected = self.selected_trace_id.as_deref() == Some(trace_id);
-        let trace = trace_id.to_owned();
-        let run = run_id.map(str::to_owned);
-        div()
-            .id(SharedString::from(format!("trace-run-{trace_id}")))
-            .flex()
-            .items_center()
-            .gap(px(12.0))
-            .px(px(10.0))
-            .py(px(9.0))
-            .border_b_1()
-            .border_color(theme.border)
-            .cursor_pointer()
-            .when(selected, |element| element.bg(theme.element_active))
-            .hover(|style| style.bg(theme.element_hover))
-            .on_click(
-                cx.listener(move |page, _, _, cx| {
-                    page.select_trace(trace.clone(), run.clone(), cx)
-                }),
-            )
-            .child(
-                div()
-                    .w(px(70.0))
-                    .text_size(px(11.0))
-                    .text_color(if live {
-                        theme.success
-                    } else {
-                        theme.text_muted
-                    })
-                    .child(if live { "● live" } else { "history" }),
-            )
-            .child(
-                div()
-                    .w(px(180.0))
-                    .min_w_0()
-                    .text_size(px(12.0))
-                    .child(short_id(run_id.unwrap_or(trace_id))),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(12.0))
-                    .child(if agent.is_empty() {
-                        "Agent".into()
-                    } else {
-                        agent.to_owned()
-                    }),
-            )
-            .child(
-                div()
-                    .w(px(90.0))
-                    .text_size(px(12.0))
-                    .text_color(status_color(status, theme))
-                    .child(if status.is_empty() {
-                        "unknown".into()
-                    } else {
-                        status.to_owned()
-                    }),
-            )
-            .child(
-                div()
-                    .w(px(90.0))
-                    .text_size(px(12.0))
-                    .text_color(theme.text_muted)
-                    .child(duration_label(duration)),
-            )
-            .into_any_element()
-    }
-
-    fn render_spans(&self, theme: &Theme) -> AnyElement {
-        let mut by_span = BTreeMap::<String, Value>::new();
-        if let Some(spans) = &self.spans {
-            for row in &spans.rows {
-                let value = Value::Object(row.clone());
-                let id = span_id_from_value(&value);
-                if !id.is_empty() {
-                    by_span.insert(id, value);
-                }
-            }
-        }
+    /// The selected trace's spans, recorded and live merged by span id, in stream order.
+    fn span_values(&self) -> Vec<Value> {
+        let mut by_span: BTreeMap<String, Value> = self
+            .spans
+            .iter()
+            .flat_map(|spans| &spans.rows)
+            .map(|row| Value::Object(row.clone()))
+            .map(|value| (span_id_from_value(&value), value))
+            .filter(|(id, _)| !id.is_empty())
+            .collect();
         if let Some(trace_id) = &self.selected_trace_id
             && let Some(run) = self.live_runs.get(trace_id)
         {
@@ -1218,32 +1109,22 @@ impl TraceExplorerPage {
                 by_span.insert(span_id.clone(), event.clone());
             }
         }
-        let rows = ordered_span_values(by_span.into_values().collect())
-            .into_iter()
-            .map(|event| span_value_row(&event, self.selected_span_id.as_deref(), theme))
-            .collect::<Vec<_>>();
-        div()
-            .flex()
-            .flex_col()
-            .border_1()
-            .border_color(theme.border)
-            .rounded(px(8.0))
-            .overflow_hidden()
-            .child(table_header(
-                theme,
-                &["Span", "Operation", "Tool / model", "Status", "Duration"],
-            ))
-            .when(rows.is_empty(), |element| {
-                element.child(
-                    div()
-                        .p(px(16.0))
-                        .text_size(px(12.0))
-                        .text_color(theme.text_muted)
-                        .child("Select a run to inspect its live or recorded spans."),
-                )
+        ordered_span_values(by_span.into_values().collect())
+    }
+
+    fn span_table(&self, spans: &[Value], cx: &mut Context<Self>) -> DataTable {
+        let page = cx.entity().downgrade();
+        DataTable::new("trace-spans-table", span_columns())
+            .rows(spans.iter().filter_map(span_row).collect::<Vec<_>>())
+            .selected(self.selected_span_id.clone().map(Into::into))
+            .body_height(px(360.0))
+            .empty("Select a run to inspect its live or recorded spans.")
+            .on_select(move |span_id, _, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    page.selected_span_id = Some(span_id.to_string());
+                    cx.notify();
+                });
             })
-            .children(rows)
-            .into_any_element()
     }
 
     fn render_git_commits(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -1790,6 +1671,18 @@ impl TraceExplorerPage {
             .map(resource_summary)
             .unwrap_or_else(ResourceSummary::empty);
         let resource_color = resource_summary.color(&theme);
+        let runs = self.run_table(cx);
+        let spans = self.span_values();
+        let span_table = self.span_table(&spans, cx);
+        let timings: Vec<_> = spans.iter().filter_map(span_timing).collect();
+        let untimed = spans.len() - timings.len();
+        let timeline = (!timings.is_empty()).then(|| {
+            (
+                Waterfall::new("trace-span-waterfall", timings)
+                    .selected(self.selected_span_id.clone().map(Into::into)),
+                untimed,
+            )
+        });
         let recipes = [
             "Why did the selected run fail?",
             "Show the selected run timeline",
@@ -1807,8 +1700,12 @@ impl TraceExplorerPage {
                 let question = recipe.to_owned();
                 div().id(("trace-recipe", index)).px(px(10.0)).py(px(6.0)).rounded(px(14.0)).border_1().border_color(theme.border).text_size(px(11.0)).text_color(theme.text_muted).cursor_pointer().hover(|style| style.bg(theme.element_hover)).on_click(cx.listener(move |page, _, _, cx| page.queue_question(question.clone(), cx))).child(recipe)
             })))
-            .child(div().flex().flex_col().gap(px(8.0)).child(div().flex().items_center().justify_between().child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Runs")).child(div().text_size(px(11.0)).text_color(theme.text_muted).child(history_note))).child(div().flex().flex_col().border_1().border_color(theme.border).rounded(px(8.0)).overflow_hidden().child(table_header(&theme, &["Source", "Run", "Agent", "Status", "Duration"])).children(self.render_run_rows(&theme, cx))))
-            .child(div().flex().flex_col().gap(px(8.0)).child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Span sequence")).child(self.render_spans(&theme)))
+            .child(div().flex().flex_col().gap(px(8.0)).child(div().flex().items_center().justify_between().child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Runs")).child(div().text_size(px(11.0)).text_color(theme.text_muted).child(history_note))).child(runs))
+            .when_some(timeline, |element, (waterfall, untimed)| element.child(div().flex().flex_col().gap(px(8.0))
+                .child(div().flex().items_center().justify_between().child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Span timeline"))
+                    .when(untimed > 0, |element| element.child(div().text_size(px(11.0)).text_color(theme.text_muted).child(format!("{untimed} span{} without a start time not drawn", if untimed == 1 { "" } else { "s" })))))
+                .child(div().border_1().border_color(theme.border).rounded(px(8.0)).overflow_hidden().child(waterfall))))
+            .child(div().flex().flex_col().gap(px(8.0)).child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Span sequence")).child(span_table))
             .child(div().flex().flex_col().gap(px(8.0)).child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Git evidence")).child(self.render_git_commits(&theme, cx)))
             .child(div().flex().flex_col().gap(px(8.0)).child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Ask the trace fleet")).child(self.render_chat(&theme, &resource_summary, cx)))
             .into_any_element()
@@ -2202,48 +2099,125 @@ fn short_id(value: &str) -> String {
 }
 
 fn duration_label(nanos: Option<i64>) -> String {
-    match nanos {
-        None => "—".into(),
-        Some(value) if value < 1_000_000 => format!("{:.1} µs", value as f64 / 1_000.0),
-        Some(value) if value < 1_000_000_000 => format!("{:.1} ms", value as f64 / 1_000_000.0),
-        Some(value) => format!("{:.1} s", value as f64 / 1_000_000_000.0),
-    }
+    nanos.map_or_else(|| "—".into(), format_nanos)
 }
 
-fn status_color(status: &str, theme: &Theme) -> gpui::Hsla {
+/// How a run or span status reads: done, failed, still going, or unknown.
+fn status_tone(status: &str) -> Tone {
     match status.to_ascii_lowercase().as_str() {
-        "success" | "completed" | "ok" => theme.success,
-        "error" | "failed" => theme.danger,
-        "running" | "in_progress" => theme.warning,
-        _ => theme.text_muted,
+        "success" | "completed" | "ok" | "true" => Tone::Success,
+        "error" | "failed" | "false" => Tone::Danger,
+        "running" | "in_progress" => Tone::Warning,
+        _ => Tone::Muted,
     }
 }
 
-fn table_header(theme: &Theme, labels: &[&str]) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(12.0))
-        .px(px(10.0))
-        .py(px(8.0))
-        .bg(theme.element_hover)
-        .text_size(px(10.0))
-        .text_color(theme.text_muted)
-        .children(labels.iter().enumerate().map(|(index, label)| {
-            div()
-                .when(index == 2, |element| element.flex_1())
-                .when(index != 2, |element| {
-                    element.w(if index == 0 {
-                        px(70.0)
-                    } else if index == 1 {
-                        px(180.0)
-                    } else {
-                        px(90.0)
-                    })
-                })
-                .child((*label).to_owned())
-        }))
-        .into_any_element()
+fn status_cell(status: &str) -> Cell {
+    if status.is_empty() {
+        Cell::Empty
+    } else {
+        Cell::tag(status.to_owned(), status_tone(status))
+    }
+}
+
+fn duration_cell(nanos: Option<i64>) -> Cell {
+    nanos.map_or(Cell::Empty, Cell::Duration)
+}
+
+fn run_columns() -> [Column; 5] {
+    [
+        Column::new("source", "Source").width(px(92.0)),
+        Column::new("run", "Run").width(px(150.0)).mono(),
+        Column::new("agent", "Agent").placeholder("Unnamed agent"),
+        Column::new("status", "Status")
+            .width(px(116.0))
+            .placeholder("unknown"),
+        Column::new("duration", "Duration")
+            .width(px(96.0))
+            .end()
+            .placeholder("—"),
+    ]
+}
+
+fn run_row(
+    trace_id: &str,
+    run_id: Option<&str>,
+    agent: &str,
+    status: &str,
+    duration: Option<i64>,
+    live: bool,
+) -> Row {
+    let source = if live {
+        Cell::tag("● live", Tone::Success).ranked(0.0)
+    } else {
+        Cell::tag("history", Tone::Muted).ranked(1.0)
+    };
+    Row::new(
+        trace_id.to_owned(),
+        [
+            source,
+            short_id(run_id.unwrap_or(trace_id)).into(),
+            (!agent.is_empty()).then(|| agent.to_owned()).into(),
+            status_cell(status),
+            duration_cell(duration),
+        ],
+    )
+}
+
+/// Runs table rows keyed by trace id, and each trace's run id: live runs first,
+/// newest start first, then recorded runs not already shown (each trace once).
+fn run_rows(
+    live_runs: &BTreeMap<String, LiveRun>,
+    latest: Option<&TraceQueryProjection>,
+) -> (Vec<Row>, HashMap<String, Option<String>>) {
+    let mut rows = Vec::new();
+    let mut run_ids = HashMap::<String, Option<String>>::new();
+    let mut live = live_runs.values().collect::<Vec<_>>();
+    live.sort_by(|left, right| {
+        right
+            .started_at
+            .cmp(&left.started_at)
+            .then_with(|| right.trace_id.cmp(&left.trace_id))
+    });
+    for run in live {
+        rows.push(run_row(
+            &run.trace_id,
+            run.run_id.as_deref(),
+            &run.agent_name,
+            &run.status,
+            run.duration_nanos,
+            true,
+        ));
+        run_ids.insert(run.trace_id.clone(), run.run_id.clone());
+    }
+    let recorded = latest.iter().flat_map(|latest| &latest.rows);
+    for (trace_id, run_id, row) in recorded.filter_map(recorded_run) {
+        if run_ids.contains_key(&trace_id) {
+            continue;
+        }
+        rows.push(row);
+        run_ids.insert(trace_id, run_id);
+    }
+    (rows, run_ids)
+}
+
+/// A recorded run row: its trace id, run id, and table row; rows without a trace id are skipped.
+fn recorded_run(row: &Map<String, Value>) -> Option<(String, Option<String>, Row)> {
+    let trace_id = row_text(row, &["traceId", "trace_id"]);
+    if trace_id.is_empty() {
+        return None;
+    }
+    let run_id = row_text(row, &["attributes.hsm.run_id", "run_id"]);
+    let run_id = (!run_id.is_empty()).then_some(run_id);
+    let table_row = run_row(
+        &trace_id,
+        run_id.as_deref(),
+        &row_text(row, &["attributes.gen_ai.agent.name", "agent_name", "name"]),
+        &row_text(row, &["attributes.hsm.run_status", "status"]),
+        row_number(row, &["durationInNanos", "duration_in_nanos"]),
+        false,
+    );
+    Some((trace_id, run_id, table_row))
 }
 
 fn span_id_from_value(event: &Value) -> String {
@@ -2253,87 +2227,108 @@ fn span_id_from_value(event: &Value) -> String {
         .unwrap_or_default()
 }
 
-fn span_value_row(event: &Value, selected_span_id: Option<&str>, theme: &Theme) -> AnyElement {
-    let Some(row) = event.as_object() else {
-        return div().into_any_element();
-    };
-    let span = row_text(row, &["spanId", "span_id"]);
-    let operation = row_text(
+fn span_operation(row: &Map<String, Value>) -> String {
+    row_text(
         row,
         &["operation", "attributes.gen_ai.operation.name", "name"],
-    );
-    let tool = row_text(
+    )
+}
+
+fn span_tool(row: &Map<String, Value>) -> String {
+    row_text(
         row,
         &[
             "toolName",
             "attributes.gen_ai.tool.name",
             "attributes.gen_ai.request.model",
         ],
-    );
-    let status = row_text(
+    )
+}
+
+fn span_status(row: &Map<String, Value>) -> String {
+    row_text(
         row,
         &[
             "attributes.hsm.tool.success",
             "status",
             "attributes.hsm.error_code",
         ],
-    );
-    let duration = row_number(row, &["durationInNanos", "duration_in_nanos"]);
-    span_cells(
-        &span,
-        &operation,
-        &tool,
-        &status,
-        duration,
-        selected_span_id == Some(span.as_str()),
-        theme,
     )
 }
 
-fn span_cells(
-    span: &str,
-    operation: &str,
-    tool: &str,
-    status: &str,
-    duration: Option<i64>,
-    selected: bool,
-    theme: &Theme,
-) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(12.0))
-        .px(px(10.0))
-        .py(px(9.0))
-        .border_b_1()
-        .border_color(theme.border)
-        .when(selected, |element| element.bg(theme.element_active))
-        .text_size(px(11.0))
-        .child(
-            div()
-                .w(px(70.0))
-                .text_color(theme.text_muted)
-                .child(short_id(span)),
-        )
-        .child(div().w(px(180.0)).child(operation.to_owned()))
-        .child(div().flex_1().min_w_0().child(tool.to_owned()))
-        .child(
-            div()
-                .w(px(90.0))
-                .text_color(status_color(status, theme))
-                .child(if status.is_empty() {
-                    "—".into()
-                } else {
-                    status.to_owned()
-                }),
-        )
-        .child(
-            div()
-                .w(px(90.0))
-                .text_color(theme.text_muted)
-                .child(duration_label(duration)),
-        )
-        .into_any_element()
+fn span_columns() -> [Column; 5] {
+    [
+        Column::new("span", "Span").width(px(92.0)).mono(),
+        Column::new("operation", "Operation")
+            .width(px(150.0))
+            .placeholder("—"),
+        Column::new("tool", "Tool / model").placeholder("—"),
+        Column::new("status", "Status")
+            .width(px(116.0))
+            .placeholder("—"),
+        Column::new("duration", "Duration")
+            .width(px(96.0))
+            .end()
+            .placeholder("—"),
+    ]
+}
+
+fn span_row(event: &Value) -> Option<Row> {
+    let row = event.as_object()?;
+    let span = row_text(row, &["spanId", "span_id"]);
+    if span.is_empty() {
+        return None;
+    }
+    let operation = span_operation(row);
+    let tool = span_tool(row);
+    Some(Row::new(
+        span.clone(),
+        [
+            short_id(&span).into(),
+            (!operation.is_empty()).then_some(operation).into(),
+            (!tool.is_empty()).then_some(tool).into(),
+            status_cell(&span_status(row)),
+            duration_cell(row_number(row, &["durationInNanos", "duration_in_nanos"])),
+        ],
+    ))
+}
+
+fn row_time(row: &Map<String, Value>, keys: &[&str]) -> Option<DateTime<Utc>> {
+    let text = row_text(row, keys);
+    DateTime::parse_from_rfc3339(&text)
+        .ok()
+        .map(|time| time.with_timezone(&Utc))
+}
+
+/// A span's place on the timeline: live events carry `startedAt`/`endedAt`,
+/// recorded rows `startTime`/`endTime`; a known duration stands in for a
+/// missing end. No end and no duration means the span is still running.
+fn span_timing(event: &Value) -> Option<WaterfallSpan> {
+    let row = event.as_object()?;
+    let key = row_text(row, &["spanId", "span_id"]);
+    let start = row_time(row, &["startedAt", "startTime", "start_time"])?;
+    if key.is_empty() {
+        return None;
+    }
+    let end = row_time(row, &["endedAt", "endTime", "end_time"]).or_else(|| {
+        row_number(row, &["durationInNanos", "duration_in_nanos"])
+            .map(|nanos| start + chrono::Duration::nanoseconds(nanos))
+    });
+    let operation = span_operation(row);
+    let tool = span_tool(row);
+    let label = match (operation.is_empty(), tool.is_empty()) {
+        (false, false) => format!("{operation} · {tool}"),
+        (false, true) => operation,
+        (true, false) => tool,
+        (true, true) => short_id(&key),
+    };
+    Some(WaterfallSpan {
+        key: key.into(),
+        label: label.into(),
+        start,
+        end,
+        tone: status_tone(&span_status(row)),
+    })
 }
 
 fn queue_button<F>(
@@ -2664,5 +2659,117 @@ mod tests {
             resource_summary(&projection).pressure,
             ResourcePressure::Warning
         );
+    }
+
+    #[test]
+    fn live_span_timing_takes_its_end_from_the_duration() {
+        let span = span_timing(&json!({
+            "spanId": "0123456789abcdef",
+            "operation": "execute_tool",
+            "toolName": "git_status",
+            "status": "success",
+            "startedAt": "2026-09-30T12:00:00Z",
+            "durationInNanos": 42_000_000,
+        }))
+        .expect("a span with a start is drawn");
+        assert_eq!(span.label.as_ref(), "execute_tool · git_status");
+        assert_eq!(
+            span.end.map(|end| (end - span.start).num_milliseconds()),
+            Some(42)
+        );
+        assert_eq!(span.tone, Tone::Success);
+    }
+
+    #[test]
+    fn recorded_span_timing_reads_nanosecond_timestamps() {
+        let span = span_timing(&json!({
+            "spanId": "fedcba9876543210",
+            "name": "invoke_agent",
+            "startTime": "2026-09-30T12:00:00.000000100Z",
+            "endTime": "2026-09-30T12:00:01.500000100Z",
+            "attributes.hsm.tool.success": false,
+        }))
+        .expect("recorded spans carry startTime");
+        assert_eq!(
+            span.end.map(|end| (end - span.start).num_milliseconds()),
+            Some(1_500)
+        );
+        assert_eq!(
+            span.tone,
+            Tone::Danger,
+            "a failed tool call reads as an error"
+        );
+    }
+
+    #[test]
+    fn a_span_without_an_end_is_running_and_one_without_a_start_is_not_drawn() {
+        let running = span_timing(&json!({
+            "spanId": "0000000000000001",
+            "startedAt": "2026-09-30T12:00:00Z",
+            "status": "running",
+        }))
+        .expect("started spans are drawn");
+        assert_eq!(running.end, None);
+        assert_eq!(
+            running.label.as_ref(),
+            "00000000…0001",
+            "unnamed spans fall back to their short id, as the span table shows it"
+        );
+        assert!(
+            span_timing(&json!({ "spanId": "0000000000000002", "status": "running" })).is_none()
+        );
+        assert!(
+            span_timing(&json!({ "spanId": "0000000000000003", "startedAt": "yesterday" }))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_span_row_needs_an_id_and_fills_every_column() {
+        let row = span_row(&json!({ "spanId": "0123456789abcdef", "durationInNanos": 5 }))
+            .expect("a span with an id is a row");
+        assert_eq!(row.key().as_ref(), "0123456789abcdef");
+        assert_eq!(row.cells.len(), span_columns().len());
+        assert_eq!(row.cells[4], Cell::Duration(5));
+        assert!(span_row(&json!({ "name": "no id" })).is_none());
+    }
+
+    #[test]
+    fn each_trace_is_one_run_row_and_live_runs_come_first() {
+        let mut live = BTreeMap::new();
+        reduce_trace_event(
+            &mut live,
+            &json!({ "kind": "run_started", "traceId": "live-trace", "runId": "run-live", "status": "running" }),
+        );
+        let recorded = |trace: &str, run: &str| {
+            let mut row = Map::new();
+            row.insert("traceId".into(), json!(trace));
+            row.insert("attributes.hsm.run_id".into(), json!(run));
+            row
+        };
+        let latest = TraceQueryProjection {
+            schema: "hsm.company_os.trace_query.v1".into(),
+            company_id: "00000000-0000-4000-8000-000000000001".into(),
+            source: "otel-v1-apm-span-*".into(),
+            row_count: 4,
+            observed_at: "2026-09-30T00:00:00Z".into(),
+            truncated: false,
+            columns: Vec::new(),
+            rows: vec![
+                recorded("old-trace", "run-old"),
+                recorded("live-trace", "run-live"),
+                recorded("old-trace", "run-old"),
+                Map::new(),
+            ],
+        };
+        let (rows, run_ids) = run_rows(&live, Some(&latest));
+        let keys: Vec<_> = rows.iter().map(|row| row.key().to_string()).collect();
+        assert_eq!(
+            keys,
+            ["live-trace", "old-trace"],
+            "no trace repeats; rows without a trace id are skipped"
+        );
+        assert_eq!(run_ids.get("old-trace"), Some(&Some("run-old".to_string())));
+        assert_eq!(rows[0].cells.len(), run_columns().len());
     }
 }

@@ -1150,17 +1150,23 @@ impl Shell {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let alive = this.update(cx, |shell: &mut Shell, cx| {
-                    if let Some(chat_id) = crate::notify::take_activation() {
-                        let exists = shell
-                            .state
-                            .read(cx)
-                            .chats
-                            .iter()
-                            .any(|chat| chat.id == chat_id && !chat.archived);
-                        if exists {
-                            shell.open_chat(chat_id.clone(), cx);
-                            shell.nav.push(NavEntry::Chat(chat_id));
+                    match crate::notify::take_activation() {
+                        Some(crate::notify::Activation::Chat(chat_id)) => {
+                            let exists = shell
+                                .state
+                                .read(cx)
+                                .chats
+                                .iter()
+                                .any(|chat| chat.id == chat_id && !chat.archived);
+                            if exists {
+                                shell.open_chat(chat_id.clone(), cx);
+                                shell.nav.push(NavEntry::Chat(chat_id));
+                            }
                         }
+                        Some(crate::notify::Activation::Run(run_id)) => {
+                            shell.open_run(run_id, cx);
+                        }
+                        None => {}
                     }
                     let live = {
                         let s = shell.state.read(cx);
@@ -2168,6 +2174,17 @@ impl Shell {
         self.close_user_menu(cx);
         self.close_chat_menu(cx);
         cx.notify();
+    }
+
+    /// Open the workflow story scoped to one run. Shared by the task/evidence
+    /// deep-links and the desktop-notification attention path; Company OS
+    /// stays the authority for what the run means, Zeron only shows its own
+    /// evidence projection.
+    fn open_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+        self.open_company_workflows(cx);
+        let state = self.state.clone();
+        self.company_workflows =
+            Some(cx.new(|cx| WorkflowStoryPage::new_for_run(state, run_id, cx)));
     }
 
     fn open_company_lessons(&mut self, cx: &mut Context<Self>) {
@@ -5619,11 +5636,7 @@ impl Shell {
                         CompanyHomeEvent::OpenSkills => this.open_company_skills(cx),
                         CompanyHomeEvent::OpenWorkflows => this.open_company_workflows(cx),
                         CompanyHomeEvent::OpenRun(run_id) => {
-                            this.open_company_workflows(cx);
-                            let state = this.state.clone();
-                            this.company_workflows = Some(cx.new(|cx| {
-                                WorkflowStoryPage::new_for_run(state, run_id.clone(), cx)
-                            }));
+                            this.open_run(run_id.clone(), cx);
                         }
                         CompanyHomeEvent::OpenGitCommit(commit) => {
                             let has_workspace = this

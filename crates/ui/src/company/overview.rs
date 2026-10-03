@@ -918,6 +918,9 @@ impl CompanyHomePage {
                         | RecoveryAction::RefreshReceipt
                         | RecoveryAction::ContinueWaiting => this.load(cx),
                         RecoveryAction::OpenDocker => cx.open_url(DOCKER_DESKTOP),
+                        RecoveryAction::SignInAgain | RecoveryAction::RequestAccess => {
+                            cx.open_url(WORKSPACE_START)
+                        }
                         _ => cx.open_url(WORKSPACE_START),
                     }))
                     .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
@@ -940,6 +943,9 @@ impl CompanyHomePage {
                                 | RecoveryAction::RefreshReceipt
                                 | RecoveryAction::ContinueWaiting => this.load(cx),
                                 RecoveryAction::OpenDocker => cx.open_url(DOCKER_DESKTOP),
+                                RecoveryAction::SignInAgain | RecoveryAction::RequestAccess => {
+                                    cx.open_url(WORKSPACE_START)
+                                }
                                 _ => cx.open_url(WORKSPACE_START),
                             }
                         }

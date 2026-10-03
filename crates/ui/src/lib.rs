@@ -19,6 +19,7 @@ pub mod background;
 pub mod changes;
 pub mod company;
 pub mod composer;
+pub mod data_table;
 pub mod edge_fade;
 pub mod frost;
 pub mod gauge;
@@ -40,6 +41,7 @@ pub mod terminal;
 pub mod theme;
 pub mod transcript;
 pub mod typography;
+pub mod waterfall;
 pub mod workflow_story;
 
 use std::borrow::Cow;

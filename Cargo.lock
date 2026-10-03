@@ -1158,7 +1158,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
 name = "company-os-desktop"
-version = "0.2.1"
+version = "0.2.100"
 dependencies = [
  "anyhow",
  "clap",
@@ -1177,7 +1177,7 @@ dependencies = [
 
 [[package]]
 name = "company-os-device"
-version = "0.2.1"
+version = "0.2.100"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1224,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "company-os-viewport"
-version = "0.2.1"
+version = "0.2.100"
 dependencies = [
  "chrono",
  "serde",
@@ -6166,7 +6166,7 @@ checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
 
 [[package]]
 name = "secret-broker"
-version = "0.2.1"
+version = "0.2.100"
 dependencies = [
  "async-trait",
  "hex",
@@ -9333,7 +9333,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-doc"
-version = "0.2.1"
+version = "0.2.100"
 dependencies = [
  "chrono",
  "loro",
@@ -9347,7 +9347,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-engine"
-version = "0.2.1"
+version = "0.2.100"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9384,7 +9384,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-harness"
-version = "0.2.1"
+version = "0.2.100"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9410,7 +9410,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-proto"
-version = "0.2.1"
+version = "0.2.100"
 dependencies = [
  "chrono",
  "serde",
@@ -9420,7 +9420,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-rpc"
-version = "0.2.1"
+version = "0.2.100"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9442,7 +9442,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-sync"
-version = "0.2.1"
+version = "0.2.100"
 dependencies = [
  "chrono",
  "futures",
@@ -9464,7 +9464,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-syntax"
-version = "0.2.1"
+version = "0.2.100"
 dependencies = [
  "thiserror 2.0.19",
  "tree-sitter",
@@ -9498,7 +9498,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-ui"
-version = "0.2.1"
+version = "0.2.100"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -9533,7 +9533,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-update"
-version = "0.2.1"
+version = "0.2.100"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

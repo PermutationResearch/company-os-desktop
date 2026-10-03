@@ -26,23 +26,32 @@
 
 const DISABLE_ENV: &str = "ZERON_DISABLE_NOTIFICATIONS";
 
-fn activations() -> &'static std::sync::Mutex<std::collections::VecDeque<String>> {
-    static ACTIVATIONS: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<String>>> =
-        std::sync::OnceLock::new();
-    ACTIVATIONS.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
+/// What a desktop-notification click should open: a chat, or a Company OS
+/// workflow run (the attention deep-link). One carrier enum so the shell
+/// routes both without string-prefix parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Activation {
+    Chat(String),
+    Run(String),
 }
 
-fn push_activation(chat_id: String) {
+fn activations() -> &'static std::sync::Mutex<std::collections::VecDeque<Activation>> {
+    static ACTIVATIONS: std::sync::LazyLock<std::sync::Mutex<std::collections::VecDeque<Activation>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+    &ACTIVATIONS
+}
+
+fn push_activation(activation: Activation) {
     let mut queue = activations()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if queue.back() != Some(&chat_id) {
-        queue.push_back(chat_id);
+    if queue.back() != Some(&activation) {
+        queue.push_back(activation);
     }
 }
 
-/// Return the next chat selected by a desktop-notification click.
-pub fn take_activation() -> Option<String> {
+/// Return the next notification click to route (chat or workflow run).
+pub fn take_activation() -> Option<Activation> {
     activations()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -53,15 +62,43 @@ pub fn take_activation() -> Option<String> {
 /// talks to AppKit); slow paths (spawning a CLI) hop to a background thread.
 /// Silently a no-op when disabled or no notifier is available.
 pub fn post(title: &str, body: &str, chat_id: &str) {
+    post_encoded(title, body, &format!("chat:{chat_id}"));
+}
+
+/// Post a banner that deep-links to a Company OS workflow run when clicked.
+/// `run_id` is the click payload; Company OS stays the authority for what the
+/// run means — Zeron only opens its own evidence surface on click.
+pub fn post_run(title: &str, body: &str, run_id: &str) {
+    post_encoded(title, body, &format!("run:{run_id}"));
+}
+
+fn post_encoded(title: &str, body: &str, identifier: &str) {
     if std::env::var_os(DISABLE_ENV).is_some() {
         return;
     }
-    post_impl(title, body, chat_id);
+    post_impl(title, body, identifier);
+}
+
+/// Decode a click payload back to its target. The `run:` prefix marks a
+/// workflow-run deep-link; a bare or `chat:`-prefixed id is a chat. Bare ids
+/// stay valid so a banner posted by an older build still routes to a chat.
+#[cfg(any(target_os = "macos", test))]
+fn decode_activation(identifier: &str) -> Activation {
+    if let Some(run_id) = identifier.strip_prefix("run:") {
+        Activation::Run(run_id.to_string())
+    } else {
+        Activation::Chat(
+            identifier
+                .strip_prefix("chat:")
+                .unwrap_or(identifier)
+                .to_string(),
+        )
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn post_impl(title: &str, body: &str, chat_id: &str) {
-    if post_user_notification(title, body, chat_id) {
+fn post_impl(title: &str, body: &str, identifier: &str) {
+    if post_user_notification(title, body, identifier) {
         return;
     }
     let script = format!(
@@ -92,7 +129,7 @@ const MACOS_BUNDLE_ID: &std::ffi::CStr = c"com.hsmii.companyos.desktop";
 /// no bundle (dev runs — `defaultUserNotificationCenter` is nil there) and
 /// the installed-app identity can't be adopted either.
 #[cfg(target_os = "macos")]
-fn post_user_notification(title: &str, body: &str, chat_id: &str) -> bool {
+fn post_user_notification(title: &str, body: &str, identifier: &str) -> bool {
     use objc::runtime::{Class, Object};
     use objc::{class, msg_send, sel, sel_impl};
     // Defensive lookup (not `class!`, which panics if the class is ever
@@ -100,10 +137,10 @@ fn post_user_notification(title: &str, body: &str, chat_id: &str) -> bool {
     let Some(center_class) = Class::get("NSUserNotificationCenter") else {
         return false;
     };
-    let (Ok(title), Ok(body), Ok(chat_id)) = (
+    let (Ok(title), Ok(body), Ok(identifier)) = (
         std::ffi::CString::new(title.replace('\0', "")),
         std::ffi::CString::new(body.replace('\0', "")),
-        std::ffi::CString::new(chat_id.replace('\0', "")),
+        std::ffi::CString::new(identifier.replace('\0', "")),
     ) else {
         return false;
     };
@@ -124,9 +161,9 @@ fn post_user_notification(title: &str, body: &str, chat_id: &str) -> bool {
         let _: () = msg_send![note, setTitle: ns_title];
         let ns_body: *mut Object = msg_send![class!(NSString), stringWithUTF8String: body.as_ptr()];
         let _: () = msg_send![note, setInformativeText: ns_body];
-        let ns_chat_id: *mut Object =
-            msg_send![class!(NSString), stringWithUTF8String: chat_id.as_ptr()];
-        let _: () = msg_send![note, setIdentifier: ns_chat_id];
+        let ns_identifier: *mut Object =
+            msg_send![class!(NSString), stringWithUTF8String: identifier.as_ptr()];
+        let _: () = msg_send![note, setIdentifier: ns_identifier];
         let _: () = msg_send![center, deliverNotification: note];
         let _: () = msg_send![note, release];
     }
@@ -169,10 +206,10 @@ mod delegate {
             if !identifier.is_null() {
                 let utf8: *const std::os::raw::c_char = msg_send![identifier, UTF8String];
                 if !utf8.is_null()
-                    && let Ok(chat_id) = std::ffi::CStr::from_ptr(utf8).to_str()
-                    && !chat_id.is_empty()
+                    && let Ok(identifier) = std::ffi::CStr::from_ptr(utf8).to_str()
+                    && !identifier.is_empty()
                 {
-                    super::push_activation(chat_id.to_string());
+                    super::push_activation(super::decode_activation(identifier));
                 }
             }
             let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
@@ -292,7 +329,7 @@ fn applescript_escape(text: &str) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn post_impl(title: &str, body: &str, _chat_id: &str) {
+fn post_impl(title: &str, body: &str, _identifier: &str) {
     let (title, body) = (title.to_string(), body.to_string());
     std::thread::spawn(move || {
         // `--` ends option parsing: session titles are model-generated, so a
@@ -311,7 +348,7 @@ fn post_impl(title: &str, body: &str, _chat_id: &str) {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn post_impl(_title: &str, _body: &str, _chat_id: &str) {}
+fn post_impl(_title: &str, _body: &str, _identifier: &str) {}
 
 #[cfg(test)]
 mod tests {
@@ -331,11 +368,28 @@ mod tests {
     #[test]
     fn activation_queue_deduplicates_adjacent_clicks_and_preserves_order() {
         while take_activation().is_some() {}
-        push_activation("chat-a".into());
-        push_activation("chat-a".into());
-        push_activation("chat-b".into());
-        assert_eq!(take_activation().as_deref(), Some("chat-a"));
-        assert_eq!(take_activation().as_deref(), Some("chat-b"));
+        push_activation(Activation::Chat("chat-a".into()));
+        push_activation(Activation::Chat("chat-a".into()));
+        push_activation(Activation::Run("run-1".into()));
+        assert_eq!(take_activation(), Some(Activation::Chat("chat-a".into())));
+        assert_eq!(take_activation(), Some(Activation::Run("run-1".into())));
         assert_eq!(take_activation(), None);
+    }
+
+    #[test]
+    fn decode_activation_routes_run_and_chat_payloads() {
+        assert_eq!(
+            decode_activation("run:r-1"),
+            Activation::Run("r-1".into())
+        );
+        assert_eq!(
+            decode_activation("chat:c-1"),
+            Activation::Chat("c-1".into())
+        );
+        // Bare ids from an older build still mean a chat.
+        assert_eq!(
+            decode_activation("c-1"),
+            Activation::Chat("c-1".into())
+        );
     }
 }

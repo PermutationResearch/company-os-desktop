@@ -94,7 +94,9 @@ fn env_value(name: &str) -> Option<String> {
 
 fn first_run_issue_code(error: &str) -> &'static str {
     let error = error.to_ascii_lowercase();
-    if error.contains("http 401") || error.contains("http 403") || error.contains("access") {
+    if error.contains("expired") || error.contains("http 401") {
+        "principal_expired"
+    } else if error.contains("http 403") || error.contains("access") {
         "access_refused"
     } else if error.contains("http 503") || error.contains("database") {
         "database_unavailable"
@@ -359,6 +361,27 @@ struct ObtainCompanyChatParams {
     thread_id: String,
     #[serde(default)]
     skill_selection_mode: AgentChatSkillSelectionMode,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateAgentGroupParams {
+    title: String,
+    agent_ids: Vec<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentGroupParams {
+    group_id: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SendAgentGroupTurnParams {
+    group_id: String,
+    content: String,
+    idempotency_key: String,
 }
 
 fn default_chat_input_kind() -> String {
@@ -701,7 +724,13 @@ impl CompanySurfacesClient {
         let status = response.status();
         let body = response.text().await.map_err(|error| error.to_string())?;
         if !status.is_success() {
-            return Err(format!("Company OS returned HTTP {}", status.as_u16()));
+            let code = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|value| value.get("code").and_then(Value::as_str).map(str::to_owned));
+            return Err(match code {
+                Some(code) => format!("Company OS returned HTTP {} ({code})", status.as_u16()),
+                None => format!("Company OS returned HTTP {}", status.as_u16()),
+            });
         }
         serde_json::from_str(&body).map_err(|error| format!("invalid Company OS JSON: {error}"))
     }
@@ -956,9 +985,8 @@ impl CompanySurfacesClient {
             Some(value) => Some(parse_company_chat_thread_id(value)?),
             None => None,
         };
-        let active_model = self
-            .get("models/active")
-            .await?
+        let models = self.get("models/active").await?;
+        let active_model = models
             .get("active_model")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -1028,6 +1056,150 @@ impl CompanySurfacesClient {
             "reply": sanitize_public_text(reply),
             "skillSelection": Self::project_agent_chat_skill_selection(value.get("skill_selection")),
         }))
+    }
+
+    async fn list_agent_groups(&self) -> Result<Value, String> {
+        let value = self.get("agent-channels?limit=200").await?;
+        let groups = value.get("channels").and_then(Value::as_array)
+            .ok_or("Company OS returned no channel list")?
+            .iter()
+            .filter(|channel| channel.get("kind").and_then(Value::as_str) == Some("named"))
+            .filter_map(|channel| {
+                let name = channel.get("name")?.as_str()?;
+                let title = name.strip_prefix("zeron-group:")?.split_once(':')?.1;
+                let id = channel.get("id")?.as_str()?;
+                uuid::Uuid::parse_str(id).ok()?;
+                Some(serde_json::json!({
+                    "groupId": id,
+                    "title": sanitize_public_text(title),
+                    "createdAt": channel.get("created_at"),
+                }))
+            })
+            .collect::<Vec<_>>();
+        Ok(serde_json::json!({"groups":groups}))
+    }
+
+    async fn create_agent_group(&self, params: &CreateAgentGroupParams) -> Result<Value, String> {
+        let title = params.title.trim();
+        if title.is_empty() || title.chars().count() > 80 || title.chars().any(char::is_control) {
+            return Err("Group title must contain 1–80 printable characters".into());
+        }
+        if params.agent_ids.is_empty() || params.agent_ids.len() > 8 {
+            return Err("Select 1–8 company agents".into());
+        }
+        let roster = self.agents(&AgentsParams::default()).await?;
+        let mut member_ids = Vec::new();
+        for id in &params.agent_ids {
+            uuid::Uuid::parse_str(id).map_err(|_| "Agent ID must be a UUID")?;
+            roster.agents.iter().find(|agent| agent.agent_id == *id && agent.status == "active")
+                .ok_or("A selected agent is no longer active in this company")?;
+            if member_ids.contains(id) { return Err("Select each agent only once".into()); }
+            member_ids.push(id.clone());
+        }
+        let name = format!("zeron-group:{}:{title}", uuid::Uuid::new_v4());
+        let created = self.post_company_json("agent-channels", serde_json::json!({
+            "kind":"named", "name":name,
+        })).await?;
+        let id = created.pointer("/channel/id").and_then(Value::as_str)
+            .ok_or("Company OS returned no group ID")?;
+        let id = uuid::Uuid::parse_str(id).map_err(|_| "Company OS returned an invalid group ID")?;
+        for principal in member_ids {
+            self.post_company_json(&format!("agent-channels/{id}/members"), serde_json::json!({
+                "principal":principal,"principal_kind":"company_agent",
+            })).await.map_err(|error| format!("Group {id} was created, but a member could not be added: {error}"))?;
+        }
+        Ok(serde_json::json!({"groupId":id.to_string(),"title":sanitize_public_text(title)}))
+    }
+
+    async fn read_agent_group(&self, params: &AgentGroupParams) -> Result<Value, String> {
+        let id = uuid::Uuid::parse_str(&params.group_id).map_err(|_| "Group ID must be a UUID")?;
+        let groups = self.list_agent_groups().await?;
+        let group = groups.get("groups").and_then(Value::as_array)
+            .and_then(|groups| groups.iter().find(|group| group.get("groupId").and_then(Value::as_str) == Some(params.group_id.as_str())))
+            .ok_or("Group is not available to this principal")?;
+        let members = self.get(&format!("agent-channels/{id}/members")).await?;
+        let messages = self.get(&format!("agent-channels/{id}/messages?after_seq=-1&limit=500")).await?;
+        let roster = self.agents(&AgentsParams::default()).await?;
+        let members = members.get("members").and_then(Value::as_array)
+            .into_iter().flatten().map(|member| {
+                let principal = member.get("principal").and_then(Value::as_str).unwrap_or("");
+                let agent_name = roster.agents.iter().find(|agent| agent.agent_id == principal)
+                    .map(|agent| sanitize_public_text(&agent.name));
+                serde_json::json!({
+                    "principal":principal,
+                    "principal_kind":member.get("principal_kind"),
+                    "agentName":agent_name,
+                })
+            }).collect::<Vec<_>>();
+        let mut projected = Vec::new();
+        for message in messages.get("messages").and_then(Value::as_array).into_iter().flatten() {
+            let mut replies = Vec::new();
+            for reference in message.get("attachment_refs").and_then(Value::as_array).into_iter().flatten() {
+                if reference.get("kind").and_then(Value::as_str) != Some("group_task") { continue; }
+                let Some(task_id) = reference.get("task_id").and_then(Value::as_str)
+                    .and_then(|raw| uuid::Uuid::parse_str(raw).ok()) else { continue; };
+                let Some(agent_id) = reference.get("agent_id").and_then(Value::as_str)
+                    .and_then(|raw| uuid::Uuid::parse_str(raw).ok()) else { continue; };
+                let Some(agent) = roster.agents.iter().find(|agent| agent.agent_id == agent_id.to_string()) else { continue; };
+                let task = self.get(&format!("tasks/{task_id}")).await?;
+                let task = task.get("task").ok_or("Company OS returned no group task")?;
+                if task.get("owner_persona").and_then(Value::as_str) != Some(agent_id.to_string().as_str()) { continue; }
+                let run_id = task.pointer("/run/run_id").and_then(Value::as_str)
+                    .and_then(|raw| uuid::Uuid::parse_str(raw).ok());
+                let mut reply = Value::Null;
+                let mut status = task.get("state").and_then(Value::as_str).unwrap_or("queued").to_owned();
+                let mut finished_at = Value::Null;
+                let mut receipt_id = Value::Null;
+                if let Some(run_id) = run_id {
+                    let run = self.get(&format!("agent-runs/{run_id}")).await?;
+                    if let Some(run) = run.get("run") {
+                        if run.get("company_agent_id").and_then(Value::as_str) == Some(agent_id.to_string().as_str())
+                            && run.get("task_id").and_then(Value::as_str) == Some(task_id.to_string().as_str()) {
+                            status = run.get("status").and_then(Value::as_str).unwrap_or("running").to_owned();
+                            reply = run.get("summary").and_then(Value::as_str)
+                                .map(|text| Value::String(sanitize_public_text(text)))
+                                .unwrap_or(Value::Null);
+                            finished_at = run.get("finished_at").cloned().unwrap_or(Value::Null);
+                            if let Ok(story) = self.get(&format!("agent-runs/{run_id}/story")).await {
+                                receipt_id = story.pointer("/receipts/terminal_run_receipts/0/id")
+                                    .cloned().unwrap_or(Value::Null);
+                            }
+                        } else {
+                            status = "identity_mismatch".into();
+                        }
+                    }
+                }
+                replies.push(serde_json::json!({
+                    "agentId":agent_id.to_string(),"agentName":sanitize_public_text(&agent.name),
+                    "taskId":task_id.to_string(),"runId":run_id.map(|id| id.to_string()),
+                    "receiptId":receipt_id,
+                    "status":status,"reply":reply,"finishedAt":finished_at,
+                }));
+            }
+            projected.push(serde_json::json!({
+                "messageId":message.get("id"),
+                "sender":message.get("sender").and_then(Value::as_str).map(sanitize_public_text),
+                "body":message.get("body").and_then(Value::as_str).map(sanitize_public_text),
+                "createdAt":message.get("created_at"),
+                "receiptId":message.get("receipt_id"),
+                "replies":replies,
+            }));
+        }
+        Ok(serde_json::json!({
+            "groupId":id.to_string(),"title":group.get("title"),
+            "members":members,"messages":projected,
+        }))
+    }
+
+    async fn send_agent_group_turn(&self, params: &SendAgentGroupTurnParams) -> Result<Value, String> {
+        let id = uuid::Uuid::parse_str(&params.group_id).map_err(|_| "Group ID must be a UUID")?;
+        if params.content.trim().is_empty() || params.content.chars().count() > 16_384 {
+            return Err("Group message must contain 1–16384 characters".into());
+        }
+        uuid::Uuid::parse_str(&params.idempotency_key).map_err(|_| "Idempotency key must be a UUID")?;
+        self.post_company_json(&format!("agent-channels/{id}/group-turns"), serde_json::json!({
+            "body":params.content,"idempotency_key":params.idempotency_key,
+        })).await
     }
 
     /// Keep the native projection compact and explainable. In particular, never
@@ -2215,7 +2387,7 @@ impl CompanySurfacesClient {
 
     /// POSTs one JSON body to a company-scoped Company OS route.
     async fn post_company_json(&self, suffix: &str, body: Value) -> Result<Value, String> {
-        let response = self
+        let mut response = self
             .auth(
                 self.http
                     .post(self.url(suffix))
@@ -2225,6 +2397,17 @@ impl CompanySurfacesClient {
             .send()
             .await
             .map_err(|error| error.to_string())?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            let binding = CompanyOsBinding::from_environment()?.ensure_current().await?;
+            if binding.company_id != self.config.company_id {
+                return Err("Company OS access renewal changed the selected company".into());
+            }
+            response = self.http.post(self.url(suffix))
+                .bearer_auth(&binding.api_bearer_token)
+                .header(PRINCIPAL_TOKEN_HEADER, &binding.principal_token)
+                .json(&body)
+                .send().await.map_err(|error| error.to_string())?;
+        }
         let status = response.status();
         let text = response.text().await.map_err(|error| error.to_string())?;
         if let Some(failure) = mutation_failure(status, &text) {
@@ -3551,6 +3734,10 @@ impl CompanySurfacesRpc {
                 | methods::READ_COMPANY_ACTIVITY
                 | methods::ENQUEUE_COMPANY_CHAT
                 | methods::OBTAIN_COMPANY_CHAT
+                | methods::LIST_COMPANY_AGENT_GROUPS
+                | methods::CREATE_COMPANY_AGENT_GROUP
+                | methods::READ_COMPANY_AGENT_GROUP
+                | methods::SEND_COMPANY_AGENT_GROUP_TURN
                 | methods::WATCH_COMPANY_ACTIVITY
                 | methods::LIST_WORKSPACE_FILES
                 | methods::READ_WORKSPACE_FILE
@@ -3776,6 +3963,27 @@ impl RpcService for CompanySurfacesRpc {
                         .await
                         .map_err(RpcError::Failed)?,
                 )
+            }
+            methods::LIST_COMPANY_AGENT_GROUPS => {
+                if !params.as_object().is_some_and(|object| object.is_empty()) {
+                    return Err(RpcError::BadParams("Group list takes no parameters".into()));
+                }
+                RpcReply::value(&client.list_agent_groups().await.map_err(RpcError::Failed)?)
+            }
+            methods::CREATE_COMPANY_AGENT_GROUP => {
+                let params: CreateAgentGroupParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(&client.create_agent_group(&params).await.map_err(RpcError::Failed)?)
+            }
+            methods::READ_COMPANY_AGENT_GROUP => {
+                let params: AgentGroupParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(&client.read_agent_group(&params).await.map_err(RpcError::Failed)?)
+            }
+            methods::SEND_COMPANY_AGENT_GROUP_TURN => {
+                let params: SendAgentGroupTurnParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(&client.send_agent_group_turn(&params).await.map_err(RpcError::Failed)?)
             }
             methods::READ_WORKSPACE_FILE => {
                 let params: ReadWorkspaceParams = serde_json::from_value(params)

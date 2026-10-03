@@ -1,5 +1,7 @@
 //! Read-only repository work. Beads priorities are never inferred from company tasks.
 
+use std::rc::Rc;
+
 use chrono::{DateTime, Local};
 use gpui::{
     AnyElement, Context, Entity, FontWeight, KeyDownEvent, Render, Role, SharedString, Task,
@@ -7,6 +9,7 @@ use gpui::{
 };
 use zeron_rpc::{RepositoryBead, RepositoryBeadsSnapshot, methods};
 
+use crate::data_table::{Cell, Column, DataTable, Row, Tone};
 use crate::state::AppState;
 use crate::theme::Theme;
 
@@ -46,17 +49,13 @@ fn priority_label(priority: Option<u8>) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BeadsSort {
-    Priority,
-    Title,
-    Owner,
-}
-
-#[derive(Clone, Copy)]
-enum ViewControl {
-    Status(Option<&'static str>),
-    Sort(BeadsSort),
+fn priority_tone(priority: Option<u8>) -> Tone {
+    match priority {
+        Some(0) => Tone::Danger,
+        Some(1) => Tone::Warning,
+        Some(2) => Tone::Neutral,
+        _ => Tone::Muted,
+    }
 }
 
 fn owner(bead: &RepositoryBead) -> Option<&str> {
@@ -93,14 +92,58 @@ fn status_label(status: &str) -> &'static str {
     }
 }
 
+/// A status's tone, and its place in the workflow, which the Status column sorts by.
+fn status_cell(status: &str) -> Cell {
+    let (tone, rank) = match status {
+        "in_progress" => (Tone::Accent, 0.0),
+        "open" => (Tone::Neutral, 1.0),
+        "blocked" => (Tone::Danger, 2.0),
+        "draft" => (Tone::Muted, 3.0),
+        "deferred" => (Tone::Muted, 4.0),
+        "closed" => (Tone::Success, 5.0),
+        _ => (Tone::Muted, 6.0),
+    };
+    Cell::tag(status_label(status), tone).ranked(rank)
+}
+
+fn columns() -> [Column; 5] {
+    [
+        Column::new("priority", "Priority")
+            .width(px(84.0))
+            .placeholder("Not set"),
+        Column::new("id", "ID").width(px(152.0)).mono(),
+        Column::new("title", "Title"),
+        Column::new("status", "Status").width(px(124.0)),
+        Column::new("owner", "Owner")
+            .width(px(136.0))
+            .placeholder("Unassigned"),
+    ]
+}
+
+fn bead_row(bead: &RepositoryBead) -> Row {
+    let priority = match bead.priority {
+        Some(level) => {
+            Cell::tag(format!("P{level}"), priority_tone(bead.priority)).ranked(f64::from(level))
+        }
+        None => Cell::Empty,
+    };
+    Row::new(
+        bead.id.clone(),
+        [
+            priority,
+            bead.id.clone().into(),
+            bead.title.clone().into(),
+            status_cell(&bead.status),
+            owner(bead).map(str::to_string).into(),
+        ],
+    )
+}
+
 pub(super) struct BeadsPanel {
     state: Entity<AppState>,
     snapshot: Option<RepositoryBeadsSnapshot>,
     filter: PriorityFilter,
     status_filter: Option<&'static str>,
-    sort: BeadsSort,
-    selected: Option<String>,
-    visible_limit: usize,
     loading: bool,
     error: Option<&'static str>,
     loaded_at: Option<DateTime<Local>>,
@@ -114,9 +157,6 @@ impl BeadsPanel {
             snapshot: None,
             filter: PriorityFilter::All,
             status_filter: None,
-            sort: BeadsSort::Priority,
-            selected: None,
-            visible_limit: 50,
             loading: false,
             error: None,
             loaded_at: None,
@@ -150,9 +190,6 @@ impl BeadsPanel {
                         for bead in &mut snapshot.issues {
                             bead.priority = bead.priority.filter(|level| *level <= 4);
                         }
-                        if panel.selected.as_ref().is_some_and(|id| !snapshot.issues.iter().any(|bead| &bead.id == id)) {
-                            panel.selected = None;
-                        }
                         panel.snapshot = Some(snapshot);
                         panel.loaded_at = Some(Local::now());
                         panel.error = None;
@@ -167,33 +204,29 @@ impl BeadsPanel {
 
     fn select_filter(&mut self, filter: PriorityFilter, cx: &mut Context<Self>) {
         self.filter = filter;
-        self.visible_limit = 50;
-        self.selected = None;
         cx.notify();
     }
 
-    fn view_control(
+    fn select_status(&mut self, status: Option<&'static str>, cx: &mut Context<Self>) {
+        self.status_filter = status;
+        cx.notify();
+    }
+
+    fn status_control(
         &self,
         index: usize,
-        label: String,
-        control: ViewControl,
+        status: Option<&'static str>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::of(cx).clone();
-        let selected = match control {
-            ViewControl::Status(status) => self.status_filter == status,
-            ViewControl::Sort(sort) => self.sort == sort,
-        };
-        let category = match control {
-            ViewControl::Status(_) => "status filter",
-            ViewControl::Sort(_) => "sort order",
-        };
+        let label = status.map(status_label).unwrap_or("All statuses");
+        let selected = self.status_filter == status;
         div()
             .id(("beads-view-control", index))
             .role(Role::Button)
             .tab_index(0)
             .aria_label(SharedString::from(format!(
-                "{label} {category}{}",
+                "{label} status filter{}",
                 if selected { ", selected" } else { "" }
             )))
             .px(px(10.0))
@@ -219,176 +252,66 @@ impl BeadsPanel {
             .cursor_pointer()
             .hover(|style| style.bg(theme.element_hover))
             .focus_visible(|style| style.bg(theme.element_active))
-            .on_click(cx.listener(move |this, _, _, cx| this.set_view_control(control, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.select_status(status, cx)))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
                     cx.stop_propagation();
-                    this.set_view_control(control, cx);
+                    this.select_status(status, cx);
                 }
             }))
-            .child(SharedString::from(label))
+            .child(label)
             .into_any_element()
     }
 
-    fn set_view_control(&mut self, control: ViewControl, cx: &mut Context<Self>) {
-        match control {
-            ViewControl::Status(status) => {
-                self.status_filter = status;
-                self.selected = None;
-            }
-            ViewControl::Sort(sort) => self.sort = sort,
-        }
-        self.visible_limit = 50;
-        cx.notify();
-    }
-
-    fn row(&self, bead: &RepositoryBead, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::of(cx).clone();
-        let expanded = self.selected.as_deref() == Some(bead.id.as_str());
-        let id = bead.id.clone();
-        let key_id = id.clone();
+    /// What an open row shows: the next step, the priority, and the description.
+    fn detail(&self, id: &str, theme: &Theme) -> AnyElement {
+        let Some(bead) = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.issues.iter().find(|bead| bead.id == id))
+        else {
+            return div().into_any_element();
+        };
         let tone = match bead.priority {
             Some(0) => theme.danger,
             Some(1) => theme.warning,
             Some(2) => theme.text,
             _ => theme.text_muted,
         };
-        let badge = bead
-            .priority
-            .map(|level| format!("P{level}"))
-            .unwrap_or_else(|| "Not set".into());
-        let meta = format!(
-            "{} · {} · {}",
-            bead.id,
-            status_label(&bead.status),
-            owner(bead).unwrap_or("Unassigned")
-        );
         div()
             .flex()
             .flex_col()
-            .border_b_1()
-            .border_color(theme.border)
+            .gap(px(12.0))
             .child(
                 div()
-                    .id(SharedString::from(format!("bead-{}", bead.id)))
-                    .role(Role::Button)
-                    .tab_index(0)
-                    .aria_label(SharedString::from(format!(
-                        "{}: {}, {}, {}. {} details",
-                        bead.id,
-                        priority_label(bead.priority),
-                        bead.title,
-                        status_label(&bead.status),
-                        if expanded { "Hide" } else { "Show" }
-                    )))
-                    .flex()
-                    .items_center()
-                    .gap(px(14.0))
-                    .py(px(14.0))
-                    .px(px(8.0))
-                    .rounded(px(7.0))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme.element_hover))
-                    .focus_visible(|style| style.bg(theme.element_active))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected = if this.selected.as_ref() == Some(&id) {
-                            None
-                        } else {
-                            Some(id.clone())
-                        };
-                        cx.notify();
-                    }))
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
-                            cx.stop_propagation();
-                            this.selected = if this.selected.as_ref() == Some(&key_id) {
-                                None
-                            } else {
-                                Some(key_id.clone())
-                            };
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(54.0))
-                            .py(px(5.0))
-                            .rounded(px(5.0))
-                            .text_center()
-                            .bg(tone.opacity(0.10))
-                            .text_color(tone)
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(SharedString::from(badge)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .line_height(px(20.0))
-                                    .child(SharedString::from(bead.title.clone())),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .line_height(px(18.0))
-                                    .text_color(theme.text_muted)
-                                    .child(SharedString::from(meta)),
-                            ),
-                    )
-                    .child(div().text_color(theme.text_muted).child(if expanded {
-                        "−"
-                    } else {
-                        "+"
-                    })),
+                    .text_size(px(13.0))
+                    .line_height(px(20.0))
+                    .child(SharedString::from(format!(
+                        "Suggested next step: {}",
+                        next_action(bead)
+                    ))),
             )
-            .when(expanded, |el| {
-                el.child(
-                    div()
-                        .pl(px(76.0))
-                        .pr(px(12.0))
-                        .pb(px(18.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.0))
-                        .child(div().text_size(px(13.0)).line_height(px(20.0)).child(
-                            SharedString::from(format!(
-                                "Suggested next step: {}",
-                                next_action(bead)
-                            )),
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(tone)
-                                .child(priority_label(bead.priority)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(theme.text_muted)
-                                .child("Description preview"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .line_height(px(21.0))
-                                .text_color(theme.text_muted)
-                                .child(SharedString::from(
-                                    bead.description.clone().unwrap_or_else(|| {
-                                        "No description saved for this Bead.".into()
-                                    }),
-                                )),
-                        ),
-                )
-            })
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(tone)
+                    .child(priority_label(bead.priority)),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child("Description preview"),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .line_height(px(21.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(bead.description.clone().unwrap_or_else(
+                        || "No description saved for this Bead.".into(),
+                    ))),
+            )
             .into_any_element()
     }
 }
@@ -418,29 +341,34 @@ impl Render for BeadsPanel {
                         .is_none_or(|status| bead.status == status)
             })
             .collect();
-        visible.sort_by_cached_key(|bead| match self.sort {
-            BeadsSort::Priority => (bead.priority.unwrap_or(5), String::new(), bead.id.clone()),
-            BeadsSort::Title => (0, bead.title.to_lowercase(), bead.id.clone()),
-            BeadsSort::Owner => (
-                u8::from(owner(bead).is_none()),
-                owner(bead).unwrap_or_default().to_lowercase(),
-                bead.id.clone(),
-            ),
-        });
-        let shown_count = visible.len().min(self.visible_limit);
+        // Priority, then id: the order rows fall back to when every column sort is off.
+        visible.sort_by_cached_key(|bead| (bead.priority.unwrap_or(5), bead.id.clone()));
         let matching_count = visible.len();
-        let rows: Vec<_> = visible
-            .iter()
-            .take(self.visible_limit)
-            .map(|bead| self.row(bead, cx))
-            .collect();
-        let has_more = visible.len() > self.visible_limit;
-        let empty = visible.is_empty();
+        let rows: Rc<Vec<Row>> = Rc::new(visible.iter().map(|bead| bead_row(bead)).collect());
         let loaded = self.snapshot.is_some();
         let truncated = snapshot.is_some_and(|snapshot| snapshot.truncated);
         let repository = snapshot
             .map(|snapshot| snapshot.repository_name.clone())
             .unwrap_or_else(|| "Repository".into());
+        let empty_message = if self.loading {
+            "Loading Beads…"
+        } else if !loaded {
+            "Repository Beads are unavailable."
+        } else if issues.is_empty() {
+            "No unclosed Beads in this repository."
+        } else {
+            "No Beads match these filters. Choose All priorities and All statuses to see all loaded work."
+        };
+        let panel = cx.entity();
+        let table = DataTable::new("repository-beads-table", columns())
+            .rows(rows)
+            .sorts([("priority", true)])
+            .body_height(px(520.0))
+            .empty(empty_message)
+            .detail(move |id, _, cx| {
+                let theme = Theme::of(cx).clone();
+                panel.read(cx).detail(id, &theme)
+            });
         div()
             .id("repository-beads")
             .w_full()
@@ -596,19 +524,10 @@ impl Render for BeadsPanel {
                     div().flex().flex_wrap().items_center().gap(px(6.0))
                         .child(div().text_size(px(12.0)).text_color(theme.text_muted).child("Status"))
                         .children([None, Some("open"), Some("in_progress"), Some("blocked"), Some("deferred"), Some("draft")]
-                            .into_iter().enumerate().map(|(index, status)| {
-                                self.view_control(index, status.map(status_label).unwrap_or("All statuses").into(), ViewControl::Status(status), cx)
-                            })),
-                ).child(
-                    div().flex().flex_wrap().items_center().gap(px(6.0))
-                        .child(div().text_size(px(12.0)).text_color(theme.text_muted).child("Sort by"))
-                        .children([(BeadsSort::Priority, "Priority"), (BeadsSort::Title, "Title"), (BeadsSort::Owner, "Owner")]
-                            .into_iter().enumerate().map(|(index, (sort, label))| {
-                                self.view_control(index + 10, label.into(), ViewControl::Sort(sort), cx)
-                            })),
+                            .into_iter().enumerate().map(|(index, status)| self.status_control(index, status, cx))),
                 ).child(
                     div().text_size(px(12.0)).line_height(px(18.0)).text_color(theme.text_muted)
-                        .child(SharedString::from(format!("Showing {shown_count} of {matching_count} matching Beads · Priority counts cover all loaded work. Status comes from Beads; dependency readiness is not checked."))),
+                        .child(SharedString::from(format!("{matching_count} matching Beads · Press a column header to sort; Shift adds a second sort. Priority counts cover all loaded work. Status comes from Beads; dependency readiness is not checked."))),
                 )
             })
             .when(truncated, |el| {
@@ -616,50 +535,7 @@ impl Render for BeadsPanel {
                     "Showing the first 500 Beads. Filter counts apply to this loaded subset.",
                 ))
             })
-            .child(div().flex().flex_col().children(rows))
-            .when(empty, |el| {
-                el.child(
-                    div()
-                        .py(px(18.0))
-                        .text_size(px(13.0))
-                        .text_color(theme.text_muted)
-                        .child(if self.loading {
-                            "Loading Beads…"
-                        } else if !loaded {
-                            "Repository Beads are unavailable."
-                        } else if issues.is_empty() {
-                            "No unclosed Beads in this repository."
-                        } else {
-                            "No Beads match these filters. Choose All priorities and All statuses to see all loaded work."
-                        }),
-                )
-            })
-            .when(has_more, |el| {
-                el.child(
-                    div()
-                        .id("beads-show-more")
-                        .role(Role::Button)
-                        .aria_label("Show more Beads")
-                        .tab_index(0)
-                        .py(px(10.0))
-                        .text_size(px(13.0))
-                        .cursor_pointer()
-                        .hover(|style| style.text_color(theme.text_muted))
-                        .focus_visible(|style| style.bg(theme.element_active))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.visible_limit += 50;
-                            cx.notify();
-                        }))
-                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
-                                cx.stop_propagation();
-                                this.visible_limit += 50;
-                                cx.notify();
-                            }
-                        }))
-                        .child("Show more Beads ↓"),
-                )
-            })
+            .child(table)
             .when_some(self.loaded_at, |el, at| {
                 el.child(
                     div()
@@ -671,5 +547,63 @@ impl Render for BeadsPanel {
                         ))),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bead(
+        id: &str,
+        priority: Option<u8>,
+        status: &str,
+        assignee: Option<&str>,
+    ) -> RepositoryBead {
+        RepositoryBead {
+            id: id.into(),
+            title: format!("Title {id}"),
+            status: status.into(),
+            priority,
+            issue_type: "task".into(),
+            assignee: assignee.map(Into::into),
+            description: None,
+        }
+    }
+
+    #[test]
+    fn a_bead_row_has_one_cell_per_column_keyed_by_its_id() {
+        let row = bead_row(&bead("hsm-1", Some(1), "in_progress", Some("  ")));
+        assert_eq!(row.key().as_ref(), "hsm-1");
+        assert_eq!(row.cells.len(), columns().len());
+        assert_eq!(
+            row.cells[4],
+            Cell::Empty,
+            "a blank assignee reads as unassigned"
+        );
+    }
+
+    #[test]
+    fn missing_priority_is_empty_so_it_sorts_after_p4() {
+        let rows = vec![
+            bead_row(&bead("a", None, "open", None)),
+            bead_row(&bead("b", Some(4), "open", None)),
+            bead_row(&bead("c", Some(0), "open", None)),
+        ];
+        let order = crate::data_table::ordered(&rows, &columns(), &[("priority".into(), true)]);
+        let keys: Vec<_> = order.iter().map(|ix| rows[*ix].key().to_string()).collect();
+        assert_eq!(keys, ["c", "b", "a"]);
+    }
+
+    #[test]
+    fn status_sorts_by_workflow_not_alphabet() {
+        let rows = vec![
+            bead_row(&bead("blocked", Some(2), "blocked", None)),
+            bead_row(&bead("open", Some(2), "open", None)),
+            bead_row(&bead("active", Some(2), "in_progress", None)),
+        ];
+        let order = crate::data_table::ordered(&rows, &columns(), &[("status".into(), true)]);
+        let keys: Vec<_> = order.iter().map(|ix| rows[*ix].key().to_string()).collect();
+        assert_eq!(keys, ["active", "open", "blocked"]);
     }
 }
