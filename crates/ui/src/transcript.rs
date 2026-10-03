@@ -3395,6 +3395,9 @@ pub struct Transcript {
     /// identity, so the virtual list must explicitly discard cached heights.
     typography_generation: u32,
     content_width: f32,
+    /// Live transcript viewport width, distinct from the user's preferred
+    /// transcript width. Used for responsive Markdown record tables.
+    table_width: f32,
     /// Last global code-fence layout generation applied to this transcript.
     /// Each instance owns separate scroll handles and list measurements, so
     /// every one must reset itself after a global Fit-mode transition.
@@ -3797,6 +3800,7 @@ impl Transcript {
             rendered_rows: HashSet::new(),
             typography_generation: crate::typography::generation(cx),
             content_width: crate::settings::transcript_width(cx),
+            table_width: 0.0,
             code_fences_generation: crate::settings::code_fences_generation(cx),
             compact_mode: crate::settings::transcript_compact_mode(cx),
             compact_live_entries: HashSet::new(),
@@ -3885,6 +3889,14 @@ impl Transcript {
     pub fn set_rail_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.rail_enabled != enabled {
             self.rail_enabled = enabled;
+            cx.notify();
+        }
+    }
+
+    pub fn set_table_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        let width = width.max(0.0);
+        if (self.table_width - width).abs() > 0.5 {
+            self.table_width = width;
             cx.notify();
         }
     }
@@ -7268,6 +7280,8 @@ impl Transcript {
                     link,
                     workspace_root: workspace_root.clone(),
                     code,
+                    table_width: Some(self.table_width),
+                    reduced_motion: motion::reduced_motion(cx),
                 };
                 let highlight = self.code_highlight_for(&row.id, &tree, Some(*block_ix), cx);
                 render::render_block(
@@ -7332,6 +7346,8 @@ impl Transcript {
                     link,
                     workspace_root: workspace_root.clone(),
                     code,
+                    table_width: Some(self.table_width),
+                    reduced_motion,
                 };
                 if seed_history && let Some(veil) = &veil {
                     let historical = &self.historical_markdown[&row.id];

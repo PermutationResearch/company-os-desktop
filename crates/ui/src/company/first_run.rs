@@ -47,6 +47,19 @@ pub(crate) struct FirstRunEvidence {
 }
 
 impl FirstRunEvidence {
+    /// A verified company identity means the normal workspace is usable even
+    /// when optional first-run work such as model setup or the proof task is
+    /// still pending. Company access is never inferred from a local click:
+    /// `company_name` is populated only after the server accepts the principal.
+    pub(crate) fn has_authorized_company(&self) -> bool {
+        self.company_id.as_deref().is_some_and(|id| !id.is_empty())
+            && self.principal_active
+            && self
+                .company_name
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty())
+    }
+
     pub(crate) fn stage(&self) -> FirstRunStage {
         if self.company_id.as_deref().is_none_or(str::is_empty) {
             return FirstRunStage::Company;

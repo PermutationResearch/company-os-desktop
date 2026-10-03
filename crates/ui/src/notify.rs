@@ -30,8 +30,32 @@ const DISABLE_ENV: &str = "ZERON_DISABLE_NOTIFICATIONS";
 /// conversation. Session ids are generated UUIDs, so this cannot collide
 /// with a real chat.
 pub(crate) const AGENT_UPDATES_TARGET: &str = "__zeron_agent_updates__";
+const COMPANY_RUN_TARGET_PREFIX: &str = "__zeron_company_run__:";
 
-/// Post a desktop banner, optionally linked to `chat_id`'s session. Call from the main thread
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompanyRunTarget {
+    pub task_id: String,
+    pub run_id: String,
+}
+
+/// Build the opaque notification target used for Company OS run alerts.
+/// JSON keeps arbitrary server identifiers unambiguous without changing any
+/// Company OS projection or granting decision authority to the client.
+pub(crate) fn company_run_target(task_id: &str, run_id: &str) -> String {
+    let payload = serde_json::json!({ "taskId": task_id, "runId": run_id });
+    format!("{COMPANY_RUN_TARGET_PREFIX}{payload}")
+}
+
+pub(crate) fn parse_company_run_target(target: &str) -> Option<CompanyRunTarget> {
+    let payload = target.strip_prefix(COMPANY_RUN_TARGET_PREFIX)?;
+    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+    Some(CompanyRunTarget {
+        task_id: value.get("taskId")?.as_str()?.to_owned(),
+        run_id: value.get("runId")?.as_str()?.to_owned(),
+    })
+}
+
+/// Post a desktop banner, optionally linked to a click target. Call from the main thread
 /// (the macOS native path talks to AppKit); slow paths (spawning a CLI) hop to
 /// a background thread. Silently a no-op when disabled or no notifier is
 /// available.
@@ -42,7 +66,15 @@ pub fn post(title: &str, body: &str, chat_id: Option<&str>) {
     post_impl(title, body, chat_id);
 }
 
-/// Route banner clicks: `handler` receives the clicked banner's chat id.
+/// Post a banner linked to the exact Company OS run that needs attention.
+/// Callers pass only identifiers already present in the server projection;
+/// approvals remain available only through the workflow story's legal actions.
+pub(crate) fn post_company_run(title: &str, body: &str, task_id: &str, run_id: &str) {
+    let target = company_run_target(task_id, run_id);
+    post(title, body, Some(&target));
+}
+
+/// Route banner clicks: `handler` receives the clicked banner's target.
 /// Main thread only; replaces any previous handler. Only the native macOS
 /// path reports clicks (osascript and notify-send banners can't).
 pub fn on_click(handler: impl Fn(String) + 'static) {
@@ -81,9 +113,11 @@ fn post_impl(title: &str, body: &str, chat_id: Option<&str>) {
 #[cfg(target_os = "macos")]
 const MACOS_BUNDLE_ID: &std::ffi::CStr = c"com.hsmii.companyos.desktop";
 
-/// `userInfo` key carrying the banner's chat id back to the click handler.
+/// `userInfo` key carrying the banner's target back to the click handler.
 #[cfg(target_os = "macos")]
-const CHAT_ID_KEY: &std::ffi::CStr = c"chatId";
+const TARGET_KEY: &std::ffi::CStr = c"target";
+#[cfg(target_os = "macos")]
+const LEGACY_CHAT_ID_KEY: &std::ffi::CStr = c"chatId";
 
 /// Deliver through the app's notification center; false when the process has
 /// no bundle (dev runs — `defaultUserNotificationCenter` is nil there) and
@@ -130,18 +164,18 @@ fn post_user_notification(title: &str, body: &str, chat_id: Option<&str>) -> boo
     true
 }
 
-/// Stamp `note` with the chat id [`delegate`] reads back on click.
+/// Stamp `note` with the target [`delegate`] reads back on click.
 #[cfg(target_os = "macos")]
-unsafe fn tag_chat(note: *mut objc::runtime::Object, chat_id: &std::ffi::CStr) {
+unsafe fn tag_chat(note: *mut objc::runtime::Object, target: &std::ffi::CStr) {
     use objc::runtime::Object;
     use objc::{class, msg_send, sel, sel_impl};
     unsafe {
-        let ns_chat_id: *mut Object =
-            msg_send![class!(NSString), stringWithUTF8String: chat_id.as_ptr()];
+        let ns_target: *mut Object =
+            msg_send![class!(NSString), stringWithUTF8String: target.as_ptr()];
         let key: *mut Object =
-            msg_send![class!(NSString), stringWithUTF8String: CHAT_ID_KEY.as_ptr()];
+            msg_send![class!(NSString), stringWithUTF8String: TARGET_KEY.as_ptr()];
         let info: *mut Object =
-            msg_send![class!(NSDictionary), dictionaryWithObject: ns_chat_id forKey: key];
+            msg_send![class!(NSDictionary), dictionaryWithObject: ns_target forKey: key];
         let _: () = msg_send![note, setUserInfo: info];
     }
 }
@@ -151,7 +185,7 @@ unsafe fn tag_chat(note: *mut objc::runtime::Object, chat_id: &std::ffi::CStr) {
 /// frontmost — a policy that lived outside our settings; presenting always
 /// moves the whole decision into the caller (`shell::on_state_changed`
 /// checks `notifications_background_only` + window focus before posting).
-/// `didActivateNotification:` hands a clicked banner's chat id to
+/// `didActivateNotification:` hands a clicked banner's target to
 /// [`super::on_click`]'s handler.
 #[cfg(target_os = "macos")]
 mod delegate {
@@ -183,14 +217,21 @@ mod delegate {
         _center: *mut Object,
         notification: *mut Object,
     ) {
-        let chat_id = unsafe {
+        let target = unsafe {
             let info: *mut Object = msg_send![notification, userInfo];
             if info.is_null() {
                 return;
             }
             let key: *mut Object =
-                msg_send![class!(NSString), stringWithUTF8String: super::CHAT_ID_KEY.as_ptr()];
-            let value: *mut Object = msg_send![info, objectForKey: key];
+                msg_send![class!(NSString), stringWithUTF8String: super::TARGET_KEY.as_ptr()];
+            let mut value: *mut Object = msg_send![info, objectForKey: key];
+            if value.is_null() {
+                let legacy_key: *mut Object = msg_send![
+                    class!(NSString),
+                    stringWithUTF8String: super::LEGACY_CHAT_ID_KEY.as_ptr()
+                ];
+                value = msg_send![info, objectForKey: legacy_key];
+            }
             if value.is_null() {
                 return;
             }
@@ -202,7 +243,7 @@ mod delegate {
         };
         CLICK.with_borrow(|handler| {
             if let Some(handler) = handler {
-                handler(chat_id);
+                handler(target);
             }
         });
     }

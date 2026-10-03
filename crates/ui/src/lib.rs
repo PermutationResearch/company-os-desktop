@@ -292,14 +292,18 @@ fn open_notification_target(target: String, state: &gpui::Entity<state::AppState
         Some(shell) => {
             let _ = shell.update(cx, |shell, window, cx| {
                 window.activate_window();
-                if target == notify::AGENT_UPDATES_TARGET {
+                if let Some(run) = notify::parse_company_run_target(&target) {
+                    shell.open_company_run(run.task_id, run.run_id, cx);
+                } else if target == notify::AGENT_UPDATES_TARGET {
                     shell.open_settings(shell::SettingsSection::Harnesses, cx);
                 } else {
                     shell.open_chat(target, cx);
                 }
             });
         }
-        None if target != notify::AGENT_UPDATES_TARGET => {
+        None if target != notify::AGENT_UPDATES_TARGET
+            && notify::parse_company_run_target(&target).is_none() =>
+        {
             state.update(cx, |state, cx| state.select_chat(Some(target), cx))
         }
         None => {}

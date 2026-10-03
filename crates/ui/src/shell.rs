@@ -2109,6 +2109,10 @@ pub struct Shell {
     /// Short debounce that aggregates providers finishing the same check at
     /// slightly different times into one banner.
     harness_update_banner_task: Option<Task<()>>,
+    /// Runs currently known to be awaiting a human choice; used to notify only
+    /// when a projected run enters the needs-human state.
+    company_workflow_notification_seen: std::collections::HashSet<String>,
+    company_workflow_notification_watch: Option<Task<()>>,
     /// Independent watches retain device identity across selection changes.
     harness_update_devices: std::collections::BTreeMap<String, harness_updates::DeviceUpdates>,
     harness_update_expanded: bool,
@@ -2560,6 +2564,8 @@ impl Shell {
             attention_sound_gate: Default::default(),
             harness_update_seen: std::collections::HashSet::new(),
             harness_update_banner_task: None,
+            company_workflow_notification_seen: Default::default(),
+            company_workflow_notification_watch: None,
             harness_update_devices: Default::default(),
             harness_update_expanded: false,
             harness_update_transition: None,
@@ -2693,6 +2699,7 @@ impl Shell {
     fn on_state_changed(&mut self, state: &Entity<AppState>, cx: &mut Context<Self>) {
         self.prune_file_explorers(cx);
         self.refresh_harness_update_watch(cx);
+        self.refresh_company_workflow_notification_watch(cx);
         if state.read(cx).engine().is_none() {
             self.side_chats.clear();
             self.side_chat_creating = false;
@@ -4895,6 +4902,95 @@ impl Shell {
         cx.notify();
     }
 
+    fn refresh_company_workflow_notification_watch(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        if !matches!(state.connection, ConnectionStatus::Ready) {
+            self.company_workflow_notification_watch.take();
+            self.company_workflow_notification_seen.clear();
+            return;
+        }
+        if self.company_workflow_notification_watch.is_some() {
+            return;
+        }
+        let Some(engine) = state.engine().cloned() else {
+            return;
+        };
+        self.company_workflow_notification_watch = Some(cx.spawn(async move |this, cx| {
+            let mut retry_seconds = 1;
+            let mut first_snapshot = true;
+            loop {
+                let subscription = engine
+                    .client()
+                    .subscribe_checked(
+                        methods::WATCH_COMPANY_WORKFLOWS,
+                        serde_json::json!({ "selectedRunId": null }),
+                    )
+                    .await;
+                if let Ok(mut stream) = subscription {
+                    while let Some(value) = stream.recv().await {
+                        let Ok(dashboard) = serde_json::from_value::<
+                            company_os_viewport::CompanyWorkflowDashboardProjection,
+                        >(value) else {
+                            continue;
+                        };
+                        let is_first_snapshot = first_snapshot;
+                        first_snapshot = false;
+                        if this
+                            .update(cx, |shell, cx| {
+                                let needs_human: std::collections::HashSet<String> = dashboard
+                                    .runs
+                                    .iter()
+                                    .filter(|run| run.needs_human)
+                                    .filter_map(|run| {
+                                        run.task_id.as_ref().map(|task_id| {
+                                            format!("{task_id}\0{}", run.run_id)
+                                        })
+                                    })
+                                    .collect();
+                                shell
+                                    .company_workflow_notification_seen
+                                    .retain(|key| needs_human.contains(key));
+                                if is_first_snapshot {
+                                    shell
+                                        .company_workflow_notification_seen
+                                        .extend(needs_human);
+                                } else {
+                                    let focused = cx.active_window().is_some();
+                                    for run in dashboard.runs.iter().filter(|run| run.needs_human) {
+                                        let Some(task_id) = run.task_id.as_deref() else {
+                                            continue;
+                                        };
+                                        let key = format!("{task_id}\0{}", run.run_id);
+                                        if shell.company_workflow_notification_seen.insert(key)
+                                            && shell.settings.notifications_enabled
+                                            && !(shell.settings.notifications_background_only
+                                                && focused)
+                                        {
+                                            crate::notify::post_company_run(
+                                                &run.title,
+                                                "An agent run is waiting for your decision",
+                                                task_id,
+                                                &run.run_id,
+                                            );
+                                        }
+                                    }
+                                }
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        retry_seconds = 1;
+                    }
+                }
+                cx.background_executor()
+                    .timer(Duration::from_secs(retry_seconds))
+                    .await;
+                retry_seconds = (retry_seconds * 2).min(15);
+            }
+        }));
+    }
+
     fn open_company_home(&mut self, cx: &mut Context<Self>) {
         self.route = Route::Home;
         self.state
@@ -4929,6 +5025,29 @@ impl Shell {
 
     fn open_company_workflows(&mut self, cx: &mut Context<Self>) {
         self.company_workflows = None;
+        self.route = Route::Workflows;
+        self.nav.push(NavEntry::Workflows);
+        self.session_preview = None;
+        self.close_user_menu(cx);
+        self.close_chat_menu(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_company_run(
+        &mut self,
+        task_id: String,
+        run_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        tracing::debug!(
+            task_id = %task_id,
+            run_id = %run_id,
+            "opening Company OS run notification target"
+        );
+        let state = self.state.clone();
+        self.company_workflows = Some(cx.new(|cx| {
+            WorkflowStoryPage::new_for_run(state, run_id, cx)
+        }));
         self.route = Route::Workflows;
         self.nav.push(NavEntry::Workflows);
         self.session_preview = None;
@@ -10883,6 +11002,148 @@ impl Shell {
         transcript_width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Route::Settings(section) = self.route {
+            let outlet = self.settings_outlet(section, window, cx);
+            return div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .pt(px(Theme::TITLEBAR_HEIGHT))
+                .flex()
+                .flex_col()
+                .child(div().flex_1().min_h_0().child(outlet))
+                .into_any_element();
+        }
+
+        if matches!(self.route, Route::Home) {
+            if self.company_home.is_none() {
+                let state = self.state.clone();
+                let composer = self.composer.clone();
+                composer.update(cx, |composer, cx| composer.prepare_company_work(cx));
+                let page = cx.new(|cx| CompanyHomePage::new(state, composer, cx));
+                self.company_home_sub = Some(cx.subscribe_in(
+                    &page,
+                    window,
+                    |this: &mut Shell, _, event: &CompanyHomeEvent, window, cx| match event {
+                        CompanyHomeEvent::OpenEvidence(activity) => {
+                            this.open_evidence_surface(activity.clone(), cx)
+                        }
+                        CompanyHomeEvent::OpenAgents => this.open_company_agents(cx),
+                        CompanyHomeEvent::OpenSkills => this.open_company_skills(cx),
+                        CompanyHomeEvent::OpenWorkflows => this.open_company_workflows(cx),
+                        CompanyHomeEvent::OpenRun(run_id) => {
+                            let state = this.state.clone();
+                            this.company_workflows = Some(cx.new(|cx| {
+                                WorkflowStoryPage::new_for_run(state, run_id.clone(), cx)
+                            }));
+                            this.route = Route::Workflows;
+                            this.nav.push(NavEntry::Workflows);
+                            cx.notify();
+                        }
+                        CompanyHomeEvent::OpenGitCommit(commit) => {
+                            if this
+                                .state
+                                .read(cx)
+                                .selected_chat_row()
+                                .and_then(|chat| chat.cwd.as_ref())
+                                .is_some()
+                            {
+                                let key = this.panel_key(cx);
+                                this.panels.update(&key, |panel| panel.changes_open = true);
+                                this.add_commit_diff_surface(commit.clone(), window, cx);
+                            } else {
+                                this.sidebar_notice = Some(
+                                    "Choose a workspace conversation before opening this trace commit."
+                                        .into(),
+                                );
+                                cx.notify();
+                            }
+                        }
+                        CompanyHomeEvent::OpenConnectors => this.open_company_connectors(cx),
+                        CompanyHomeEvent::OpenConversation(chat_id) => {
+                            this.open_chat(chat_id.clone(), cx)
+                        }
+                    },
+                ));
+                self.company_home = Some(page);
+            }
+            return div()
+                .size_full()
+                .child(self.company_home.as_ref().expect("home page created").clone())
+                .into_any_element();
+        }
+
+        if matches!(self.route, Route::Lessons) {
+            if self.company_lessons.is_none() {
+                let state = self.state.clone();
+                self.company_lessons = Some(cx.new(|cx| LessonsPage::new(state, cx)));
+            }
+            return div()
+                .size_full()
+                .child(self.company_lessons.as_ref().expect("lessons page created").clone())
+                .into_any_element();
+        }
+
+        if matches!(self.route, Route::Workflows) {
+            if self.company_workflows.is_none() {
+                let state = self.state.clone();
+                self.company_workflows = Some(cx.new(|cx| WorkflowStoryPage::new(state, cx)));
+            }
+            return div()
+                .size_full()
+                .child(self.company_workflows.as_ref().expect("workflow page created").clone())
+                .into_any_element();
+        }
+
+        if matches!(self.route, Route::Agents) {
+            if self.company_agents.is_none() {
+                let state = self.state.clone();
+                let page = cx.new(|cx| crate::company::AgentsPage::new(state, cx));
+                self.company_agents_sub = Some(cx.subscribe(
+                    &page,
+                    |this: &mut Shell, _, event: &crate::company::AgentWorkEvent, cx| match event {
+                        crate::company::AgentWorkEvent::OpenConnectors => {
+                            this.open_company_connectors(cx)
+                        }
+                        crate::company::AgentWorkEvent::OpenRun(run_id) => {
+                            this.open_company_workflows(cx);
+                            let state = this.state.clone();
+                            this.company_workflows = Some(cx.new(|cx| {
+                                WorkflowStoryPage::new_for_run(state, run_id.clone(), cx)
+                            }));
+                        }
+                    },
+                ));
+                self.company_agents = Some(page);
+            }
+            return div()
+                .size_full()
+                .child(self.company_agents.as_ref().expect("agents page created").clone())
+                .into_any_element();
+        }
+
+        if matches!(self.route, Route::Skills) {
+            if self.company_skills.is_none() {
+                let state = self.state.clone();
+                self.company_skills = Some(cx.new(|cx| SkillsPage::new(state, cx)));
+            }
+            return div()
+                .size_full()
+                .child(self.company_skills.as_ref().expect("skills page created").clone())
+                .into_any_element();
+        }
+
+        if matches!(self.route, Route::Connectors) {
+            if self.company_connectors.is_none() {
+                let state = self.state.clone();
+                self.company_connectors = Some(cx.new(|cx| ConnectorsPage::new(state, cx)));
+            }
+            return div()
+                .size_full()
+                .child(self.company_connectors.as_ref().expect("connectors page created").clone())
+                .into_any_element();
+        }
+
         let theme_owned = Theme::of(cx).clone();
         let theme = &theme_owned;
         let (border, text, faint) = (theme.border, theme.text, theme.text_faint);
@@ -13649,6 +13910,7 @@ impl Render for Shell {
                 );
                 self.transcript.update(cx, |t, cx| {
                     t.set_rail_enabled(rail::rail_visible(main_width), cx);
+                    t.set_table_width(main_width, cx);
                     if bottom_stack_ready && expected_has_composer {
                         t.set_bottom_clearance(stack_h, cx);
                     }

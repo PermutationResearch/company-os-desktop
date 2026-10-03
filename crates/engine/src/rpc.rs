@@ -1858,6 +1858,41 @@ impl RpcService for EngineRpc {
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&serde_json::json!({ "commandId": command_id }))
             }
+            methods::LIST_PENDING_CHAT_COMMANDS => {
+                let p: ChatParams = parse_params(params)?;
+                let commands = self
+                    .doc_host
+                    .pending_chat_commands(&p.chat_id)
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&commands)
+            }
+            methods::CANCEL_PENDING_CHAT_COMMAND => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Params {
+                    chat_id: String,
+                    command_id: String,
+                }
+                let p: Params = parse_params(params)?;
+                self.doc_host
+                    .cancel_pending_chat_command(&p.chat_id, &p.command_id)
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&serde_json::json!({}))
+            }
+            methods::REORDER_PENDING_CHAT_COMMANDS => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Params {
+                    chat_id: String,
+                    command_ids: Vec<String>,
+                }
+                let p: Params = parse_params(params)?;
+                let commands = self
+                    .doc_host
+                    .reorder_pending_chat_commands(&p.chat_id, &p.command_ids)
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&commands)
+            }
             methods::TAKE_PROJECT_ACTION_SETUP => {
                 let p: TakeProjectActionSetupParams = parse_params(params)?;
                 let outcome = self

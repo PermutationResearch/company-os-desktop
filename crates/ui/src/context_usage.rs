@@ -149,19 +149,103 @@ fn details(usage: Option<ContextUsage>) -> String {
 
 /// The context ring's popover content.
 pub fn card(usage: Option<ContextUsage>, theme: &Theme) -> gpui::Div {
+    const CELLS: usize = 100;
+    let fraction = usage
+        .and_then(ContextUsage::fraction)
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0) as f32;
+    let used_cells = (fraction * CELLS as f32).round() as usize;
+    let used_color = if fraction >= 0.9 {
+        theme.danger
+    } else if fraction >= 0.75 {
+        theme.warning
+    } else {
+        theme.accent
+    };
+    let (used, capacity) = usage
+        .map(|value| (value.tokens, value.window))
+        .unwrap_or((None, None));
+    let usage_label = match (used, capacity) {
+        (Some(used), Some(capacity)) if capacity > 0 => format!(
+            "{} / {}  ·  {:.0}%",
+            with_separators(used),
+            with_separators(capacity),
+            fraction * 100.0
+        ),
+        _ => details(usage).replace('\n', "  ·  "),
+    };
+    let used_label = used
+        .map(with_separators)
+        .unwrap_or_else(|| "—".into());
+    let free_label = capacity
+        .zip(used)
+        .map(|(capacity, used)| with_separators(capacity.saturating_sub(used)))
+        .unwrap_or_else(|| "—".into());
     crate::popover::popover_card(theme)
+        .w(px(316.0))
         .flex()
         .flex_col()
-        .child(crate::popover::menu_heading(theme, "Context window"))
+        .child(crate::popover::menu_heading(theme, "Context"))
+        .child(
+            div()
+                .px(px(8.0))
+                .pb(px(8.0))
+                .text_size(px(11.0))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(usage_label)),
+        )
+        .child(
+            div()
+                .mx(px(8.0))
+                .mb(px(11.0))
+                .grid()
+                .grid_cols(20)
+                .gap(px(2.0))
+                .children((0..CELLS).map(|index| {
+                    div()
+                        .size(px(5.0))
+                        .rounded(px(1.0))
+                        .bg(if index < used_cells {
+                            used_color
+                        } else {
+                            theme.text_faint.opacity(0.18)
+                        })
+                })),
+        )
+        .child(
+            div()
+                .mx(px(8.0))
+                .mb(px(7.0))
+                .h(px(5.0))
+                .w_full()
+                .rounded(px(3.0))
+                .bg(theme.text_faint.opacity(0.18))
+                .child(
+                    div()
+                        .h_full()
+                        .w(gpui::relative(fraction))
+                        .rounded(px(3.0))
+                        .bg(used_color),
+                ),
+        )
+        .child(
+            div()
+                .mx(px(8.0))
+                .mb(px(9.0))
+                .flex()
+                .justify_between()
+                .text_size(px(11.0))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(format!("Used  {used_label}")))
+                .child(SharedString::from(format!("Free  {free_label}"))),
+        )
         .child(
             div()
                 .px(px(8.0))
                 .pb(px(6.0))
-                .text_size(px(12.0))
-                .line_height(px(19.0))
-                .whitespace_nowrap()
-                .text_color(theme.text_muted)
-                .child(SharedString::from(details(usage))),
+                .text_size(px(11.0))
+                .text_color(theme.text_faint)
+                .child("The model reports total usage; category details are unavailable."),
         )
 }
 

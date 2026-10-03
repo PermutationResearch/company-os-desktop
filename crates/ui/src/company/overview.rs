@@ -952,7 +952,7 @@ impl CompanyHomePage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if let Some(first_run) = self.first_run.clone()
-            && first_run.stage() != first_run::FirstRunStage::Complete
+            && !first_run.has_authorized_company()
         {
             return self.render_first_run(first_run, cx);
         }

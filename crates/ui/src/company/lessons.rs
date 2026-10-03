@@ -8,8 +8,8 @@
 use chrono::{DateTime, Local};
 use gpui::{AnyElement, Context, Entity, Render, SharedString, Task, Window, div, prelude::*, px};
 use zeron_rpc::{
-    CompanyRecurringOverrideOccurrence, CompanyRecurringOverridePattern,
-    CompanyRecurringOverridesProjection, methods,
+    COMPANY_RECURRING_OVERRIDES_ACCESS_DENIED, CompanyRecurringOverrideOccurrence,
+    CompanyRecurringOverridePattern, CompanyRecurringOverridesProjection, methods,
 };
 
 use crate::state::AppState;
@@ -21,6 +21,7 @@ pub struct LessonsPage {
     lessons: Option<CompanyRecurringOverridesProjection>,
     expanded_pattern: Option<String>,
     error: Option<SharedString>,
+    access_denied: bool,
     loading: bool,
     load_task: Option<Task<()>>,
 }
@@ -32,6 +33,7 @@ impl LessonsPage {
             lessons: None,
             expanded_pattern: None,
             error: None,
+            access_denied: false,
             loading: false,
             load_task: None,
         };
@@ -43,8 +45,10 @@ impl LessonsPage {
         if self.loading {
             return;
         }
+        self.access_denied = false;
         let Some(engine) = self.state.read(cx).engine().cloned() else {
-            self.error = Some("Connecting to Company OS… retrying automatically".into());
+            self.error =
+                Some("Company OS is not connected yet. Retry when it is available.".into());
             cx.notify();
             return;
         };
@@ -52,21 +56,44 @@ impl LessonsPage {
         self.loading = true;
         self.error = None;
         let task = cx.spawn(async move |this, cx| {
-            let result = engine
-                .client()
-                .call(
-                    methods::READ_COMPANY_RECURRING_OVERRIDES,
-                    serde_json::json!({}),
-                )
-                .await
-                .and_then(|value| {
-                    serde_json::from_value::<CompanyRecurringOverridesProjection>(value)
-                        .map_err(|error| zeron_rpc::RpcError::Failed(error.to_string()))
-                });
+            let mut result = None;
+            for attempt in 0..4 {
+                let read = engine
+                    .client()
+                    .call(
+                        methods::READ_COMPANY_RECURRING_OVERRIDES,
+                        serde_json::json!({}),
+                    )
+                    .await
+                    .and_then(|value| {
+                        serde_json::from_value::<CompanyRecurringOverridesProjection>(value)
+                            .map_err(|error| zeron_rpc::RpcError::Failed(error.to_string()))
+                    });
+                let connection_unavailable = matches!(
+                    &read,
+                    Err(zeron_rpc::RpcError::Failed(message))
+                        if message.contains("Could not connect to Company OS while reading decision evidence")
+                );
+                result = Some(read);
+                if !connection_unavailable || attempt == 3 {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1 << attempt))
+                    .await;
+                if this.update(cx, |_, _| {}).is_err() {
+                    return;
+                }
+            }
             let _ = this.update(cx, |page, cx| {
                 page.loading = false;
-                match result {
+                match result.expect("decision evidence read attempts always run") {
                     Ok(lessons) => page.lessons = Some(lessons),
+                    Err(error)
+                        if error.to_string() == COMPANY_RECURRING_OVERRIDES_ACCESS_DENIED =>
+                    {
+                        page.access_denied = true;
+                    }
                     Err(error) => page.error = Some(SharedString::from(error.to_string())),
                 }
                 cx.notify();
@@ -340,7 +367,13 @@ impl Render for LessonsPage {
                                     .on_click(refresh)
                                     .text_size(px(12.0))
                                     .text_color(theme.text_muted)
-                                    .child(if self.loading { "Refreshing…" } else { "Refresh" }),
+                                    .child(if self.loading {
+                                        "Refreshing…"
+                                    } else if self.error.is_some() || self.access_denied {
+                                        "Retry"
+                                    } else {
+                                        "Refresh"
+                                    }),
                             ),
                     )
                     .when_some(self.error.clone(), |element, error| {
@@ -375,6 +408,10 @@ impl Render for LessonsPage {
                                             .text_color(theme.text)
                                             .child(if self.loading {
                                                 "Looking for recurring choices…"
+                                            } else if self.access_denied {
+                                                "Decision evidence isn't available to this account"
+                                            } else if self.error.is_some() {
+                                                "Decision evidence is unavailable"
                                             } else {
                                                 "Nothing recurring yet"
                                             }),
@@ -386,6 +423,10 @@ impl Render for LessonsPage {
                                             .text_color(theme.text_muted)
                                             .child(if self.loading {
                                                 "Company OS is reading recorded decision episodes."
+                                            } else if self.access_denied {
+                                                "Ask your Company OS administrator to grant access, then retry."
+                                            } else if self.error.is_some() {
+                                                "Reconnect to Company OS and retry to load the recorded decisions."
                                             } else {
                                                 "When the team makes the same different choice in at least two decisions, it will appear here with its recorded context."
                                             }),

@@ -66,6 +66,11 @@ pub const TABLE_MIN_COLUMN_CONTENT: f32 = 48.0;
 /// `table.minColumnWidth`). Naturally narrower columns keep their content
 /// width; wider ones wrap down to this floor, then the table scrolls.
 pub const TABLE_MIN_COLUMN_WIDTH: f32 = 96.0;
+/// Responsive record tables interpolate in this live transcript-width band.
+const RECORD_TABLE_MORPH_START: f32 = 640.0;
+const RECORD_TABLE_MORPH_END: f32 = 880.0;
+const RECORD_TABLE_MORPH_RELEASE: f32 = (RECORD_TABLE_MORPH_START + RECORD_TABLE_MORPH_END) * 0.5;
+const RECORD_TABLE_MORPH_TRAVEL: f32 = 18.0;
 /// Hairline tone (zeron md theme `table.borderColor`: rgba(255,255,255,0.1)).
 pub fn table_hairline() -> Hsla {
     crate::theme::hairline(0.10)
@@ -111,6 +116,11 @@ pub struct RenderOptions {
     /// scroll state, keyed by the same element discriminator passed to
     /// [`render_block`]. `None` keeps non-chat Markdown surfaces unchanged.
     pub code: Option<HashMap<usize, CodeUi>>,
+    /// Live transcript width used only by recognized record tables. Generic
+    /// Markdown previews leave this unset and retain their ordinary layout.
+    pub table_width: Option<f32>,
+    /// Reduced-motion preference for width-responsive record tables.
+    pub reduced_motion: bool,
 }
 
 #[derive(Clone)]
@@ -418,6 +428,8 @@ impl RenderOptions {
             link: None,
             workspace_root: None,
             code: None,
+            table_width: None,
+            reduced_motion: true,
         }
     }
 }
@@ -1202,6 +1214,107 @@ fn render_table(
     theme: &Theme,
     window: &Window,
 ) -> AnyElement {
+    if let Some(width) = opts.table_width
+        && let Some(plan) = responsive_record_table(header, rows, width, opts.reduced_motion)
+    {
+        let mut compact_opts = opts.clone();
+        compact_opts.table_width = None;
+        compact_opts.row_key = format!("{}-record-compact", opts.row_key).into();
+        let mut expanded_opts = opts.clone();
+        expanded_opts.table_width = None;
+        expanded_opts.row_key = format!("{}-record-expanded", opts.row_key).into();
+        let compact = render_table_static(
+            &plan.compact_header,
+            &plan.compact_rows,
+            &plan.compact_align,
+            &plan.compact_icons,
+            top_ix,
+            ix,
+            &compact_opts,
+            theme,
+            window,
+        );
+        if plan.progress <= 0.0 {
+            return compact;
+        }
+        let expanded = render_table_static(
+            header,
+            &plan.expanded_rows,
+            align,
+            &plan.expanded_icons,
+            top_ix,
+            ix,
+            &expanded_opts,
+            theme,
+            window,
+        );
+        if plan.progress >= 1.0 {
+            return expanded;
+        }
+
+        let compact_alpha = 1.0 - smoothstep((plan.progress - 0.25) / 0.5);
+        let expanded_alpha = 1.0 - compact_alpha;
+        let compact_x = RECORD_TABLE_MORPH_TRAVEL * plan.progress;
+        let expanded_x = -RECORD_TABLE_MORPH_TRAVEL * (1.0 - plan.progress);
+        let overlay = |element: AnyElement, x: f32, alpha| {
+            div()
+                .absolute()
+                .inset_0()
+                .left(px(x))
+                .right(px(-x))
+                .opacity(alpha)
+                .child(element)
+        };
+        let compact_active = plan.progress < 0.5;
+        let (active, active_x, active_alpha, inactive, inactive_x, inactive_alpha) =
+            if compact_active {
+                (
+                    compact,
+                    compact_x,
+                    compact_alpha,
+                    expanded,
+                    expanded_x,
+                    expanded_alpha,
+                )
+            } else {
+                (
+                    expanded,
+                    expanded_x,
+                    expanded_alpha,
+                    compact,
+                    compact_x,
+                    compact_alpha,
+                )
+            };
+        return div()
+            .relative()
+            .w_full()
+            .overflow_hidden()
+            .child(
+                div()
+                    .relative()
+                    .left(px(active_x))
+                    .opacity(active_alpha)
+                    .child(active),
+            )
+            .child(overlay(inactive, inactive_x, inactive_alpha))
+            .into_any_element();
+    }
+
+    render_table_static(header, rows, align, &[], top_ix, ix, opts, theme, window)
+}
+
+fn render_table_static(
+    header: &[Vec<InlineRun>],
+    rows: &[Vec<Vec<InlineRun>>],
+    align: &[TableAlign],
+    header_icons: &[Vec<RecordHeaderIcon>],
+    top_ix: usize,
+    ix: usize,
+    opts: &RenderOptions,
+    theme: &Theme,
+    window: &Window,
+) -> AnyElement {
     // Header row first, mirroring the source's `rows` shape (rows may be ragged).
     let all: Vec<&[Vec<InlineRun>]> = std::iter::once(header)
         .filter(|h| !h.is_empty())
@@ -1315,12 +1428,36 @@ fn render_table(
                     theme,
                 ));
             } else if let Some(flat) = cell_flat {
-                cell = cell.child(flat_text_element(
-                    flat,
-                    table_cell_ix(ix, r, c),
-                    opts,
-                    theme,
-                ));
+                if has_header
+                    && r == 0
+                    && let Some(icons) = header_icons.get(c)
+                {
+                    let header = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .children(icons.iter().map(|icon| {
+                            crate::icons::icon(icon.path)
+                                .size(px(12.0))
+                                .text_color(theme.text_muted)
+                                .relative()
+                                .left(px(icon.travel_x))
+                        }))
+                        .child(flat_text_element(
+                            flat,
+                            table_cell_ix(ix, r, c),
+                            opts,
+                            theme,
+                        ));
+                    cell = cell.child(header);
+                } else {
+                    cell = cell.child(flat_text_element(
+                        flat,
+                        table_cell_ix(ix, r, c),
+                        opts,
+                        theme,
+                    ));
+                }
             }
             row_el = row_el.child(cell);
         }
@@ -1336,6 +1473,349 @@ fn render_table(
         .overflow_x_scroll()
         .child(inner)
         .into_any_element()
+}
+
+#[derive(Clone, Copy)]
+struct RecordHeaderIcon {
+    path: &'static str,
+    travel_x: f32,
+}
+
+struct ResponsiveRecordTable {
+    compact_header: Vec<Vec<InlineRun>>,
+    compact_rows: Vec<Vec<Vec<InlineRun>>>,
+    expanded_rows: Vec<Vec<Vec<InlineRun>>>,
+    compact_icons: Vec<Vec<RecordHeaderIcon>>,
+    expanded_icons: Vec<Vec<RecordHeaderIcon>>,
+    compact_align: Vec<TableAlign>,
+    progress: f32,
+}
+
+/// Shared width-responsive behavior for the record tables used by Operate.
+/// Only known field sets activate it; arbitrary Markdown tables retain the
+/// exact generic renderer and scroll behavior.
+fn responsive_record_table(
+    header: &[Vec<InlineRun>],
+    rows: &[Vec<Vec<InlineRun>>],
+    width: f32,
+    reduced_motion: bool,
+) -> Option<ResponsiveRecordTable> {
+    fn header_name(cell: &[InlineRun]) -> String {
+        cell.iter()
+            .map(|run| run.text.as_str())
+            .collect::<String>()
+            .trim()
+            .to_ascii_lowercase()
+    }
+    fn icon_for(name: &str) -> Option<&'static str> {
+        if ["amount", "value", "deal value", "industry", "segment"].contains(&name) {
+            Some(crate::icons::TAG)
+        } else if [
+            "close date",
+            "expected close",
+            "expected close date",
+            "close",
+            "date",
+            "due date",
+            "due",
+            "time",
+            "meeting time",
+        ]
+        .contains(&name)
+        {
+            Some(crate::icons::CALENDAR)
+        } else if ["owner", "assignee", "host", "attendees", "participants"].contains(&name) {
+            Some(crate::icons::USERS_GROUP)
+        } else if ["status", "state"].contains(&name) {
+            Some(crate::icons::CHECKLIST)
+        } else if ["meeting", "meeting title", "event", "subject"].contains(&name) {
+            Some(crate::icons::CALENDAR)
+        } else if ["email", "title", "role", "position"].contains(&name) {
+            Some(crate::icons::DOCUMENT)
+        } else if ["website", "domain"].contains(&name) {
+            Some(crate::icons::GLOBE)
+        } else if [
+            "company",
+            "company name",
+            "account",
+            "account name",
+            "organization",
+        ]
+        .contains(&name)
+        {
+            Some(crate::icons::FOLDER_WITH_FILES)
+        } else if ["deal", "deal name", "deal title", "opportunity"].contains(&name) {
+            Some(crate::icons::WIDGET)
+        } else if ["person", "person name", "contact", "name", "full name"].contains(&name) {
+            Some(crate::icons::USERS_GROUP)
+        } else if ["task", "task name", "task title", "action"].contains(&name) {
+            Some(crate::icons::LIST)
+        } else {
+            None
+        }
+    }
+    fn paired_cell(
+        primary: &[InlineRun],
+        label: &[InlineRun],
+        value: &[InlineRun],
+    ) -> Vec<InlineRun> {
+        let mut out = primary.to_vec();
+        out.push(InlineRun {
+            text: "\n".to_owned(),
+            style: Default::default(),
+        });
+        out.extend(label.iter().cloned());
+        out.push(InlineRun {
+            text: ": ".to_owned(),
+            style: Default::default(),
+        });
+        if value.iter().all(|run| run.text.trim().is_empty()) {
+            out.push(InlineRun {
+                text: "—".to_owned(),
+                style: Default::default(),
+            });
+        } else {
+            out.extend(value.iter().cloned());
+        }
+        out
+    }
+    fn truncate_runs(runs: &[InlineRun], max_chars: usize) -> Vec<InlineRun> {
+        let char_count: usize = runs.iter().map(|run| run.text.chars().count()).sum();
+        if char_count <= max_chars {
+            return runs.to_vec();
+        }
+        let mut remaining = max_chars.saturating_sub(1);
+        let mut out = Vec::new();
+        for run in runs {
+            if remaining == 0 {
+                break;
+            }
+            let chars: Vec<char> = run.text.chars().collect();
+            let take = remaining.min(chars.len());
+            if take == 0 {
+                continue;
+            }
+            let mut clipped = run.clone();
+            clipped.text = chars[..take].iter().collect();
+            remaining -= take;
+            if remaining == 0 {
+                clipped.text.push('…');
+                out.push(clipped);
+                break;
+            }
+            out.push(clipped);
+        }
+        if out.is_empty() {
+            out.push(InlineRun {
+                text: "…".to_owned(),
+                style: Default::default(),
+            });
+        }
+        out
+    }
+
+    let names: Vec<String> = header.iter().map(|cell| header_name(cell)).collect();
+    let find = |aliases: &[&str]| {
+        names
+            .iter()
+            .position(|name| aliases.contains(&name.as_str()))
+    };
+    let families: [(&[&str], &[&str], &[&str], &[&str]); 5] = [
+        (
+            &["deal", "deal name", "deal title", "name", "opportunity"],
+            &["amount", "value", "deal value"],
+            &[
+                "close date",
+                "expected close",
+                "expected close date",
+                "close",
+            ],
+            &["owner", "assignee"],
+        ),
+        (
+            &["account", "account name", "company", "company name"],
+            &["industry", "segment", "website"],
+            &["owner", "account owner"],
+            &["status", "state", "region"],
+        ),
+        (
+            &["person", "contact", "name", "full name", "person name"],
+            &["title", "role", "position"],
+            &["company", "organization"],
+            &["email", "phone"],
+        ),
+        (
+            &["meeting", "event", "meeting title", "subject", "title"],
+            &["date", "time", "meeting time"],
+            &["host", "owner"],
+            &["attendees", "participants"],
+        ),
+        (
+            &["task", "task name", "task title", "action"],
+            &["status", "state"],
+            &["due date", "due", "date"],
+            &["assignee", "owner"],
+        ),
+    ];
+
+    let mut pair_indices = None;
+    for (first_left, first_right, second_left, second_right) in families {
+        let (Some(a), Some(b), Some(c), Some(d)) = (
+            find(first_left),
+            find(first_right),
+            find(second_left),
+            find(second_right),
+        ) else {
+            continue;
+        };
+        if [a, b, c, d]
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            == 4
+        {
+            pair_indices = Some([(a, b), (c, d)]);
+            break;
+        }
+    }
+    let pairs = pair_indices?;
+    let secondary_indices: std::collections::HashSet<usize> =
+        pairs.iter().map(|(_, secondary)| *secondary).collect();
+    let pair_by_primary: std::collections::HashMap<usize, usize> = pairs.into_iter().collect();
+    let compact_columns: Vec<(usize, Option<usize>)> = (0..header.len())
+        .filter(|ix| !secondary_indices.contains(ix))
+        .map(|ix| (ix, pair_by_primary.get(&ix).copied()))
+        .collect();
+
+    // Reserve space for every expanded field before clipping the name, so a
+    // long record title cannot force the wide layout to scroll sideways.
+    let other_columns = header.len().saturating_sub(1) as f32;
+    let name_char_limit =
+        ((width - 64.0 - other_columns * 110.0) / 10.0).clamp(16.0, 42.0) as usize;
+    let name_index = pairs[0].0;
+    let paired_secondary_indices: std::collections::HashSet<usize> =
+        pairs.iter().map(|(_, secondary)| *secondary).collect();
+    let expanded_rows = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .map(|(ix, cell)| {
+                    let mut value = if ix == name_index {
+                        truncate_runs(cell, name_char_limit)
+                    } else {
+                        cell.clone()
+                    };
+                    if paired_secondary_indices.contains(&ix)
+                        && value.iter().all(|run| run.text.trim().is_empty())
+                    {
+                        value.push(InlineRun {
+                            text: "—".to_owned(),
+                            style: Default::default(),
+                        });
+                    }
+                    value
+                })
+                .collect()
+        })
+        .collect();
+    let compact_header = compact_columns
+        .iter()
+        .map(|(primary, secondary)| {
+            let mut value = header[*primary].clone();
+            if let Some(secondary) = secondary {
+                value.push(InlineRun {
+                    text: " · ".to_owned(),
+                    style: Default::default(),
+                });
+                value.extend(header[*secondary].iter().cloned());
+            }
+            value
+        })
+        .collect::<Vec<_>>();
+    let compact_rows = rows
+        .iter()
+        .map(|row| {
+            compact_columns
+                .iter()
+                .map(|(primary, secondary)| {
+                    let empty: &[InlineRun] = &[];
+                    let left = row.get(*primary).map_or_else(Vec::new, |cell| {
+                        if *primary == name_index {
+                            truncate_runs(cell, name_char_limit)
+                        } else {
+                            cell.clone()
+                        }
+                    });
+                    match secondary {
+                        Some(secondary) => paired_cell(
+                            &left,
+                            &header[*secondary],
+                            row.get(*secondary).map(Vec::as_slice).unwrap_or(empty),
+                        ),
+                        None => left,
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let progress = if reduced_motion {
+        f32::from(width >= RECORD_TABLE_MORPH_RELEASE)
+    } else {
+        smoothstep(
+            (width - RECORD_TABLE_MORPH_START)
+                / (RECORD_TABLE_MORPH_END - RECORD_TABLE_MORPH_START),
+        )
+    };
+    let compact_icons = compact_columns
+        .iter()
+        .map(|(primary, secondary)| {
+            std::iter::once(*primary)
+                .chain(secondary.iter().copied())
+                .filter_map(|ix| {
+                    icon_for(&names[ix]).map(|path| RecordHeaderIcon {
+                        path,
+                        travel_x: if ix == *primary || reduced_motion {
+                            0.0
+                        } else {
+                            RECORD_TABLE_MORPH_TRAVEL * progress
+                        },
+                    })
+                })
+                .collect()
+        })
+        .collect();
+    let expanded_icons = names
+        .iter()
+        .enumerate()
+        .map(|(ix, name)| {
+            icon_for(name)
+                .map(|path| RecordHeaderIcon {
+                    path,
+                    travel_x: if paired_secondary_indices.contains(&ix) && !reduced_motion {
+                        -RECORD_TABLE_MORPH_TRAVEL * (1.0 - progress)
+                    } else {
+                        0.0
+                    },
+                })
+                .into_iter()
+                .collect()
+        })
+        .collect();
+    Some(ResponsiveRecordTable {
+        compact_header,
+        compact_rows,
+        expanded_rows,
+        compact_icons,
+        expanded_icons,
+        compact_align: vec![TableAlign::Left; compact_columns.len()],
+        progress,
+    })
+}
+
+fn smoothstep(value: f32) -> f32 {
+    let value = value.clamp(0.0, 1.0);
+    value * value * (3.0 - 2.0 * value)
 }
 
 /// Flattened inline runs: one string + gpui `TextRun`s + clickable link ranges

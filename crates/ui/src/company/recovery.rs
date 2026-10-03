@@ -89,8 +89,8 @@ impl FirstRunFailure {
                 actions: &[Action::OpenDocker, Action::Retry],
             },
             Self::InstallerFailed => RecoveryCard {
-                title: "Company OS could not finish setup",
-                message: "The app can retry the verified installer. Existing company data will be preserved.",
+                title: "Company OS could not start",
+                message: "The local runtime did not start. Your existing company and agents are unchanged. Try again or copy the support details.",
                 actions: &[Action::Retry, Action::ContactSupport],
             },
             Self::ApiUnavailable => RecoveryCard {
@@ -119,9 +119,9 @@ impl FirstRunFailure {
                 actions: &[Action::SignInAgain, Action::ChooseCompany],
             },
             Self::PermissionRefused => RecoveryCard {
-                title: "This account cannot use that company",
-                message: "Choose a company you can access, or ask an owner to grant access.",
-                actions: &[Action::ChooseCompany, Action::RequestAccess],
+                title: "Company access was rejected",
+                message: "The saved company credential was rejected. Your company and agents are unchanged. Retry after access is restored.",
+                actions: &[Action::Retry, Action::ContactSupport],
             },
             Self::ProviderMissing => RecoveryCard {
                 title: "Connect a model to continue",

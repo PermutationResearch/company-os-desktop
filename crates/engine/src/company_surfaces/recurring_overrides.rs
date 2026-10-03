@@ -11,8 +11,9 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use zeron_rpc::{
-    COMPANY_RECURRING_OVERRIDES_SCHEMA, CompanyRecurringOverrideOccurrence,
-    CompanyRecurringOverridePattern, CompanyRecurringOverridesProjection,
+    COMPANY_RECURRING_OVERRIDES_ACCESS_DENIED, COMPANY_RECURRING_OVERRIDES_SCHEMA,
+    CompanyRecurringOverrideOccurrence, CompanyRecurringOverridePattern,
+    CompanyRecurringOverridesProjection,
 };
 
 use super::{CompanySurfacesClient, records};
@@ -67,11 +68,13 @@ impl CompanySurfacesClient {
             .auth(self.http.get(self.url(suffix)))
             .send()
             .await
-            .map_err(|_| "Company OS is unavailable while reading decision evidence".to_owned())?;
+            .map_err(|_| {
+                "Could not connect to Company OS while reading decision evidence. Check that Company OS is running, then retry.".to_owned()
+            })?;
         match response.status().as_u16() {
             200 => {}
             401 | 403 => {
-                return Err("Company OS access is required to read decision evidence".into());
+                return Err(COMPANY_RECURRING_OVERRIDES_ACCESS_DENIED.into());
             }
             404 => return Err("Decision evidence is no longer available in this company".into()),
             _ => return Err("Company OS could not read decision evidence. Try again".into()),

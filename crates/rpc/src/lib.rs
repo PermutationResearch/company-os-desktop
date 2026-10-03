@@ -536,6 +536,8 @@ pub struct CompanyTaskRunSummary {
 /// A pattern means the same human choice recurred across at least two distinct
 /// decision episodes. It is not a policy recommendation or a quality verdict.
 pub const COMPANY_RECURRING_OVERRIDES_SCHEMA: &str = "company-os.recurring-overrides.v1";
+pub const COMPANY_RECURRING_OVERRIDES_ACCESS_DENIED: &str =
+    "company_recurring_overrides_access_denied";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
