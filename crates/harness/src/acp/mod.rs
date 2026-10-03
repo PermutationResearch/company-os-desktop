@@ -4067,6 +4067,20 @@ fn config_option_sets(
     efforts: &[&'static str],
     model_options: &serde_json::Map<String, Value>,
 ) -> Vec<(String, Value)> {
+    config_option_sets_for(session_response, model, efforts, model_options, true)
+}
+
+/// [`config_option_sets`] for a specific harness. Cursor's variant-id rules
+/// (strip `[param=…]` suffixes, switch effort siblings via
+/// `cursor::pick_model_id`) apply only to Cursor: other adapters keep their
+/// exact saved variant ids (Antigravity's `-low`/`-high` model ids).
+fn config_option_sets_for(
+    session_response: &Value,
+    model: Option<&str>,
+    efforts: &[&'static str],
+    model_options: &serde_json::Map<String, Value>,
+    cursor_variants: bool,
+) -> Vec<(String, Value)> {
     let Some(options) = session_response
         .get("configOptions")
         .and_then(Value::as_array)
@@ -4100,8 +4114,13 @@ fn config_option_sets(
                 // (`auto-smart[optimize_for=cost]`) still has to match. When
                 // the catalog is still exploded, effort siblings switch via
                 // `pick_model_id`.
-                let requested = model.map(cursor::strip_variant_suffix);
+                let requested = if cursor_variants {
+                    model.map(cursor::strip_variant_suffix)
+                } else {
+                    model
+                };
                 requested
+                    .filter(|_| cursor_variants)
                     .and_then(|m| cursor::pick_model_id(m, efforts, &available))
                     .or_else(|| requested.and_then(|m| pick_model_value(m, &available, context_1m)))
                     .or_else(|| model.and_then(|m| pick_model_value(m, &available, context_1m)))
@@ -4522,10 +4541,15 @@ fn usage_from_response(res: &Result<Value, HarnessError>) -> Option<AgentEvent> 
 }
 
 /// Map a finished `session/prompt` result to the run's terminal status.
+///
+/// `require_output` is set for governed Company OS runs: there a settled
+/// prompt with zero visible events (free-pool backends do this) must fail
+/// loudly. Direct adapters may legitimately end a turn with an empty reply.
 fn stop_outcome(
     res: &Result<Value, HarnessError>,
     interrupted: bool,
     saw_output: bool,
+    require_output: bool,
 ) -> (DoneStatus, Option<String>, Option<ProviderErrorClass>) {
     if interrupted {
         return (DoneStatus::Interrupted, None, None);
@@ -4545,7 +4569,7 @@ fn stop_outcome(
             ),
             // end_turn / max_tokens / max_turn_requests: the turn ended;
             // partial output is already in the doc.
-            _ if saw_output => (DoneStatus::Completed, None, None),
+            _ if saw_output || !require_output => (DoneStatus::Completed, None, None),
             // The provider settled the prompt without a single visible
             // event (free-pool backends do this). A silent green end here
             // reads as "the app ate my answer" — fail loudly instead.
@@ -5991,9 +6015,15 @@ async fn new_session(
     }
 }
 
-/// acp reserves -32000 for auth_required.
+/// acp reserves -32000 for auth_required. JSON-RPC errors arrive as typed
+/// `Provider` errors with their code; older paths still fold the code into
+/// a `Protocol` message.
 fn is_auth_required(error: &HarnessError) -> bool {
-    matches!(error, HarnessError::Protocol(message) if message.contains("(code -32000)"))
+    match error {
+        HarnessError::Provider { code, .. } => *code == Some(-32000),
+        HarnessError::Protocol(message) => message.contains("(code -32000)"),
+        _ => false,
+    }
 }
 
 const EFFORT_SUFFIXES: [(&str, &str, ReasoningLevel); 3] = [
@@ -6882,11 +6912,12 @@ async fn run_session_inner(
         };
         let mut options_snapshot = session_response;
         let mut native_action_contract = NativeActionContract::PermissionMediated;
-        let mut sets = config_option_sets(
+        let mut sets = config_option_sets_for(
             &options_snapshot,
             requested_model.as_deref(),
             &efforts,
             &request.model_options,
+            harness == HarnessId::Cursor,
         );
         // Devin's effort and speed choices depend on the selected model, and
         // Cursor's parameterized mode lists optimize_for / effort / fast only
@@ -6944,11 +6975,12 @@ async fn run_session_inner(
             if !deferred || pass > 1 {
                 break;
             }
-            sets = config_option_sets(
+            sets = config_option_sets_for(
                 &options_snapshot,
                 requested_model.as_deref(),
                 &efforts,
                 &request.model_options,
+                harness == HarnessId::Cursor,
             );
             sets.retain(|(id, _)| !is_model_config_option(&options_snapshot, id));
         }
@@ -7324,7 +7356,9 @@ async fn run_session_inner(
                                 break;
                             }
                             turn_receipt.observe_update(&params, &session_id);
-                            let events = if method == "session/update" {
+                            let events = if method == "session/update"
+                                || method == "_x.ai/session_notification"
+                            {
                                 session_update_events(
                                     &method,
                                     &params,
@@ -7395,8 +7429,12 @@ async fn run_session_inner(
                     && !queued_steers.is_empty();
                 preempt_pending = false;
                 if !preempted {
-                    let (status, mut error, _error_class) =
-                        stop_outcome(&res, interrupted, turn_receipt.saw_output);
+                    let (status, mut error, error_class) = stop_outcome(
+                        &res,
+                        interrupted,
+                        turn_receipt.saw_output,
+                        governed_runtime.is_some(),
+                    );
                     if !interrupted
                         && auth_method.is_some()
                         && res.as_ref().is_err_and(is_auth_required)
@@ -7415,7 +7453,7 @@ async fn run_session_inner(
                             result: None,
                             error,
                             session_id: Some(session_id.clone()),
-                            error_class: None,
+                            error_class,
                         },
                     )
                     .await
@@ -7569,7 +7607,11 @@ async fn run_session_inner(
                     }
                     // Other notifications (other sessions, agent noise) are
                     // tolerated by design.
-                    let mut events = if method == "session/update" {
+                    // `_x.ai/session_notification` is grok's extension channel:
+                    // the subagent lifecycle the tracker binds and tails.
+                    let mut events = if method == "session/update"
+                        || method == "_x.ai/session_notification"
+                    {
                         session_update_events(&method, &params, &session_id, harness, &mut subagents)
                     } else if method == "_session/turn_ended" {
                         // Autonomous turn-end (claude-agent-acp extension,
@@ -7682,7 +7724,12 @@ async fn run_session_inner(
                             turn_receipt.observe_event(&usage);
                             let _ = send(&event_tx, usage).await;
                         }
-                        let (status, error, error_class) = stop_outcome(&res, interrupted, turn_receipt.saw_output);
+                        let (status, error, error_class) = stop_outcome(
+                            &res,
+                            interrupted,
+                            turn_receipt.saw_output,
+                            governed_runtime.is_some(),
+                        );
                         let (status, error, receipt_failed) = governed_turn_outcome(
                             governed_runtime,
                             status,
@@ -7759,7 +7806,9 @@ async fn run_session_inner(
                         while let Ok(inc) = incoming.try_recv() {
                             match inc {
                                 Incoming::Notification { method, params } => {
-                                    let events = if method == "session/update" {
+                                    let events = if method == "session/update"
+                                        || method == "_x.ai/session_notification"
+                                    {
                                         session_update_events(&method, &params, &session_id, harness, &mut subagents)
                                     } else {
                                         cursor_notification_events(&method, &params)
@@ -9497,22 +9546,28 @@ mod tests {
     fn empty_provider_turn_fails_loudly_instead_of_ending_green() {
         let settled = Ok(json!({ "stopReason": "end_turn" }));
         // A turn that streamed output completes normally.
-        let (status, error, _) = stop_outcome(&settled, false, true);
+        let (status, error, _) = stop_outcome(&settled, false, true, true);
         assert_eq!(status, DoneStatus::Completed);
         assert!(error.is_none());
         // The same settlement with zero visible events is an error the user
         // can act on, not a silent green end.
-        let (status, error, class) = stop_outcome(&settled, false, false);
+        let (status, error, class) = stop_outcome(&settled, false, false, true);
         assert_eq!(status, DoneStatus::Errored);
         assert!(error.unwrap().contains("without producing any output"));
         assert_eq!(class, Some(ProviderErrorClass::Other));
         // Interruption and refusal keep their own outcomes regardless.
-        let (status, ..) = stop_outcome(&settled, true, false);
+        let (status, ..) = stop_outcome(&settled, true, false, true);
         assert_eq!(status, DoneStatus::Interrupted);
         let refused = Ok(json!({ "stopReason": "refusal" }));
-        let (status, error, _) = stop_outcome(&refused, false, false);
+        let (status, error, _) = stop_outcome(&refused, false, false, true);
         assert_eq!(status, DoneStatus::Errored);
         assert!(error.unwrap().contains("refused"));
+        // Direct (ungoverned) adapters may legitimately end with an empty
+        // reply; only governed runs require visible output.
+        let (status, error, class) = stop_outcome(&settled, false, false, false);
+        assert_eq!(status, DoneStatus::Completed);
+        assert!(error.is_none());
+        assert!(class.is_none());
     }
 
     #[test]

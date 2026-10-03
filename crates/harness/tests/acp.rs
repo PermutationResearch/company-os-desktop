@@ -2457,8 +2457,15 @@ async fn all_acp_harnesses_use_project_scoped_session_command_updates() {
                 .commands_for(&cwd.path().canonicalize().unwrap())
                 .await
                 .unwrap();
-            assert_eq!(commands.len(), 1, "{:?}", h.id());
-            assert_eq!(commands[0].name, name, "{:?}", h.id());
+            // User-level skills (e.g. ~/.gemini/config/skills for
+            // Antigravity) are merged in by design; the project's own
+            // discovered commands must be exactly this project's.
+            let project: Vec<_> = commands
+                .iter()
+                .filter(|command| command.name.starts_with("project-"))
+                .collect();
+            assert_eq!(project.len(), 1, "{:?}: {commands:?}", h.id());
+            assert_eq!(project[0].name, name, "{:?}", h.id());
         }
     }
 }
