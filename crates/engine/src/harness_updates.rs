@@ -253,9 +253,11 @@ fn provider(id: HarnessId) -> ProviderSpec {
         },
         HarnessId::Omp => ProviderSpec {
             version_args: &["--version"],
-            latest: LatestSource::Manual,
-            update_args: None,
-            manual_command: "Update Oh My Pi with its original installer or package manager",
+            // `omp update --check` prints "Current version: X" and, when one
+            // exists, "New version available: Y"; the last version wins.
+            latest: LatestSource::Command(&["update", "--check"]),
+            update_args: Some(&["update"]),
+            manual_command: "omp update",
         },
         // These are managed by the desktop and have no independent CLI
         // release to probe. Running their ACP launcher starts a session.
@@ -271,6 +273,13 @@ fn provider(id: HarnessId) -> ProviderSpec {
 fn update_plan(harness: HarnessId, executable: &Path) -> Result<UpdatePlan, String> {
     if harness == HarnessId::ClaudeCode && claude_package_manager_command(executable).is_some() {
         return Err("update Claude Code with its package manager".into());
+    }
+    // Pi's pre-1.0 package has no `update --self`; running it only fails. The
+    // move to the new package scope is a reinstall, shown as a command.
+    if harness == HarnessId::Pi
+        && npm_global_package(executable).is_some_and(|(_, package)| package == PI_LEGACY_PACKAGE)
+    {
+        return Err("Pi moved to a new npm package; reinstall it".into());
     }
     if let Some(args) = provider(harness).update_args {
         return Ok(UpdatePlan::Command {
@@ -306,9 +315,58 @@ fn manual_update_command(harness: HarnessId, executable: &Path, can_apply: bool)
     }
     Some(
         claude_package_manager_command_for(harness, executable)
+            .or_else(|| npm_manual_command(harness, executable))
             .unwrap_or_else(|| provider(harness).manual_command.to_string()),
     )
     .filter(|command| !command.is_empty())
+}
+
+const PI_LEGACY_PACKAGE: &str = "@mariozechner/pi-coding-agent";
+const PI_PACKAGE: &str = "@earendil-works/pi-coding-agent";
+
+/// The global npm install that owns `path`: its canonical location runs
+/// through `<prefix>/lib/node_modules/<package>/`. The prefix is returned so a
+/// command can target THAT install even when the shell's npm uses another.
+fn npm_global_package(path: &Path) -> Option<(PathBuf, String)> {
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let text = canonical.to_string_lossy().replace('\\', "/");
+    let (prefix, rest) = text.split_once("/lib/node_modules/")?;
+    let mut parts = rest.split('/');
+    let first = parts.next()?;
+    let package = if first.starts_with('@') {
+        format!("{first}/{}", parts.next()?)
+    } else {
+        first.to_owned()
+    };
+    Some((PathBuf::from(prefix), package))
+}
+
+/// The exact npm command for providers without a self-updater that were
+/// installed globally with npm. Zeron does not run package managers itself.
+fn npm_manual_command(harness: HarnessId, executable: &Path) -> Option<String> {
+    let (prefix, package) = npm_global_package(executable)?;
+    let prefix = shell_word(&prefix.to_string_lossy());
+    match (harness, package.as_str()) {
+        (HarnessId::Codex, "@openai/codex") => Some(format!(
+            "npm install -g --prefix {prefix} @openai/codex@latest"
+        )),
+        (HarnessId::Pi, PI_LEGACY_PACKAGE) => Some(format!(
+            "npm uninstall -g --prefix {prefix} {PI_LEGACY_PACKAGE} && npm install -g --prefix {prefix} {PI_PACKAGE}"
+        )),
+        _ => None,
+    }
+}
+
+fn shell_word(text: &str) -> String {
+    if !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+@~".contains(c))
+    {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
 }
 
 struct ActiveUpdate {
@@ -2265,6 +2323,70 @@ esac
         registry.register(Arc::new(ExecutableHarness(executable, HarnessId::Grok)));
         let coordinator = super::HarnessUpdateCoordinator::new(temp.path(), registry);
         (temp, coordinator)
+    }
+
+    #[cfg(unix)]
+    fn npm_install(prefix: &std::path::Path, package: &str, bin: &str) -> std::path::PathBuf {
+        let package_dir = prefix.join("lib/node_modules").join(package);
+        std::fs::create_dir_all(package_dir.join("dist")).unwrap();
+        std::fs::write(package_dir.join("dist/cli.js"), "").unwrap();
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        let link = prefix.join("bin").join(bin);
+        std::os::unix::fs::symlink(package_dir.join("dist/cli.js"), &link).unwrap();
+        link
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn npm_installs_get_an_exact_command_for_their_own_prefix() {
+        let temp = tempfile::tempdir().unwrap();
+        let prefix = temp.path().join("npm global");
+        let codex = npm_install(&prefix, "@openai/codex", "codex");
+        let canonical = std::fs::canonicalize(&prefix).unwrap();
+        let quoted = format!("'{}'", canonical.display());
+        assert_eq!(
+            super::npm_global_package(&codex),
+            Some((canonical.clone(), "@openai/codex".to_owned()))
+        );
+        assert!(!super::can_apply_update(HarnessId::Codex, &codex));
+        assert_eq!(
+            super::manual_update_command(HarnessId::Codex, &codex, false).as_deref(),
+            Some(format!("npm install -g --prefix {quoted} @openai/codex@latest").as_str())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_pi_is_reinstalled_instead_of_running_a_missing_flag() {
+        let temp = tempfile::tempdir().unwrap();
+        let prefix = temp.path().join("global");
+        let legacy = npm_install(&prefix, super::PI_LEGACY_PACKAGE, "pi");
+        assert!(
+            !super::can_apply_update(HarnessId::Pi, &legacy),
+            "the pre-1.0 CLI rejects `update --self`"
+        );
+        let command = super::manual_update_command(HarnessId::Pi, &legacy, false).unwrap();
+        assert!(command.contains("npm uninstall -g --prefix"), "{command}");
+        assert!(command.ends_with(super::PI_PACKAGE), "{command}");
+        // The current package keeps its self-updater.
+        let current = npm_install(&temp.path().join("new"), super::PI_PACKAGE, "pi");
+        assert!(super::can_apply_update(HarnessId::Pi, &current));
+    }
+
+    #[test]
+    fn omp_self_updates_and_parses_its_check_output() {
+        assert!(matches!(
+            provider(HarnessId::Omp).latest,
+            LatestSource::Command(["update", "--check"])
+        ));
+        assert_eq!(provider(HarnessId::Omp).update_args, Some(&["update"][..]));
+        assert_eq!(
+            super::extract_latest_version(
+                "Current version: 18.5.0\nNew version available: 18.6.0\n"
+            )
+            .as_deref(),
+            Some("18.6.0")
+        );
     }
 
     #[test]
