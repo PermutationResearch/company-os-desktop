@@ -387,10 +387,13 @@ pub struct CompanyHomePage {
     beads_open: bool,
     traces_open: bool,
     agent_chat_open: bool,
+    bots_open: bool,
     beads_panel: Option<Entity<beads::BeadsPanel>>,
     traces_panel: Option<Entity<traces::TraceExplorerPage>>,
     agent_chat_panel: Option<Entity<agent_chat::CompanyAgentChatPage>>,
+    bots_panel: Option<Entity<agent_groups::CompanyAgentGroupsPage>>,
     trace_events: Option<Subscription>,
+    agent_chat_events: Option<Subscription>,
     _input_events: Vec<Subscription>,
 }
 
@@ -445,6 +448,23 @@ impl CompanyHomePage {
         self.beads_open = id == "home-beads-tab";
         self.traces_open = id == "home-traces-tab";
         self.agent_chat_open = id == "home-agent-chat-tab";
+        self.bots_open = id == "home-bots-tab";
+        if self.bots_open {
+            if let Some(panel) = &self.bots_panel {
+                panel.update(cx, |panel, cx| {
+                    panel.refresh(cx);
+                    panel.resume(cx);
+                });
+            } else {
+                let state = self.state.clone();
+                let panel = cx.new(|cx| agent_groups::CompanyAgentGroupsPage::new(state, cx));
+                panel.update(cx, |panel, cx| panel.refresh(cx));
+                self.bots_panel = Some(panel);
+            }
+        } else if let Some(panel) = &self.bots_panel {
+            // An open room polls every few seconds; stop while the tab is hidden.
+            panel.update(cx, |panel, _| panel.pause());
+        }
         if self.beads_open {
             if let Some(panel) = &self.beads_panel {
                 panel.update(cx, |panel, cx| panel.refresh(cx));
@@ -472,8 +492,16 @@ impl CompanyHomePage {
         }
         if self.agent_chat_open && self.agent_chat_panel.is_none() {
             let state = self.state.clone();
-            self.agent_chat_panel =
-                Some(cx.new(|cx| agent_chat::CompanyAgentChatPage::new(state, cx)));
+            let panel = cx.new(|cx| agent_chat::CompanyAgentChatPage::new(state, cx));
+            self.agent_chat_events = Some(cx.subscribe(
+                &panel,
+                |this, _, event: &agent_chat::CompanyAgentChatEvent, cx| match event {
+                    agent_chat::CompanyAgentChatEvent::OpenBots => {
+                        this.select_home_tab("home-bots-tab", cx);
+                    }
+                },
+            ));
+            self.agent_chat_panel = Some(panel);
         }
         cx.notify();
     }
@@ -555,10 +583,13 @@ impl CompanyHomePage {
             beads_open: false,
             traces_open: false,
             agent_chat_open: false,
+            bots_open: false,
             beads_panel: None,
             traces_panel: None,
             agent_chat_panel: None,
+            bots_panel: None,
             trace_events: None,
+            agent_chat_events: None,
             _input_events: input_events,
         };
         page.load(cx);
