@@ -17,6 +17,7 @@ pub mod app_menus;
 pub mod app_update;
 pub mod appearance;
 pub mod appshots;
+mod artifacts;
 pub mod attachments;
 pub mod background;
 pub mod changes;
@@ -67,6 +68,7 @@ pub mod transcript;
 pub mod typography;
 pub mod waterfall;
 pub mod workflow_story;
+pub mod voice;
 mod workspace_links;
 
 use std::path::PathBuf;

@@ -3486,6 +3486,10 @@ pub struct Transcript {
     /// Entry whose hover action is showing transient copied-check feedback.
     copied_message: Option<SharedString>,
     copied_message_clear: Option<Task<()>>,
+    /// Local Markdown artifacts explicitly saved from completed assistant
+    /// responses. State belongs to the view; the file itself lives in the
+    /// app's device-local data directory.
+    artifact_saves: HashMap<SharedString, ArtifactSaveState>,
     /// Transcript attachment being viewed full-size (click a user thumbnail).
     attachment_preview: Option<crate::attachments::PreviewImage>,
     /// Focused while the lightbox is open so Escape reaches it.
@@ -3520,6 +3524,13 @@ pub struct Transcript {
     blob_fetch_counter: u64,
     _observe: Subscription,
     _text_changes: Subscription,
+}
+
+#[derive(Clone)]
+enum ArtifactSaveState {
+    Saving,
+    Saved(PathBuf),
+    Failed(String),
 }
 
 impl gpui::EventEmitter<CompanyEvidenceEvent> for Transcript {}
@@ -3835,6 +3846,7 @@ impl Transcript {
             code_fences: HashMap::new(),
             copied_message: None,
             copied_message_clear: None,
+            artifact_saves: HashMap::new(),
             attachment_preview: None,
             attachment_preview_focus: cx.focus_handle(),
             attachment_preview_return_focus: None,
@@ -7429,8 +7441,8 @@ impl Transcript {
         };
 
         // Hover-revealed metadata strip: a RESERVED 32px lane under the
-        // entry's last row. Timestamp, copy action, and copied feedback only
-        // flip visibility/content, so none of them shifts the virtualizer.
+        // entry's last row. Timestamp and reply actions only flip
+        // visibility/content, so none of them shifts the virtualizer.
         // User entries align end (under the bubble), assistant entries start.
         // Both read timestamp first, then the copy action.
         let is_user_row = matches!(row.kind, RowKind::User { .. });
@@ -7440,7 +7452,9 @@ impl Transcript {
             .is_some_and(|(_, entry)| entry == &row.entry_id);
         let copied_message = self.copied_message.as_ref() == Some(&row.entry_id);
         let copy_text = row.copy_text.clone();
+        let artifact_text = (!is_user_row).then(|| copy_text.clone()).flatten();
         let copy_entry_id = row.entry_id.clone();
+        let artifact_state = self.artifact_saves.get(&row.entry_id).cloned();
         let strip = row.timestamp.map(|ms| {
             let timestamp = div()
                 .text_size(crate::typography::ui_rems(12.0))
@@ -7479,12 +7493,57 @@ impl Transcript {
                         .text_color(theme.text_muted),
                     )
             });
+            let artifact = artifact_text.map(|text| {
+                let entry_id = copy_entry_id.clone();
+                let (glyph, label, color) = match &artifact_state {
+                    Some(ArtifactSaveState::Saving) => (
+                        crate::icons::FILE_MARKDOWN,
+                        "Saving private Markdown artifact…".to_owned(),
+                        theme.accent,
+                    ),
+                    Some(ArtifactSaveState::Saved(_)) => (
+                        crate::icons::CHECK,
+                        "Open saved private artifact with the default Markdown app".to_owned(),
+                        theme.success,
+                    ),
+                    Some(ArtifactSaveState::Failed(error)) => (
+                        crate::icons::DANGER_TRIANGLE,
+                        format!("Could not save artifact: {error}"),
+                        theme.danger,
+                    ),
+                    None => (
+                        crate::icons::DOCUMENT_ADD,
+                        "Save response as a private Markdown artifact".to_owned(),
+                        theme.text_muted,
+                    ),
+                };
+                let fade_key = format!("artifact-save-hover-{entry_id}");
+                div()
+                    .id(SharedString::from(format!("artifact-save-{entry_id}")))
+                    .size(px(Theme::SPACE_MD * 2.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(Theme::CONTROL_RADIUS))
+                    .cursor_pointer()
+                    .bg(motion::hover_blend(
+                        &fade_key,
+                        gpui::transparent_black(),
+                        crate::theme::ink(0.08),
+                    ))
+                    .on_hover(motion::hover_listener(fade_key))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.save_artifact(entry_id.clone(), text.clone(), cx)
+                    }))
+                    .tooltip(crate::settings::widgets::text_tooltip(label))
+                    .child(crate::icons::icon(glyph).size(px(14.0)).text_color(color))
+            });
             let metadata = div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(Theme::SPACE_SM));
-            let metadata = metadata.child(timestamp).children(copy);
+            let metadata = metadata.child(timestamp).children(copy).children(artifact);
             div()
                 .h(px(Theme::SPACE_SM + Theme::SPACE_MD * 2.0))
                 .pt(px(Theme::SPACE_SM))
@@ -7642,6 +7701,66 @@ impl Transcript {
             .ok();
         }));
         cx.notify();
+    }
+
+    /// Save the assistant's visible Markdown text to local app storage, then
+    /// hand it to the operating system's default Markdown app. Chat ids,
+    /// reasoning, tool traces and transcript sharing are not part of the file.
+    fn save_artifact(
+        &mut self,
+        entry_id: SharedString,
+        text: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        match self.artifact_saves.get(&entry_id).cloned() {
+            Some(ArtifactSaveState::Saving) => return,
+            Some(ArtifactSaveState::Saved(path)) if path.is_file() => {
+                if let Ok(url) = url::Url::from_file_path(path) {
+                    cx.open_url(url.as_str());
+                }
+                return;
+            }
+            Some(ArtifactSaveState::Saved(_)) | Some(ArtifactSaveState::Failed(_)) | None => {}
+        }
+
+        let Some(data_dir) = self.state.read(cx).data_dir.clone() else {
+            self.artifact_saves.insert(
+                entry_id,
+                ArtifactSaveState::Failed("local app storage is not ready".into()),
+            );
+            cx.notify();
+            return;
+        };
+
+        self.artifact_saves
+            .insert(entry_id.clone(), ArtifactSaveState::Saving);
+        cx.notify();
+        let markdown = text.to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(
+                    async move { crate::artifacts::save_assistant_response(&data_dir, &markdown) },
+                )
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(path) => {
+                        this.artifact_saves
+                            .insert(entry_id.clone(), ArtifactSaveState::Saved(path.clone()));
+                        if let Ok(url) = url::Url::from_file_path(path) {
+                            cx.open_url(url.as_str());
+                        }
+                    }
+                    Err(error) => {
+                        this.artifact_saves
+                            .insert(entry_id.clone(), ArtifactSaveState::Failed(error));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Copy-button wiring for one row's code blocks ([`render::CopyUi`]):

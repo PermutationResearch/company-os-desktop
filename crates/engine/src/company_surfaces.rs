@@ -659,6 +659,24 @@ struct PulseDecisionParams {
     note: Option<String>,
 }
 
+/// The renderer can append a preference event but cannot choose its subject;
+/// the authenticated human membership is derived from the verified binding.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppendHumanPreferenceParams {
+    category: String,
+    preference_key: String,
+    action: String,
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    evidence_ref: Option<String>,
+    #[serde(default)]
+    evidence_excerpt: Option<String>,
+    #[serde(default)]
+    predecessor_id: Option<uuid::Uuid>,
+}
+
 #[derive(Clone)]
 struct CompanySurfacesClient {
     config: CompanySurfacesConfig,
@@ -784,6 +802,73 @@ impl CompanySurfacesClient {
             });
         }
         serde_json::from_str(&body).map_err(|error| format!("invalid Company OS JSON: {error}"))
+    }
+
+    /// Resolve the preference subject from Company OS' verified principal
+    /// session. A renderer-supplied membership id must never select whose
+    /// profile Zeron reads or edits.
+    async fn human_membership_id(&self) -> Result<uuid::Uuid, String> {
+        let binding = CompanyOsBinding::from_environment()?
+            .ensure_current()
+            .await?;
+        if binding.company_id != self.config.company_id {
+            return Err("Company OS access renewal changed the selected company".into());
+        }
+        let verified = binding.verify().await?;
+        let membership = verified
+            .principal
+            .strip_prefix("human-membership:")
+            .ok_or_else(|| {
+                "Reviewed working preferences are available only to a verified human member"
+                    .to_owned()
+            })?;
+        uuid::Uuid::parse_str(membership)
+            .map_err(|_| "Company OS returned an invalid human membership identity".to_owned())
+    }
+
+    async fn read_human_working_preferences(&self) -> Result<Value, String> {
+        let membership_id = self.human_membership_id().await?;
+        let mut events = Vec::new();
+        let mut before_event_seq = None;
+        for _ in 0..10 {
+            let suffix = match before_event_seq {
+                Some(cursor) => {
+                    format!("human-preferences/{membership_id}/events?before_event_seq={cursor}")
+                }
+                None => format!("human-preferences/{membership_id}/events"),
+            };
+            let page = self.get(&suffix).await?;
+            let page_events = page
+                .get("events")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "Company OS returned an invalid preference page".to_owned())?;
+            events.extend(page_events.iter().cloned());
+            before_event_seq = page.get("next_before_event_seq").and_then(Value::as_i64);
+            if before_event_seq.is_none() {
+                return Ok(serde_json::json!({"events": events}));
+            }
+        }
+        Err("Preference history exceeds Zeron's 5,000-event review limit; use Company OS to review the full history".into())
+    }
+
+    async fn append_human_working_preference(
+        &self,
+        params: &AppendHumanPreferenceParams,
+    ) -> Result<Value, String> {
+        let membership_id = self.human_membership_id().await?;
+        self.post_company_json(
+            &format!("human-preferences/{membership_id}/events"),
+            serde_json::json!({
+                "category": params.category,
+                "preference_key": params.preference_key,
+                "action": params.action,
+                "value": params.value,
+                "evidence_ref": params.evidence_ref,
+                "evidence_excerpt": params.evidence_excerpt,
+                "predecessor_id": params.predecessor_id,
+            }),
+        )
+        .await
     }
 
     async fn query_traces(&self, params: &TraceQueryParams) -> Result<Value, String> {
@@ -3919,6 +4004,8 @@ impl CompanySurfacesRpc {
                 | methods::READ_COMPANY_FIRST_RUN
                 | methods::READ_REPOSITORY_BEADS
                 | methods::READ_COMPANY_IDENTITY
+                | methods::READ_HUMAN_WORKING_PREFERENCES
+                | methods::APPEND_HUMAN_WORKING_PREFERENCE
                 | methods::READ_COMPANY_TASK_DETAIL
                 | methods::READ_COMPANY_PULSE
                 | methods::QUERY_COMPANY_TRACES
@@ -4046,6 +4133,29 @@ impl RpcService for CompanySurfacesRpc {
                 RpcReply::value(
                     &client
                         .read_company_identity()
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::READ_HUMAN_WORKING_PREFERENCES => {
+                if !params.as_object().is_some_and(|object| object.is_empty()) {
+                    return Err(RpcError::BadParams(
+                        "Working preferences do not accept a membership override".into(),
+                    ));
+                }
+                RpcReply::value(
+                    &client
+                        .read_human_working_preferences()
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::APPEND_HUMAN_WORKING_PREFERENCE => {
+                let params: AppendHumanPreferenceParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .append_human_working_preference(&params)
                         .await
                         .map_err(RpcError::Failed)?,
                 )

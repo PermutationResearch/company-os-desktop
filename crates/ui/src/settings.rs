@@ -25,6 +25,7 @@ pub mod devices;
 pub mod extensions;
 pub mod files;
 pub mod harnesses;
+pub mod human_preferences;
 pub mod notifications;
 pub mod shortcuts;
 pub mod thread_naming;

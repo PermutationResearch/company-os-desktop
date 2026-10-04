@@ -45,6 +45,16 @@ use crate::theme::Theme;
 
 pub(crate) mod company_chrome;
 
+#[derive(Clone, Debug, Default)]
+enum VoiceStatus {
+    #[default]
+    Idle,
+    Starting,
+    Recording,
+    Transcribing,
+    Failed(SharedString),
+}
+
 // ---------------------------------------------------------------------------
 // Constants + pure decision logic
 // ---------------------------------------------------------------------------
@@ -2074,6 +2084,41 @@ impl ComposerInput {
 
     pub fn text(&self) -> &str {
         &self.content
+    }
+
+    /// Insert dictated text as one undoable edit at the current selection.
+    /// Unlike `set_text`, this preserves the rest of the draft and its undo
+    /// history. Return false while the field is read-only or composing IME
+    /// text so the platform composition cannot be corrupted.
+    fn insert_text_at_selection(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if self.read_only || self.marked_range.is_some() || text.is_empty() {
+            return false;
+        }
+        let text = if self.single_line {
+            text.replace(['\r', '\n'], " ")
+        } else {
+            text.to_owned()
+        };
+        let range = self.projection.normalize_range(self.selected_range.clone());
+        self.invalidate_mention_tooltip();
+        self.last_edit = None;
+        self.record_edit(&range, &text);
+        self.last_edit = None;
+        self.edit_revision = self.edit_revision.wrapping_add(1);
+        self.content = self.content[..range.start].to_owned() + &text + &self.content[range.end..];
+        let cursor = range.start + text.len();
+        self.selected_range = cursor..cursor;
+        self.selection_reversed = false;
+        self.caret_affinity = CaretAffinity::Downstream;
+        self.preferred_column = None;
+        self.marked_range = None;
+        self.refresh_projection();
+        self.follow_cursor = true;
+        self.reset_blink();
+        self.needs_measure = true;
+        cx.emit(ComposerInputEvent::Edited);
+        cx.notify();
+        true
     }
 
     pub fn set_mention_controls(
@@ -5413,6 +5458,13 @@ pub struct Composer {
     preview_focus_pending: bool,
     /// In-flight file-picker prompt (paperclip).
     picker_task: Option<Task<()>>,
+    /// Local macOS dictation. Its generation and chat key reject late events
+    /// after navigation, cancellation, or the question wizard taking over.
+    voice_session: Option<crate::voice::Session>,
+    voice_event_task: Option<Task<()>>,
+    voice_status: VoiceStatus,
+    voice_chat_key: Option<String>,
+    voice_generation: u64,
     mention_task: Option<Task<()>>,
     mention: FileMentionState,
     slash_task: Option<Task<()>>,
@@ -5632,6 +5684,123 @@ impl Composer {
         }
     }
 
+    fn toggle_voice(&mut self, cx: &mut Context<Self>) {
+        match self.voice_status {
+            VoiceStatus::Starting => {
+                self.cancel_voice(cx);
+                return;
+            }
+            VoiceStatus::Recording => {
+                if let Some(session) = &self.voice_session {
+                    session.stop();
+                }
+                self.voice_status = VoiceStatus::Transcribing;
+                cx.notify();
+                return;
+            }
+            VoiceStatus::Transcribing => return,
+            VoiceStatus::Idle | VoiceStatus::Failed(_) => {}
+        }
+
+        if self.wizard.is_some() || self.editing_queued.is_some() {
+            return;
+        }
+
+        let (session, mut events) = match crate::voice::start() {
+            Ok(started) => started,
+            Err(message) => {
+                self.voice_status = VoiceStatus::Failed(message.into());
+                self.voice_chat_key = Some(self.current_key.clone());
+                cx.notify();
+                return;
+            }
+        };
+        self.voice_generation = self.voice_generation.wrapping_add(1);
+        let generation = self.voice_generation;
+        let chat_key = self.current_key.clone();
+        self.voice_session = Some(session);
+        self.voice_chat_key = Some(chat_key.clone());
+        self.voice_status = VoiceStatus::Starting;
+        self.voice_event_task = Some(cx.spawn(async move |this, cx| {
+            while let Some(event) = events.recv().await {
+                let terminal = matches!(
+                    event,
+                    crate::voice::Event::Recognized(_) | crate::voice::Event::Failed(_)
+                );
+                if this
+                    .update(cx, |composer, cx| {
+                        composer.on_voice_event(generation, &chat_key, event, cx)
+                    })
+                    .is_err()
+                    || terminal
+                {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn cancel_voice(&mut self, cx: &mut Context<Self>) {
+        let active = self.voice_session.is_some()
+            || self.voice_event_task.is_some()
+            || !matches!(self.voice_status, VoiceStatus::Idle);
+        self.voice_generation = self.voice_generation.wrapping_add(1);
+        if let Some(session) = self.voice_session.take() {
+            session.cancel();
+        }
+        self.voice_event_task = None;
+        self.voice_chat_key = None;
+        self.voice_status = VoiceStatus::Idle;
+        if active {
+            cx.notify();
+        }
+    }
+
+    fn on_voice_event(
+        &mut self,
+        generation: u64,
+        chat_key: &str,
+        event: crate::voice::Event,
+        cx: &mut Context<Self>,
+    ) {
+        if self.voice_generation != generation
+            || self.current_key != chat_key
+            || self.voice_chat_key.as_deref() != Some(chat_key)
+            || self.wizard.is_some()
+            || self.editing_queued.is_some()
+        {
+            return;
+        }
+
+        match event {
+            crate::voice::Event::Recording => self.voice_status = VoiceStatus::Recording,
+            crate::voice::Event::Transcribing => self.voice_status = VoiceStatus::Transcribing,
+            crate::voice::Event::Recognized(text) => {
+                self.voice_session.take();
+                self.voice_chat_key = None;
+                let inserted = self
+                    .input
+                    .update(cx, |input, cx| input.insert_text_at_selection(&text, cx));
+                self.voice_status = if inserted {
+                    VoiceStatus::Idle
+                } else {
+                    VoiceStatus::Failed(
+                        "Finish the current text composition before inserting dictation.".into(),
+                    )
+                };
+                if !inserted {
+                    self.voice_chat_key = Some(chat_key.to_owned());
+                }
+            }
+            crate::voice::Event::Failed(message) => {
+                self.voice_session.take();
+                self.voice_status = VoiceStatus::Failed(message.into());
+            }
+        }
+        cx.notify();
+    }
+
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         cx.on_release(|this, cx| this.release_queue_previews(cx))
             .detach();
@@ -5728,6 +5897,11 @@ impl Composer {
             preview_focus: cx.focus_handle(),
             preview_focus_pending: false,
             picker_task: None,
+            voice_session: None,
+            voice_event_task: None,
+            voice_status: VoiceStatus::Idle,
+            voice_chat_key: None,
+            voice_generation: 0,
             mention_task: None,
             mention: FileMentionState::default(),
             slash_task: None,
@@ -7575,6 +7749,7 @@ impl Composer {
 
         // Draft swap on chat navigation — the input entity itself survives.
         if key != self.current_key {
+            self.cancel_voice(cx);
             if !key.is_empty() && !self.current_key.is_empty() {
                 // Switching between established chats still snaps to the new
                 // draft; a tail from a hero transition belongs to its old chat.
@@ -7650,6 +7825,7 @@ impl Composer {
                     .as_ref()
                     .is_some_and(|w| w.request_id == request_id);
                 if !same {
+                    self.cancel_voice(cx);
                     if self.wizard.is_none() {
                         self.drafts.insert(
                             self.current_key.clone(),
@@ -7806,6 +7982,7 @@ impl Composer {
             self.wizard_advance(cx);
             return;
         }
+        self.cancel_voice(cx);
         // Leading indentation distinguishes literal Markdown from native commands
         // and skill invocations. Only the empty-content check may trim the draft.
         let text = self.input.read(cx).text().to_string();
@@ -9644,6 +9821,21 @@ impl Render for Composer {
                 .as_ref()
                 .is_none_or(|key| *key == self.current_key)
         });
+        let voice_feedback = match &self.voice_status {
+            VoiceStatus::Idle => None,
+            VoiceStatus::Starting => Some((
+                "Requesting microphone and speech access…".into(),
+                theme.text_faint,
+            )),
+            VoiceStatus::Recording => Some((
+                "Listening on this Mac. Stop to insert text.".into(),
+                theme.danger_muted,
+            )),
+            VoiceStatus::Transcribing => {
+                Some(("Transcribing on this Mac…".into(), theme.text_faint))
+            }
+            VoiceStatus::Failed(message) => Some((message.clone(), theme.danger_muted)),
+        };
         // Composer honesty: when the target's delivery path is degraded, say
         // UP FRONT that a send will queue (a durable local write delivered on
         // reconnect) instead of letting the button imply instant delivery.
@@ -9734,6 +9926,18 @@ impl Render for Composer {
                         .child(div().size(px(5.0)).rounded_full().bg(dot))
                         .child(div().min_w_0().truncate().child(notice)),
                 ))
+            })
+            .when_some(voice_feedback, |el, (message, color)| {
+                el.child(
+                    div()
+                        .id("composer-voice-status")
+                        .mx(px(8.0))
+                        .mt(px(4.0))
+                        .text_size(px(11.0))
+                        .line_height(px(14.0))
+                        .text_color(color)
+                        .child(message),
+                )
             });
 
         if wizard_active {
@@ -9957,7 +10161,6 @@ impl Render for Composer {
         // this button and the model picker.
         let attach = div()
             .id("composer-attach")
-
             .size(px(28.0))
             .flex_none()
             .flex()
@@ -9981,6 +10184,77 @@ impl Render for Composer {
                     // it off-center inside the unchanged 28px hit target.
                     .size(px(18.0))
                     .text_color(theme.text_muted),
+            );
+        let (voice_label, voice_tooltip, voice_icon, voice_color) = match &self.voice_status {
+            VoiceStatus::Starting => (
+                "Cancel voice setup",
+                "Cancel voice input setup",
+                crate::icons::STOP,
+                theme.warning,
+            ),
+            VoiceStatus::Recording => (
+                "Stop voice dictation",
+                "Stop recording and insert the transcript",
+                crate::icons::STOP,
+                theme.danger,
+            ),
+            VoiceStatus::Transcribing => (
+                "Transcribing voice dictation",
+                "Transcribing on this Mac…",
+                crate::icons::MICROPHONE,
+                theme.text_faint,
+            ),
+            VoiceStatus::Failed(_) => (
+                "Retry on-device dictation",
+                "Retry on-device dictation",
+                crate::icons::MICROPHONE,
+                theme.danger_muted,
+            ),
+            VoiceStatus::Idle => (
+                "Start on-device dictation",
+                "Dictate on this Mac",
+                crate::icons::MICROPHONE,
+                theme.text_muted,
+            ),
+        };
+        let voice_busy = matches!(&self.voice_status, VoiceStatus::Transcribing);
+        let voice_button = div()
+            .id("composer-voice")
+            .role(Role::Button)
+            .aria_label(voice_label)
+            .tab_index(0)
+            .size(px(28.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .cursor(if voice_busy {
+                CursorStyle::Arrow
+            } else {
+                CursorStyle::PointingHand
+            })
+            .bg(motion::hover_blend(
+                "composer-voice",
+                gpui::transparent_black(),
+                crate::theme::ink(0.10),
+            ))
+            .when(matches!(&self.voice_status, VoiceStatus::Recording), |el| {
+                el.bg(theme.danger.opacity(0.10))
+            })
+            .on_hover(motion::hover_listener("composer-voice"))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_voice(cx)))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    cx.stop_propagation();
+                    this.toggle_voice(cx);
+                }
+            }))
+            .tooltip(crate::settings::widgets::text_tooltip(voice_tooltip))
+            .child(
+                crate::icons::icon(voice_icon)
+                    .size(px(16.0))
+                    .text_color(voice_color),
             );
         let appshot = div()
             .id("composer-appshot")
@@ -10159,6 +10433,7 @@ impl Render for Composer {
                                 .items_center()
                                 .gap(px(ACTION_UTILITY_GAP))
                                 .child(attach)
+                                .child(voice_button)
                                 .child(model_picker),
                         )
                         .child(send_button),
@@ -10203,6 +10478,14 @@ impl Render for Composer {
                         )
                         .child(
                             div()
+                                .flex_none()
+                                .pl(px(4.0))
+                                .relative()
+                                .top(px(-cluster_dy))
+                                .child(voice_button),
+                        )
+                        .child(
+                            div()
                                 .flex_1()
                                 .min_w_0()
                                 .px(px(8.0))
@@ -10225,7 +10508,6 @@ impl Render for Composer {
                                 .pr(px(action_inset))
                                 .relative()
                                 .top(px(-cluster_dy))
-
                                 .child(send_button),
                         ),
                 )

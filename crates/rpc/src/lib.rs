@@ -93,6 +93,13 @@ pub mod methods {
     /// Read only the configured company's verified identity. Company settings,
     /// local paths, webhook URLs and credentials never cross this boundary.
     pub const READ_COMPANY_IDENTITY: &str = "ReadCompanyIdentity";
+    /// Read the authenticated human member's reviewed working preferences.
+    /// The engine derives the subject from the verified Company OS principal;
+    /// the renderer cannot choose another member.
+    pub const READ_HUMAN_WORKING_PREFERENCES: &str = "ReadHumanWorkingPreferences";
+    /// Append a human-reviewed working-preference event for the authenticated
+    /// member. The API remains the authority for valid transitions.
+    pub const APPEND_HUMAN_WORKING_PREFERENCE: &str = "AppendHumanWorkingPreference";
     /// Read one task through the authenticated company-scoped record route.
     /// Returns bounded public fields and run status, never logs or tool payloads.
     pub const READ_COMPANY_TASK_DETAIL: &str = "ReadCompanyTaskDetail";

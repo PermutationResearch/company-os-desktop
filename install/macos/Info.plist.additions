@@ -31,5 +31,9 @@
   <string>Company OS captures the screen only during a computer-control session you started.</string>
   <key>NSAccessibilityUsageDescription</key>
   <string>Company OS needs Accessibility to click and type for you during computer control.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Company OS uses the microphone only while you dictate into the composer.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Company OS transcribes composer dictation on this Mac and inserts it into your draft.</string>
 </dict>
 </plist>

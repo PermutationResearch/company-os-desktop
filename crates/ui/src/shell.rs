@@ -47,6 +47,7 @@ use crate::settings::devices::DevicesPage;
 use crate::settings::extensions::ExtensionsPage;
 use crate::settings::files::{FilesSettingsEvent, FilesSettingsPage};
 use crate::settings::harnesses::HarnessesPage;
+use crate::settings::human_preferences::HumanPreferencesPage;
 use crate::settings::notifications::{NotificationsEvent, NotificationsPage};
 use crate::settings::shortcuts::{ShortcutsEvent, ShortcutsPage};
 use crate::settings::typography::TypographyPage;
@@ -536,6 +537,8 @@ pub fn apply_keymap(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsSection {
     Devices,
+    /// Reviewed, member-scoped working preferences from Company OS.
+    HumanPreferences,
     /// Which harnesses the composer offers (enable/disable toggles) —
     /// labeled "Providers".
     Harnesses,
@@ -557,8 +560,9 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     /// Sections shown in Settings. `Agents` is a legacy Accounts route alias.
-    pub const ALL: [SettingsSection; 11] = [
+    pub const ALL: [SettingsSection; 12] = [
         SettingsSection::General,
+        SettingsSection::HumanPreferences,
         SettingsSection::Appearance,
         SettingsSection::Typography,
         SettingsSection::Notifications,
@@ -601,6 +605,7 @@ impl SettingsSection {
     fn slug(self) -> &'static str {
         match self {
             SettingsSection::Devices => "devices",
+            SettingsSection::HumanPreferences => "memory",
             SettingsSection::Harnesses => "providers",
             SettingsSection::Extensions => "extensions",
             SettingsSection::Agents => "agents",
@@ -619,6 +624,7 @@ impl SettingsSection {
     fn from_slug(slug: &str) -> Option<Self> {
         Some(match slug {
             "devices" => SettingsSection::Devices,
+            "memory" | "preferences" => SettingsSection::HumanPreferences,
             "providers" | "harnesses" => SettingsSection::Harnesses,
             "extensions" => SettingsSection::Extensions,
             "agents" => SettingsSection::Agents,
@@ -645,6 +651,7 @@ impl SettingsSection {
     pub fn label(self) -> &'static str {
         match self {
             SettingsSection::Devices => "Devices",
+            SettingsSection::HumanPreferences => "Memory & preferences",
             // "Harnesses", not "Agents": the workforce roster (Route::Agents)
             // owns that word now — this section only toggles coding harnesses.
             SettingsSection::Harnesses => "Harnesses",
@@ -2023,6 +2030,7 @@ pub struct Shell {
     /// Route history behind the titlebar back/forward buttons (§ nav history).
     nav: NavHistory,
     devices_page: Option<Entity<DevicesPage>>,
+    human_preferences_page: Option<Entity<HumanPreferencesPage>>,
     archived_page: Option<Entity<ArchivedPage>>,
     appearance_page: Option<Entity<AppearancePage>>,
     typography_page: Option<Entity<TypographyPage>>,
@@ -2386,6 +2394,9 @@ impl Shell {
                 Route::Settings(SettingsSection::Devices)
             }
             Some("settings/agents") => Route::Settings(SettingsSection::Agents),
+            Some("settings/memory") | Some("settings/preferences") => {
+                Route::Settings(SettingsSection::HumanPreferences)
+            }
             Some("settings/harnesses") => Route::Settings(SettingsSection::Harnesses),
             Some("settings/extensions") => Route::Settings(SettingsSection::Extensions),
             Some("settings/appearance") => Route::Settings(SettingsSection::Appearance),
@@ -2511,6 +2522,7 @@ impl Shell {
             settings_restore_pending: false,
             nav,
             devices_page: None,
+            human_preferences_page: None,
             archived_page: None,
             appearance_page: None,
             typography_page: None,
@@ -5330,6 +5342,17 @@ impl Shell {
                     None => Empty.into_any_element(),
                 }
             }
+            SettingsSection::HumanPreferences => {
+                if self.human_preferences_page.is_none() {
+                    let state = self.state.clone();
+                    self.human_preferences_page =
+                        Some(cx.new(|cx| HumanPreferencesPage::new(state, cx)));
+                }
+                match &self.human_preferences_page {
+                    Some(page) => page.clone().into_any_element(),
+                    None => Empty.into_any_element(),
+                }
+            }
             SettingsSection::Harnesses => {
                 if self.harnesses_page.is_none() {
                     let state = self.state.clone();
@@ -7418,6 +7441,7 @@ impl Shell {
     ) -> AnyElement {
         let section_icon = |item: SettingsSection| match item {
             SettingsSection::Devices => icons::MONITOR,
+            SettingsSection::HumanPreferences => icons::DOCUMENT,
             SettingsSection::Harnesses => icons::WIDGET,
             SettingsSection::Extensions => icons::GLOBAL,
             SettingsSection::Agents => icons::KEY_MINIMALISTIC,

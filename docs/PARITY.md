@@ -109,3 +109,16 @@ not built yet).
 Table rows above: **40 done · 6 partial**, plus the cross-cutting deferrals
 (mobile, E2EE, macOS packaging execution, engine hardening) — the last
 overlaps the named gaps in the partial rows.
+
+## Whirl capability comparison
+
+These rows track the Whirl capabilities reviewed for Zeron. They describe the
+current code path and do not imply a runtime smoke check.
+
+| Capability | Zeron status | Scope and boundary |
+| --- | --- | --- |
+| Private or incognito chats | Gated | Requires a storage and provider-retention contract end to end before a chat can be described as private or ephemeral. |
+| Editable artifacts | Implemented locally | Save an assistant response's visible Markdown to a device-local file and open it in the default Markdown app. Public transcript links and shared chat IDs are not included. |
+| Voice input | Implemented for macOS | Dictation requires on-device Speech recognition and inserts into the draft. It does not auto-send or use a cloud transcription fallback. |
+| Model hub | Existing provider picker | Keep the current free-model admission policy. Broader paid-model access needs pricing and spend controls. |
+| Personal memory | Implemented through Company OS preferences | Settings reads and edits reviewed preferences for the authenticated human membership. Company OS includes approved preferences only in tasks bound to that membership; inferred preferences are not added automatically. |
