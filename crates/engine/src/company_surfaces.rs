@@ -781,14 +781,20 @@ impl CompanySurfacesClient {
             // The browser and native app share a device authorization, while
             // its principal credential lasts only fifteen minutes. Renew it
             // once from the protected device key, then retry the same read.
-            let binding = CompanyOsBinding::from_environment()?.ensure_current().await?;
+            let binding = CompanyOsBinding::from_environment()?
+                .ensure_current()
+                .await?;
             if binding.company_id != self.config.company_id {
                 return Err("Company OS access renewal changed the selected company".into());
             }
-            response = self.http.get(self.url(suffix))
+            response = self
+                .http
+                .get(self.url(suffix))
                 .bearer_auth(&binding.api_bearer_token)
                 .header(PRINCIPAL_TOKEN_HEADER, &binding.principal_token)
-                .send().await.map_err(|error| error.to_string())?;
+                .send()
+                .await
+                .map_err(|error| error.to_string())?;
         }
         let status = response.status();
         let body = response.text().await.map_err(|error| error.to_string())?;
@@ -2680,15 +2686,21 @@ impl CompanySurfacesClient {
             .await
             .map_err(|error| error.to_string())?;
         if matches!(response.status().as_u16(), 401 | 403) {
-            let binding = CompanyOsBinding::from_environment()?.ensure_current().await?;
+            let binding = CompanyOsBinding::from_environment()?
+                .ensure_current()
+                .await?;
             if binding.company_id != self.config.company_id {
                 return Err("Company OS access renewal changed the selected company".into());
             }
-            response = self.http.post(self.url(suffix))
+            response = self
+                .http
+                .post(self.url(suffix))
                 .bearer_auth(&binding.api_bearer_token)
                 .header(PRINCIPAL_TOKEN_HEADER, &binding.principal_token)
                 .json(&body)
-                .send().await.map_err(|error| error.to_string())?;
+                .send()
+                .await
+                .map_err(|error| error.to_string())?;
         }
         let status = response.status();
         let text = response.text().await.map_err(|error| error.to_string())?;
@@ -4871,8 +4883,12 @@ mod tests {
     #[tokio::test]
     async fn workspace_listing_is_registered_and_rejects_path_escape_before_network_io() {
         assert!(CompanySurfacesRpc::handles(methods::LIST_WORKSPACE_FILES));
-        assert!(CompanySurfacesRpc::handles(methods::READ_COMPANY_WORKSPACE_FILE));
-        assert!(CompanySurfacesRpc::handles(methods::WRITE_COMPANY_WORKSPACE_FILE));
+        assert!(CompanySurfacesRpc::handles(
+            methods::READ_COMPANY_WORKSPACE_FILE
+        ));
+        assert!(CompanySurfacesRpc::handles(
+            methods::WRITE_COMPANY_WORKSPACE_FILE
+        ));
         // Device-local file RPCs belong to the engine's workspace service; a
         // Company OS claim here sends every Files-panel read to the server.
         assert!(!CompanySurfacesRpc::handles(methods::READ_WORKSPACE_FILE));

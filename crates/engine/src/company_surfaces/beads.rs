@@ -1,10 +1,6 @@
 //! Read the host-bound engineering ledger without syncing or importing tasks.
 
-use std::{
-    path::PathBuf,
-    process::Stdio,
-    time::Duration,
-};
+use std::{path::PathBuf, process::Stdio, time::Duration};
 
 use company_os_viewport::sanitize_public_text;
 use serde_json::Value;

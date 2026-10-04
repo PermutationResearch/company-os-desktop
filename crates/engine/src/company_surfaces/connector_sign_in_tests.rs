@@ -219,7 +219,9 @@ where
                 && !headers.to_ascii_lowercase().contains("\r\nauthorization:")
             {
                 let _ = socket
-                    .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
                     .await;
                 continue;
             }
@@ -854,7 +856,8 @@ async fn saved_message_requires_explicit_boolean_access_verification() {
                     let saved = if server {
                         poll(&rpc, &begin).await
                     } else {
-                        let (browser, saved) = deliver_callback(&rpc, &begin, "fixture-state").await;
+                        let (browser, saved) =
+                            deliver_callback(&rpc, &begin, "fixture-state").await;
                         assert_eq!(browser.unwrap().status(), 200);
                         saved
                     };
