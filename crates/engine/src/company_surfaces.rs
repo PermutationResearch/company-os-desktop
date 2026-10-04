@@ -101,27 +101,36 @@ impl CompanySurfacesConfig {
         // A headed app does not inherit the shell that normally exports the
         // Company OS binding. Reuse the host-side resolver so the engine can
         // authenticate from the protected local files without putting those
-        // files or their contents in the UI/RPC projection. Explicit env
-        // values remain authoritative when supplied.
+        // files or their contents in the UI/RPC projection. The resolver
+        // gives the selected protected binding precedence over launch-time
+        // environment values, including after device credential renewal.
         let binding = CompanyOsBinding::from_environment().ok();
-        let api_base = env_value("HSM_COMPANY_API_BASE")
+        let api_base = binding
+            .as_ref()
+            .map(|value| value.api_base.clone())
+            .or_else(|| env_value("HSM_COMPANY_API_BASE"))
             .or_else(|| env_value("HSM_CONSOLE_URL"))
-            .or_else(|| binding.as_ref().map(|value| value.api_base.clone()))
             .unwrap_or_else(|| "http://127.0.0.1:3847".to_owned());
-        let company_id = env_value("HSM_COMPANY_ID")
-            .or_else(|| binding.as_ref().map(|value| value.company_id.clone()))
+        let company_id = binding
+            .as_ref()
+            .map(|value| value.company_id.clone())
+            .or_else(|| env_value("HSM_COMPANY_ID"))
             .ok_or_else(|| "HSM_COMPANY_ID is required".to_owned())?;
         uuid::Uuid::parse_str(&company_id)
             .map_err(|_| "HSM_COMPANY_ID must be a UUID".to_owned())?;
-        let principal_token = env_value("HSM_COMPANY_PRINCIPAL_TOKEN")
-            .or_else(|| env_value("HSM_PRINCIPAL_TOKEN"))
-            .or_else(|| binding.as_ref().map(|value| value.principal_token.clone()));
+        let principal_token = binding
+            .as_ref()
+            .map(|value| value.principal_token.clone())
+            .or_else(|| env_value("HSM_COMPANY_PRINCIPAL_TOKEN"))
+            .or_else(|| env_value("HSM_PRINCIPAL_TOKEN"));
         Ok(Self {
             api_base,
             company_id,
-            api_bearer_token: env_value("HSM_COMPANY_API_BEARER_TOKEN")
-                .or_else(|| env_value("HSM_COMPANY_API_BEARER"))
-                .or_else(|| binding.as_ref().map(|value| value.api_bearer_token.clone())),
+            api_bearer_token: binding
+                .as_ref()
+                .map(|value| value.api_bearer_token.clone())
+                .or_else(|| env_value("HSM_COMPANY_API_BEARER_TOKEN"))
+                .or_else(|| env_value("HSM_COMPANY_API_BEARER")),
             principal_token,
         })
     }
@@ -750,7 +759,7 @@ impl CompanySurfacesClient {
             .send()
             .await
             .map_err(|error| error.to_string())?;
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        if matches!(response.status().as_u16(), 401 | 403) {
             // The browser and native app share a device authorization, while
             // its principal credential lasts only fifteen minutes. Renew it
             // once from the protected device key, then retry the same read.
@@ -2585,7 +2594,7 @@ impl CompanySurfacesClient {
             .send()
             .await
             .map_err(|error| error.to_string())?;
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        if matches!(response.status().as_u16(), 401 | 403) {
             let binding = CompanyOsBinding::from_environment()?.ensure_current().await?;
             if binding.company_id != self.config.company_id {
                 return Err("Company OS access renewal changed the selected company".into());
@@ -3995,7 +4004,19 @@ impl RpcService for CompanySurfacesRpc {
             // Native launch must repair an expired principal without making
             // the operator visit the browser or select this company again.
             if let Ok(binding) = CompanyOsBinding::from_environment() {
-                let _ = binding.ensure_current().await;
+                let selected_company_id = binding.company_id.clone();
+                if let Err(error) = binding.ensure_current().await {
+                    return RpcReply::value(&CompanyFirstRunProjection {
+                        schema: COMPANY_FIRST_RUN_SCHEMA.to_owned(),
+                        company_id: Some(selected_company_id),
+                        company_name: None,
+                        principal_active: false,
+                        model_ready: false,
+                        proof_run_id: None,
+                        receipt_id: None,
+                        issue_code: Some(first_run_issue_code(&error).into()),
+                    });
+                }
             }
             let projection = match self.resolved_client() {
                 Ok(client) => client.first_run_projection().await,

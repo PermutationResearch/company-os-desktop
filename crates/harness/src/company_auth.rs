@@ -493,7 +493,26 @@ impl CompanyOsBinding {
             Ok(_) => Ok(self),
             Err(error) if error == "Company OS rejected the principal authorization" => {
                 #[cfg(target_os = "macos")]
-                { device_refresh::renew(&self).await }
+                {
+                    match device_refresh::renew(&self).await {
+                        Ok(refreshed) => Ok(refreshed),
+                        Err(error)
+                            if error == "The selected Company OS binding changed during renewal" =>
+                        {
+                            // Another desktop request renewed the same short-lived
+                            // principal while this one was checking it. Reuse that
+                            // verified result instead of asking the person to choose
+                            // the company or sign in again.
+                            let current = Self::from_environment()?;
+                            if current.company_id != self.company_id {
+                                return Err(error);
+                            }
+                            current.verify().await?;
+                            Ok(current)
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
                 #[cfg(not(target_os = "macos"))]
                 { Err(error) }
             }

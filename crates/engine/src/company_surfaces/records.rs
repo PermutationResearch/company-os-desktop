@@ -1,7 +1,7 @@
 //! Narrow native record reads. The HTTP record can contain operational logs,
 //! settings and attachment paths; only these typed projections reach the UI.
 
-use super::{CompanySurfacesClient, DateTime, Utc, Value, sanitize_public_text};
+use super::{CompanyOsBinding, CompanySurfacesClient, DateTime, Utc, Value, sanitize_public_text};
 use zeron_rpc::{
     COMPANY_TASK_DETAIL_SCHEMA, CompanyIdentity, CompanyTaskDetail, CompanyTaskRunSummary,
 };
@@ -43,10 +43,31 @@ impl CompanySurfacesClient {
             .build()
             .map_err(|_| "Company OS connection is unavailable".to_owned())?;
         let mut response = self
-            .auth(http.get(url))
+            .auth(http.get(&url))
             .send()
             .await
             .map_err(|_| "Company OS connection is unavailable".to_owned())?;
+        if matches!(response.status().as_u16(), 401 | 403) {
+            // Record pages can stay open beyond the device principal's
+            // lifetime. Renew the selected binding before treating a stale
+            // principal as a company permission denial. A failed renewal keeps
+            // the original response, so its diagnostics never reach the UI.
+            let renewed = match CompanyOsBinding::from_environment() {
+                Ok(binding) => binding.ensure_current().await.ok(),
+                Err(_) => None,
+            };
+            if let Some(binding) =
+                renewed.filter(|binding| binding.company_id == self.config.company_id)
+            {
+                response = http
+                    .get(&url)
+                    .bearer_auth(&binding.api_bearer_token)
+                    .header(super::PRINCIPAL_TOKEN_HEADER, &binding.principal_token)
+                    .send()
+                    .await
+                    .map_err(|_| "Company OS connection is unavailable".to_owned())?;
+            }
+        }
         // Never echo URLs, headers, response bodies or transport diagnostics.
         match response.status().as_u16() {
             200 => {}
