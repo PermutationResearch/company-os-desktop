@@ -173,6 +173,35 @@ fn direct_room(groups: &[Value], agent_id: &str) -> Option<String> {
     })
 }
 
+/// The engine's group-title limit, in characters.
+const GROUP_TITLE_LIMIT: usize = 80;
+
+/// Title for a group created without one: its members' names in roster
+/// order, cut to the engine's limit.
+fn default_group_title(agents: &[CompanyAgentProjection], selected: &HashSet<String>) -> String {
+    let names = agents
+        .iter()
+        .filter(|agent| selected.contains(&agent.agent_id))
+        .map(|agent| agent.name.trim())
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>();
+    if names.is_empty() {
+        return "Group".to_owned();
+    }
+    if names.chars().count() <= GROUP_TITLE_LIMIT {
+        return names;
+    }
+    let cut = names
+        .chars()
+        .take(GROUP_TITLE_LIMIT - 1)
+        .collect::<String>();
+    format!("{}…", cut.trim_end().trim_end_matches(','))
+}
+
 pub struct CompanyAgentGroupsPage {
     state: Entity<AppState>,
     title_input: Entity<ComposerInput>,
@@ -198,11 +227,11 @@ pub struct CompanyAgentGroupsPage {
 
 impl CompanyAgentGroupsPage {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let title_input = cx.new(|cx| ComposerInput::new("Name this group…", cx));
+        let title_input = cx.new(|cx| ComposerInput::new("Name this group (optional)…", cx));
         let message_input = cx.new(|cx| ComposerInput::new("Message the selected agents…", cx));
         let title_observation = cx.observe(&title_input, |_, _, cx| cx.notify());
         let message_observation = cx.observe(&message_input, |_, _, cx| cx.notify());
-        let search_input = cx.new(|cx| ComposerInput::new("Search agents or @handles", cx));
+        let search_input = cx.new(|cx| ComposerInput::new("Search bots or @handles", cx));
         let search_observation = cx.observe(&search_input, |_, _, cx| cx.notify());
         let submit = cx.subscribe(&message_input, |page: &mut Self, _, event, cx| {
             if matches!(event, ComposerInputEvent::Submitted) {
@@ -292,10 +321,15 @@ impl CompanyAgentGroupsPage {
     }
 
     fn create(&mut self, cx: &mut Context<Self>) {
-        let title = self.title_input.read(cx).text().trim().to_owned();
-        if title.is_empty() || self.selected_agents.is_empty() || self.busy {
+        if self.selected_agents.is_empty() || self.busy {
             return;
         }
+        let typed = self.title_input.read(cx).text().trim().to_owned();
+        let title = if typed.is_empty() {
+            default_group_title(&self.agents, &self.selected_agents)
+        } else {
+            typed
+        };
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return;
         };
@@ -552,7 +586,7 @@ impl Render for CompanyAgentGroupsPage {
                     div()
                         .text_size(px(18.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child("Agent groups"),
+                        .child("Bots"),
                 )
                 .child(
                     div()
@@ -900,6 +934,19 @@ impl Render for CompanyAgentGroupsPage {
                         self.selected_agents.len()
                     ))),
             );
+            if !self.selected_agents.is_empty()
+                && self.title_input.read(cx).text().trim().is_empty()
+            {
+                root = root.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(format!(
+                            "Will be named “{}”",
+                            default_group_title(&self.agents, &self.selected_agents)
+                        ))),
+                );
+            }
             if !self.agents.iter().any(|agent| agent.status == "active") {
                 root = root.child(div().text_size(px(12.0)).text_color(theme.text_muted)
                     .child("No active agents are available. Add an agent to the company roster first."));
@@ -1241,5 +1288,39 @@ mod tests {
         ];
         assert_eq!(direct_room(&groups, "a-1").as_deref(), Some("solo"));
         assert_eq!(direct_room(&groups, "a-2"), None);
+    }
+
+    #[test]
+    fn an_untitled_group_is_named_after_its_members_in_roster_order() {
+        let agents = [
+            agent("a-1", "Hermes", "active"),
+            agent("a-2", "marketing-manager", "active"),
+            agent("a-3", "CEO of RPL.gg", "active"),
+        ];
+        let selected = HashSet::from(["a-3".to_owned(), "a-1".to_owned()]);
+        assert_eq!(
+            default_group_title(&agents, &selected),
+            "Hermes, CEO of RPL.gg",
+            "only selected members, in roster order"
+        );
+        assert_eq!(default_group_title(&agents, &HashSet::new()), "Group");
+    }
+
+    #[test]
+    fn a_long_default_title_fits_the_engine_limit() {
+        let agents = (0..8)
+            .map(|i| {
+                agent(
+                    &format!("a-{i}"),
+                    &format!("deployment-engineer-{i}"),
+                    "active",
+                )
+            })
+            .collect::<Vec<_>>();
+        let selected = agents.iter().map(|a| a.agent_id.clone()).collect();
+        let title = default_group_title(&agents, &selected);
+        assert_eq!(title.chars().count(), GROUP_TITLE_LIMIT, "{title}");
+        assert!(title.ends_with('…'), "{title}");
+        assert!(title.starts_with("deployment-engineer-0, deployment-engineer-1"));
     }
 }

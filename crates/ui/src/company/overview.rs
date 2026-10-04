@@ -1403,7 +1403,8 @@ impl CompanyHomePage {
                     .child(div().text_size(px(28.0)).line_height(px(36.0)).font_weight(gpui::FontWeight::MEDIUM).child("What needs you today?"))
                     .child(div().text_size(px(14.0)).text_color(theme.text_muted).child("Review decisions, follow progress, and keep work moving.")))
                 .child(div().mt(px(16.0)).flex().gap(px(24.0)).border_b_1().border_color(theme.border)
-                    .child(tab("home-recent-tab", "Today", !self.overview_open && !self.beads_open && !self.traces_open && !self.agent_chat_open, cx))
+                    .child(tab("home-recent-tab", "Today", !self.overview_open && !self.beads_open && !self.traces_open && !self.agent_chat_open && !self.bots_open, cx))
+                    .child(tab("home-bots-tab", "Bots", self.bots_open, cx))
                     .child(tab("home-overview-tab", "Company overview", self.overview_open, cx))
                     .child(tab("home-agent-chat-tab", "Company AgentChat", self.agent_chat_open, cx))
                     .child(div().id("home-model-chat").role(gpui::Role::Button).aria_label("Open chat and choose an OMP, Codex, or Claude model").tab_index(0)
@@ -1415,7 +1416,9 @@ impl CompanyHomePage {
                     .child(tab("home-beads-tab", "Beads", self.beads_open, cx))
                     .child(tab("home-traces-tab", "Traces", self.traces_open, cx)))
                 .child(div().pt(px(24.0)).flex().flex_col().gap(px(28.0))
-                    .child(if self.agent_chat_open {
+                    .child(if self.bots_open {
+                        div().when_some(self.bots_panel.clone(), |el, panel| el.child(panel)).into_any_element()
+                    } else if self.agent_chat_open {
                         div().when_some(self.agent_chat_panel.clone(), |el, panel| el.child(panel)).into_any_element()
                     } else if self.traces_open {
                         div().when_some(self.traces_panel.clone(), |el, panel| el.child(panel)).into_any_element()
@@ -1434,7 +1437,7 @@ impl CompanyHomePage {
                                 .child(self.render_work_composer(cx)))
                             .when_some(recent, |el, recent| el.child(recent)).into_any_element()
                     })
-                    .when(!self.beads_open && !self.traces_open && !self.agent_chat_open, |el| el.when_some(opportunity, |el, opportunity| el.child(opportunity))))
+                    .when(!self.beads_open && !self.traces_open && !self.agent_chat_open && !self.bots_open, |el| el.when_some(opportunity, |el, opportunity| el.child(opportunity))))
                 .when_some(self.status.clone(), |el, status| el.child(div().mt(px(16.0)).text_size(px(13.0)).child(status)))
                 .when(self.overview_open && !self.traces_open, |el| el.child(div().mt(px(28.0)).border_t_1().border_color(theme.border).pt(px(20.0))
                     .flex().flex_col().gap(px(20.0))
