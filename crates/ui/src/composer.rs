@@ -5593,6 +5593,9 @@ pub struct Composer {
     account_usage: Entity<crate::account_usage::AccountUsage>,
     /// A side chat's composer: its footer keeps only the context ring.
     side_chat: bool,
+    /// The bot a fresh local chat is addressed to, keyed by the draft it was
+    /// prepared for. Its identity is folded into that chat's first message.
+    bot_chat: Option<(String, crate::company::BotChatSeed)>,
     _picker_focus: Subscription,
     _input_events: Subscription,
 }
@@ -5603,6 +5606,7 @@ impl Composer {
     /// Home uses this same composer and transcript pipeline. Synchronize the
     /// selection first so returning Home preserves the previous chat's draft.
     pub(crate) fn prepare_company_work(&mut self, cx: &mut Context<Self>) {
+        self.bot_chat = None;
         self.on_state_changed(cx);
         self.pickers
             .update(cx, |pickers, cx| pickers.prepare_company_work(cx));
@@ -5612,13 +5616,36 @@ impl Composer {
         cx.notify();
     }
 
+    /// Company AgentChat launches a new governed chat on the harness and model
+    /// picked in this composer's pickers, through the ordinary send pipeline.
+    pub(crate) fn send_company_work(&mut self, text: String, cx: &mut Context<Self>) {
+        self.send(text, false, cx);
+    }
+
     pub(crate) fn prepare_model_chat(&mut self, cx: &mut Context<Self>) {
+        self.bot_chat = None;
         self.on_state_changed(cx);
         self.pickers
             .update(cx, |pickers, cx| pickers.prepare_model_chat(cx));
         self.input.update(cx, |input, cx| {
             input.set_placeholder("Message a model…", cx);
         });
+        cx.notify();
+    }
+
+    /// A Bots 1:1 is an ordinary local model chat addressed to one bot: the
+    /// conversation stays in Zeron's durable store and its runs are admitted
+    /// like any other governed chat.
+    pub(crate) fn prepare_bot_chat(
+        &mut self,
+        seed: crate::company::BotChatSeed,
+        cx: &mut Context<Self>,
+    ) {
+        self.prepare_model_chat(cx);
+        self.input.update(cx, |input, cx| {
+            input.set_placeholder(format!("Message {}…", seed.handle), cx);
+        });
+        self.bot_chat = Some((self.current_key.clone(), seed));
         cx.notify();
     }
 
@@ -5970,6 +5997,7 @@ impl Composer {
             _pickers_observe: pickers_observe,
             account_usage,
             side_chat: false,
+            bot_chat: None,
             _picker_focus: picker_focus,
             _input_events: input_events,
         };
@@ -7750,6 +7778,7 @@ impl Composer {
         // Draft swap on chat navigation — the input entity itself survives.
         if key != self.current_key {
             self.cancel_voice(cx);
+            self.bot_chat = None;
             if !key.is_empty() && !self.current_key.is_empty() {
                 // Switching between established chats still snaps to the new
                 // draft; a tail from a hero transition belongs to its old chat.
@@ -8153,6 +8182,13 @@ impl Composer {
         });
         let typed = text.clone();
         let text = crate::comments::with_comments(&text, &comments);
+        let text = match self
+            .bot_chat
+            .take_if(|(seed_key, _)| is_new && *seed_key == key)
+        {
+            Some((_, seed)) => seed.fold_into(&text),
+            None => text,
+        };
         self.preview = None;
         let message_id = uuid::Uuid::new_v4().to_string();
         let created_at = chrono::Utc::now().timestamp_millis();

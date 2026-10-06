@@ -47,6 +47,8 @@ pub enum CompanyHomeEvent {
     OpenConnectors,
     OpenConversation(String),
     OpenModelChat,
+    /// Start a durable local 1:1 chat with one Company OS bot.
+    ChatWithBot(BotChatSeed),
 }
 
 impl gpui::EventEmitter<CompanyHomeEvent> for CompanyHomePage {}
@@ -392,6 +394,7 @@ pub struct CompanyHomePage {
     traces_panel: Option<Entity<traces::TraceExplorerPage>>,
     agent_chat_panel: Option<Entity<agent_chat::CompanyAgentChatPage>>,
     bots_panel: Option<Entity<agent_groups::CompanyAgentGroupsPage>>,
+    bots_events: Option<Subscription>,
     trace_events: Option<Subscription>,
     agent_chat_events: Option<Subscription>,
     _input_events: Vec<Subscription>,
@@ -449,6 +452,10 @@ impl CompanyHomePage {
         self.traces_open = id == "home-traces-tab";
         self.agent_chat_open = id == "home-agent-chat-tab";
         self.bots_open = id == "home-bots-tab";
+        if self.bots_open || self.agent_chat_open {
+            self.work_details_open = false;
+            self.task_detail = None;
+        }
         if self.bots_open {
             if let Some(panel) = &self.bots_panel {
                 panel.update(cx, |panel, cx| {
@@ -457,7 +464,34 @@ impl CompanyHomePage {
                 });
             } else {
                 let state = self.state.clone();
-                let panel = cx.new(|cx| agent_groups::CompanyAgentGroupsPage::new(state, cx));
+                let cached_roster = self.roster.clone();
+                let panel = cx
+                    .new(|cx| agent_groups::CompanyAgentGroupsPage::new(state, cached_roster, cx));
+                self.bots_events = Some(cx.subscribe(
+                    &panel,
+                    |this, _, event: &agent_groups::CompanyAgentGroupsEvent, cx| match event {
+                        agent_groups::CompanyAgentGroupsEvent::Close => {
+                            this.select_home_tab("home-recent-tab", cx);
+                        }
+                        agent_groups::CompanyAgentGroupsEvent::ChatWithBot(seed) => {
+                            cx.emit(CompanyHomeEvent::ChatWithBot(seed.clone()));
+                        }
+                        agent_groups::CompanyAgentGroupsEvent::OpenAgentChat => {
+                            this.select_home_tab("home-agent-chat-tab", cx);
+                        }
+                        agent_groups::CompanyAgentGroupsEvent::OpenTasks => {
+                            this.select_home_tab("home-recent-tab", cx);
+                            this.work_details_open = true;
+                            cx.notify();
+                        }
+                        agent_groups::CompanyAgentGroupsEvent::OpenModelChat => {
+                            cx.emit(CompanyHomeEvent::OpenModelChat);
+                        }
+                        agent_groups::CompanyAgentGroupsEvent::OpenConversation(chat_id) => {
+                            cx.emit(CompanyHomeEvent::OpenConversation(chat_id.clone()));
+                        }
+                    },
+                ));
                 panel.update(cx, |panel, cx| panel.refresh(cx));
                 self.bots_panel = Some(panel);
             }
@@ -491,8 +525,8 @@ impl CompanyHomePage {
             }
         }
         if self.agent_chat_open && self.agent_chat_panel.is_none() {
-            let state = self.state.clone();
-            let panel = cx.new(|cx| agent_chat::CompanyAgentChatPage::new(state, cx));
+            let composer = self.composer.clone();
+            let panel = cx.new(|cx| agent_chat::CompanyAgentChatPage::new(composer, cx));
             self.agent_chat_events = Some(cx.subscribe(
                 &panel,
                 |this, _, event: &agent_chat::CompanyAgentChatEvent, cx| match event {
@@ -588,6 +622,7 @@ impl CompanyHomePage {
             traces_panel: None,
             agent_chat_panel: None,
             bots_panel: None,
+            bots_events: None,
             trace_events: None,
             agent_chat_events: None,
             _input_events: input_events,
@@ -1466,6 +1501,7 @@ mod agent_builder;
 mod agent_capabilities;
 mod agent_chat;
 mod agent_groups;
+pub(crate) use agent_groups::BotChatSeed;
 mod agent_settings;
 mod agent_work;
 mod beads;
@@ -2306,7 +2342,7 @@ fn avatar_element(name: &str, size: f32) -> AnyElement {
         return div()
             .size(px(size))
             .flex_none()
-            .rounded(px(size * 0.21))
+            .rounded_full()
             .overflow_hidden()
             .bg(gpui::hsla(0.0, 0.0, 1.0, 1.0))
             .child(img(image).size_full().object_fit(gpui::ObjectFit::Cover))
@@ -4073,5 +4109,90 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[gpui::test]
+    fn tapping_a_bot_asks_the_shell_for_a_local_chat(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(crate::theme::Theme::default());
+        });
+        let window = cx.add_window(|_, cx| {
+            let state = cx.new(|_| crate::state::AppState::new());
+            let composer = cx.new(|cx| crate::composer::Composer::new(state.clone(), cx));
+            super::CompanyHomePage::new(state, composer, cx)
+        });
+        let home = window.root(cx).unwrap();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&home, move |_, event: &super::CompanyHomeEvent, _| {
+                if let super::CompanyHomeEvent::ChatWithBot(seed) = event {
+                    sink.borrow_mut().push(seed.handle.clone());
+                }
+            })
+        });
+        let panel = window
+            .update(cx, |page, _, cx| {
+                page.select_home_tab("home-bots-tab", cx);
+                page.bots_panel.clone().expect("Bots panel is created")
+            })
+            .unwrap();
+
+        panel.update(cx, |_, cx| {
+            cx.emit(super::agent_groups::CompanyAgentGroupsEvent::ChatWithBot(
+                super::BotChatSeed {
+                    name: "Hermes".into(),
+                    handle: "@hermes".into(),
+                    title: None,
+                    briefing: None,
+                },
+            ));
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            *seen.borrow(),
+            ["@hermes"],
+            "a bot tap must become a local chat request, not a server room"
+        );
+    }
+
+    #[gpui::test]
+    fn closing_bots_returns_to_the_zeron_shell(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(crate::theme::Theme::default());
+        });
+        let window = cx.add_window(|_, cx| {
+            let state = cx.new(|_| crate::state::AppState::new());
+            let composer = cx.new(|cx| crate::composer::Composer::new(state.clone(), cx));
+            super::CompanyHomePage::new(state, composer, cx)
+        });
+        let panel = window
+            .update(cx, |page, _, cx| {
+                page.select_home_tab("home-bots-tab", cx);
+                assert!(page.showing_bots_surface(), "Bots takes the whole window");
+                page.bots_panel.clone().expect("Bots panel is created")
+            })
+            .unwrap();
+
+        panel.update(cx, |_, cx| {
+            cx.emit(super::agent_groups::CompanyAgentGroupsEvent::Close);
+        });
+        cx.run_until_parked();
+
+        window
+            .update(cx, |page, _, _| {
+                assert!(
+                    !page.showing_bots_surface(),
+                    "closing Bots must hand the window back to the Zeron shell"
+                );
+            })
+            .unwrap();
     }
 }

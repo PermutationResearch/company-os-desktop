@@ -1293,7 +1293,7 @@ impl CompanySurfacesClient {
             .post_company_json(
                 "agent-channels",
                 serde_json::json!({
-                    "kind":"named", "name":name,
+                    "kind":"named", "name":name, "initial_agent_ids":member_ids,
                 }),
             )
             .await?;
@@ -1303,18 +1303,6 @@ impl CompanySurfacesClient {
             .ok_or("Company OS returned no group ID")?;
         let id =
             uuid::Uuid::parse_str(id).map_err(|_| "Company OS returned an invalid group ID")?;
-        for principal in member_ids {
-            self.post_company_json(
-                &format!("agent-channels/{id}/members"),
-                serde_json::json!({
-                    "principal":principal,"principal_kind":"company_agent",
-                }),
-            )
-            .await
-            .map_err(|error| {
-                format!("Group {id} was created, but a member could not be added: {error}")
-            })?;
-        }
         Ok(serde_json::json!({"groupId":id.to_string(),"title":sanitize_public_text(title)}))
     }
 
@@ -1547,7 +1535,7 @@ impl CompanySurfacesClient {
             .timeout(std::time::Duration::from_secs(180))
             .build()
             .map_err(|error| error.to_string())?;
-        let response = self
+        let mut response = self
             .auth(
                 chat_http
                     .post(self.url("agent-chat"))
@@ -1557,6 +1545,27 @@ impl CompanySurfacesClient {
             .send()
             .await
             .map_err(|error| error.to_string())?;
+        if response.status().as_u16() == 401 {
+            // AgentChat uses its own longer request timeout, so it does not
+            // pass through `post_company_json`. Renew the short-lived
+            // principal from the protected device binding once, then retry
+            // the same operation with the same idempotency key/payload.
+            let binding = CompanyOsBinding::from_environment()?
+                .ensure_current()
+                .await?;
+            if binding.company_id != self.config.company_id {
+                return Err("Company OS access renewal changed the selected company".into());
+            }
+            response = chat_http
+                .post(self.url("agent-chat"))
+                .bearer_auth(&binding.api_bearer_token)
+                .header(PRINCIPAL_TOKEN_HEADER, &binding.principal_token)
+                .header("content-type", "application/json")
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|error| error.to_string())?;
+        }
         let status = response.status();
         let body = response.text().await.map_err(|error| error.to_string())?;
         let value: Value = serde_json::from_str(&body)
@@ -2685,7 +2694,10 @@ impl CompanySurfacesClient {
             .send()
             .await
             .map_err(|error| error.to_string())?;
-        if matches!(response.status().as_u16(), 401 | 403) {
+        // A 401 can mean the short-lived principal needs renewal. A 403 is an
+        // authenticated authorization refusal; renewing it only obscures the
+        // server's permission decision.
+        if response.status().as_u16() == 401 {
             let binding = CompanyOsBinding::from_environment()?
                 .ensure_current()
                 .await?;

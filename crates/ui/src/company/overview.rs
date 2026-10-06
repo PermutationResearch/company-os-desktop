@@ -1006,13 +1006,45 @@ impl CompanyHomePage {
         {
             return self.render_first_run(first_run, cx);
         }
+        let theme = Theme::of(cx).clone();
+        if self.bots_open {
+            return div()
+                .id("company-os-bots-surface")
+                .size_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .bg(theme.bg)
+                .text_color(theme.text)
+                .child(
+                    div()
+                        .size_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .when_some(self.bots_panel.clone(), |el, panel| el.child(panel)),
+                )
+                .into_any_element();
+        }
+        if self.agent_chat_open {
+            return div()
+                .id("company-os-agent-chat-room")
+                .size_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .bg(theme.bg)
+                .text_color(theme.text)
+                .when_some(self.agent_chat_panel.clone(), |el, panel| el.child(panel))
+                .into_any_element();
+        }
         if let Some(detail) = &self.task_detail {
             return detail.clone().into_any_element();
         }
         if self.work_details_open {
             return self.render_work_detail(cx);
         }
-        let theme = Theme::of(cx).clone();
         let home = self.home.clone();
         let roster = self.roster.clone();
         let tasks = home.as_ref().map(ordered_tasks).unwrap_or_default();
@@ -1449,5 +1481,9 @@ impl CompanyHomePage {
                     .when(self.memory_details_open, |el| el.child(self.render_memory(self.memory.as_ref(), &theme)))
                     .when_some(workspace, |el, workspace| el.child(workspace)))))
             .into_any_element()
+    }
+
+    pub(crate) fn showing_bots_surface(&self) -> bool {
+        self.bots_open || self.agent_chat_open
     }
 }
