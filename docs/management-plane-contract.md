@@ -334,6 +334,13 @@ N+1 when `crates/update` starts refusing unsigned metadata. `edge/src/index.ts:1
 gains `key.endsWith(".sig") || key.endsWith(".jsonl")` (max-age=60). Rotation = a release whose
 binary carries both key ids for 90 days; the manifest carries `key_id` only.
 
+**N+1 is now (desktop).** `crates/update` refuses unsigned metadata: `ACCEPT_UNSIGNED_V1_MANIFEST`
+is `false`, an unverified manifest never sets `apply` or `forced`, an artifact without `sha256` is
+never downloaded, and the edge feed must be HTTPS (`validate_release_feed`; loopback HTTP only in
+debug builds and the crate's own tests). A shipped release binary pins **no** key until the
+CI-custody key replaces slot 1: the development key `789aeac8` is trusted by debug and test builds
+only, so a release build without the custody key fails closed instead of trusting it.
+
 ---
 
 ## 5. Daemon (`apps/zeron/src/daemon.rs`)

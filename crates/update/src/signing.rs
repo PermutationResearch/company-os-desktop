@@ -33,14 +33,25 @@ pub struct PinnedKey {
 /// custody key rotates, the successor is appended here, both ship for 90 days,
 /// and the predecessor is removed in the release after that. It stays empty
 /// until then so `key_id` lookups cannot match a placeholder.
-pub const PINNED_RELEASE_KEYS: &[PinnedKey] = &[PinnedKey {
+pub const PINNED_RELEASE_KEYS: &[PinnedKey] = if cfg!(any(debug_assertions, test)) {
+    &[DEVELOPMENT_RELEASE_KEY]
+} else {
+    // A release build trusts no key until the CI-custody key is pinned here:
+    // updates fail closed instead of trusting a development key.
+    &[]
+};
+
+/// Slot 1, `cos-release-2026a`: trusted by debug builds and this crate's own
+/// test build (fixtures and local release testing), never by a shipped
+/// release binary.
+const DEVELOPMENT_RELEASE_KEY: PinnedKey = PinnedKey {
     key_id: "789aeac8",
     public_key: [
         0xd0, 0x1f, 0x4d, 0xea, 0xe4, 0xac, 0x03, 0x00, 0xf5, 0x0b, 0xe2, 0x3f, 0x23, 0x4f, 0x44,
         0x4a, 0x67, 0x52, 0x6b, 0x58, 0x8b, 0x95, 0xc5, 0x04, 0x57, 0xbe, 0xa9, 0x9d, 0x2e, 0x19,
         0x16, 0x5b,
     ],
-}];
+};
 
 /// Apple Developer ID Team ID the macOS installer pins for
 /// `codesign --verify --deep --strict` (§1.3 item 2). The placeholder never
@@ -79,13 +90,14 @@ pub enum SigningError {
 #[derive(Debug, Clone, PartialEq)]
 pub struct VerifiedManifest {
     pub manifest: Manifest,
-    /// The pinned key that signed it; empty only for an unsigned v1 manifest
-    /// accepted during the overlap release (`signature_ok == false`).
+    /// The pinned key that signed it; empty only for an unsigned v1 manifest,
+    /// which is refused now that the overlap release is over.
     pub key_id: String,
     /// Hex sha256 of the exact bytes served — the value the release log names.
     pub manifest_sha256: String,
-    /// False only for the overlap-release v1 path (`crate::fetch_manifest`);
-    /// [`verify_manifest`] never returns false here.
+    /// False only for the retired overlap-release v1 path
+    /// (`crate::fetch_manifest`); [`verify_manifest`] never returns false here.
+    /// A false verdict never installs (`policy::evaluate_release`).
     pub signature_ok: bool,
 }
 

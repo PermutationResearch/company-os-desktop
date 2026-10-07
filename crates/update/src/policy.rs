@@ -178,9 +178,15 @@ pub fn evaluate_release(
         Some(best) if !version_newer(min, best) => Some(best),
         _ => Some(min),
     });
-    let forced = floor
-        .is_some_and(|min| version_newer(min, current) && !version_newer(min, &manifest.version));
-    let apply = policy.channel != UpdateChannel::Manual && (policy.auto_apply || forced);
+    // Only a verified manifest may install anything, and only a verified one
+    // may force an install through its own `required_version_min`.
+    let forced = release.signature_ok
+        && floor.is_some_and(|min| {
+            version_newer(min, current) && !version_newer(min, &manifest.version)
+        });
+    let apply = release.signature_ok
+        && policy.channel != UpdateChannel::Manual
+        && (policy.auto_apply || forced);
     ReleaseDecision {
         status,
         apply,

@@ -8,10 +8,9 @@
 //! `releases/<channel>/manifest.json` + `.sig` (Ed25519 under the keys in
 //! [`signing`]), `releases/manifests/<ver>.json` + `.sig` for pinned versions,
 //! and the hash-chained `releases/release-log.jsonl` ([`release_log`]).
-//! `latest.txt` is never consulted. During the overlap release an unsigned v1
-//! manifest (no `schema`) is still accepted with `signature_ok = false`
-//! ([`ACCEPT_UNSIGNED_V1_MANIFEST`]); the release after it refuses unsigned
-//! metadata.
+//! `latest.txt` is never consulted. The overlap release is over: an unsigned
+//! v1 manifest (no `schema`) is refused ([`ACCEPT_UNSIGNED_V1_MANIFEST`]), and
+//! the feed itself must be HTTPS ([`validate_release_feed`]).
 //!
 //! Install kinds and their update paths:
 //! - **Managed** (`~/.company-os-desktop/app/<ver>` + `current` symlink — the
@@ -63,11 +62,10 @@ pub const fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Overlap release (N, §4.5): a manifest without `schema` is v1 and ships no
-/// signature; it is accepted with a warning so devices updating from the
-/// pre-signing edge layout are not stranded. Release N+1 flips this to
-/// `false` and every manifest must verify.
-pub const ACCEPT_UNSIGNED_V1_MANIFEST: bool = true;
+/// Overlap release (N, §4.5) is over: a manifest without `schema` is v1 and
+/// ships no signature, and it is refused. Every manifest must verify against a
+/// pinned release key before anything is downloaded, staged or executed.
+pub const ACCEPT_UNSIGNED_V1_MANIFEST: bool = false;
 
 /// Background check cadence.
 const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
@@ -205,13 +203,14 @@ pub fn version_newer(latest: &str, current: &str) -> bool {
 
 /// Fetch and verify the release `policy` selects: the pinned version's own
 /// manifest, else the channel manifest. A v2 manifest must verify under a
-/// pinned key (`verify: <SigningError>` otherwise); a v1 manifest is accepted
-/// unsigned only while [`ACCEPT_UNSIGNED_V1_MANIFEST`] holds. `latest.txt` is
-/// never read.
+/// pinned key (`verify: <SigningError>` otherwise); an unsigned v1 manifest is
+/// refused while [`ACCEPT_UNSIGNED_V1_MANIFEST`] is false. The feed must pass
+/// [`validate_release_feed`]. `latest.txt` is never read.
 pub async fn fetch_manifest(
     edge_url: &str,
     policy: &UpdatePolicy,
 ) -> anyhow::Result<VerifiedManifest> {
+    validate_release_feed(edge_url)?;
     let base = edge_url.trim_end_matches('/');
     let client = http_client()?;
     if let Some(pin) = policy.pin() {
@@ -305,6 +304,7 @@ async fn load_manifest_at(
 
 /// Fetch and verify `releases/release-log.jsonl` (§4.2).
 pub async fn fetch_release_log(edge_url: &str) -> anyhow::Result<ReleaseLog> {
+    validate_release_feed(edge_url)?;
     let url = format!(
         "{}/releases/release-log.jsonl",
         edge_url.trim_end_matches('/')
@@ -460,7 +460,38 @@ fn release_base(edge_url: &str) -> anyhow::Result<String> {
     if let Some(url) = windows::release_url()? {
         return Ok(url.trim_end_matches('/').to_owned());
     }
+    validate_release_feed(edge_url)?;
     Ok(format!("{}/releases", edge_url.trim_end_matches('/')))
+}
+
+/// The edge release feed must be HTTPS. Plain HTTP is accepted only from a
+/// loopback host in debug builds and this crate's tests (local release
+/// testing); a shipped release binary never fetches, stages or runs an update
+/// served in the clear, so whatever answers on a local port cannot push a
+/// binary.
+pub fn validate_release_feed(edge_url: &str) -> anyhow::Result<()> {
+    check_release_feed(edge_url, cfg!(any(debug_assertions, test)))
+}
+
+fn check_release_feed(edge_url: &str, allow_loopback_http: bool) -> anyhow::Result<()> {
+    let url = reqwest::Url::parse(edge_url.trim()).context("invalid update feed URL")?;
+    let loopback = url
+        .host_str()
+        .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
+        .is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+    match url.scheme() {
+        "https" if url.host_str().is_some() => Ok(()),
+        "http" if allow_loopback_http && loopback => Ok(()),
+        _ => anyhow::bail!(
+            "update feed {} is not HTTPS; refusing to check for or install updates from it",
+            url.as_str().trim_end_matches('/')
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -737,10 +768,7 @@ pub async fn download_release_file(
     let expected = meta.and_then(|m| m.sha256.as_deref());
     let expected_size = meta.and_then(|m| m.size);
     if expected.is_none() {
-        tracing::warn!(
-            file,
-            "no checksum in release metadata; skipping verification"
-        );
+        bail!("release metadata has no sha256 for {file}; refusing an unverifiable download");
     }
     let partial = dest.with_extension("partial");
     let resp = http_client()?
@@ -964,7 +992,12 @@ pub fn restart_service() -> anyhow::Result<()> {
     } else {
         run(
             "systemctl",
-            &["--user", "--no-block", "restart", "company-os-desktop.service"],
+            &[
+                "--user",
+                "--no-block",
+                "restart",
+                "company-os-desktop.service",
+            ],
         )
     }
 }

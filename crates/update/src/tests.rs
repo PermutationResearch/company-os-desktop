@@ -336,13 +336,14 @@ fn signed_release_needs_log_and_refuses_rollback() {
         Some("release older than the last verified release; refusing rollback")
     );
     assert!(!d.apply && !d.status.update_available);
-    // Unsigned overlap manifest: no log required, but the status says so.
-    let mut unsigned = signed("0.3.0", None);
+    // An unverified manifest never installs, even when it names itself a
+    // required floor or the policy auto-applies.
+    let mut unsigned = signed("0.3.0", Some("0.3.0"));
     unsigned.manifest.schema.clear();
     unsigned.key_id.clear();
     unsigned.signature_ok = false;
     let d = evaluate_release("0.2.4", &policy, &unsigned, None, None);
-    assert!(d.apply, "overlap manifests still update");
+    assert!(!d.apply, "an unsigned manifest must not install");
     assert!(!d.status.signature_ok);
     assert_eq!(d.status.key_id, None);
 }
@@ -481,7 +482,7 @@ async fn fetch_manifest_never_reads_latest_txt() {
         "channel manifest first, then the pre-channel root — nothing else"
     );
 
-    // Overlap release: a v1 manifest at the root is accepted unsigned.
+    // The overlap release is over: an unsigned v1 manifest is refused.
     let mut routes = Routes::new();
     routes.insert(
         "/releases/manifest.json".into(),
@@ -489,13 +490,10 @@ async fn fetch_manifest_never_reads_latest_txt() {
     );
     routes.insert("/releases/latest.txt".into(), ok("99.0.0"));
     let edge = TestEdge::serve(routes).await;
-    let verified = fetch_manifest(&edge.url, &UpdatePolicy::default())
+    let err = fetch_manifest(&edge.url, &UpdatePolicy::default())
         .await
-        .expect("v1 manifest is accepted during the overlap");
-    assert_eq!(verified.manifest.version, "0.9.0");
-    assert!(!verified.signature_ok);
-    assert_eq!(verified.key_id, "");
-    assert_eq!(verified.manifest_sha256.len(), 64);
+        .expect_err("an unsigned v1 manifest is refused");
+    assert!(err.to_string().contains("unsigned v1 manifest"), "{err:#}");
     let paths = edge.paths();
     assert!(
         paths
@@ -709,6 +707,84 @@ async fn download_release_file_enforces_size_and_sha256() {
         .unwrap_err();
     assert!(err.to_string().contains("checksum mismatch"), "{err:#}");
     assert!(!dest2.exists());
+}
+
+#[tokio::test]
+async fn download_release_file_refuses_missing_checksum() {
+    let mut routes = Routes::new();
+    routes.insert("/releases/bare.tar.gz".into(), ok(b"unverifiable".to_vec()));
+    let edge = TestEdge::serve(routes).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("bare.tar.gz");
+    let mut manifest = Manifest {
+        version: "0.3.0".into(),
+        ..Default::default()
+    };
+    manifest.files.insert(
+        "bare.tar.gz".into(),
+        FileMeta {
+            sha256: None,
+            size: Some(12),
+        },
+    );
+    let err = download_release_file(&edge.url, &manifest, "bare.tar.gz", &dest)
+        .await
+        .expect_err("an artifact with no sha256 is never downloaded");
+    assert!(err.to_string().contains("no sha256"), "{err:#}");
+    assert!(!dest.exists() && !dest.with_extension("partial").exists());
+    assert!(
+        edge.paths().is_empty(),
+        "nothing was fetched: {:?}",
+        edge.paths()
+    );
+}
+
+#[test]
+fn release_feed_must_be_https() {
+    for allow_loopback_http in [false, true] {
+        check_release_feed("https://edge.example.com", allow_loopback_http).expect("https feed");
+        check_release_feed("https://127.0.0.1:8787", allow_loopback_http).expect("https loopback");
+        for feed in [
+            "http://edge.example.com",
+            "http://192.168.1.10:3847",
+            "http://localhost.example.com",
+            "ftp://edge.example.com",
+            "file:///tmp/releases",
+            "edge.example.com",
+        ] {
+            let err = check_release_feed(feed, allow_loopback_http).expect_err(feed);
+            assert!(
+                err.to_string().contains("not HTTPS") || err.to_string().contains("invalid"),
+                "{feed}: {err:#}"
+            );
+        }
+        // Loopback HTTP is a local-testing convenience only; a shipped release
+        // binary (`allow_loopback_http == false`) refuses it like any other
+        // cleartext feed.
+        for feed in [
+            "http://127.0.0.1:8787",
+            "http://localhost:8787",
+            "http://[::1]:8787",
+        ] {
+            assert_eq!(
+                check_release_feed(feed, allow_loopback_http).is_ok(),
+                allow_loopback_http,
+                "{feed}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn cleartext_feed_is_never_consulted() {
+    let err = fetch_manifest("http://edge.example.invalid", &UpdatePolicy::default())
+        .await
+        .expect_err("a cleartext remote feed is refused before any request");
+    assert!(err.to_string().contains("not HTTPS"), "{err:#}");
+    let err = fetch_release_log("http://edge.example.invalid")
+        .await
+        .expect_err("same for the release log");
+    assert!(err.to_string().contains("not HTTPS"), "{err:#}");
 }
 
 #[tokio::test]
