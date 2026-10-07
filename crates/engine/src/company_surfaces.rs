@@ -145,9 +145,24 @@ fn env_value(name: &str) -> Option<String> {
 
 fn first_run_issue_code(error: &str) -> &'static str {
     let error = error.to_ascii_lowercase();
-    if error.contains("expired") || error.contains("http 401") {
+    if error.contains("not enrolled") || error.contains("device key") {
+        "device_not_enrolled"
+    } else if error.contains("is missing from")
+        || error.contains("is not configured")
+        || error.contains("mode 600")
+        || error.contains("credentials home")
+    {
+        "credentials_missing"
+    } else if error.contains("rejected the principal authorization")
+        || error.contains("renewal is not available")
+        || error.contains("expired")
+        || error.contains("http 401")
+    {
         "principal_expired"
-    } else if error.contains("http 403") || error.contains("access") {
+    } else if error.contains("no longer authorized")
+        || error.contains("http 403")
+        || error.contains("access")
+    {
         "access_refused"
     } else if error.contains("http 503") || error.contains("database") {
         "database_unavailable"
@@ -156,6 +171,17 @@ fn first_run_issue_code(error: &str) -> &'static str {
     } else {
         "api_unavailable"
     }
+}
+
+/// A credential error as a recovery detail: one line, bounded. These strings
+/// name files and server reasons, never credentials.
+fn first_run_issue_detail(error: &str) -> String {
+    let line = error.lines().next().unwrap_or_default().trim();
+    let mut end = line.len().min(400);
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    line[..end].to_owned()
 }
 
 fn startup_issue_code() -> Option<String> {
@@ -745,6 +771,7 @@ impl CompanySurfacesClient {
             proof_run_id: None,
             receipt_id: None,
             issue_code: None,
+            issue_detail: None,
         };
         if let Some(issue_code) =
             active_startup_issue(startup_issue_code(), &self.config.api_base).await
@@ -761,12 +788,16 @@ impl CompanySurfacesClient {
             Ok(identity) => projection.company_name = Some(identity.display_name),
             Err(error) => {
                 projection.issue_code = Some(first_run_issue_code(&error).into());
+                projection.issue_detail = Some(first_run_issue_detail(&error));
                 return projection;
             }
         }
         match self.get("setup-readiness").await {
             Ok(readiness) => apply_setup_readiness(&mut projection, &readiness),
-            Err(error) => projection.issue_code = Some(first_run_issue_code(&error).into()),
+            Err(error) => {
+                projection.issue_code = Some(first_run_issue_code(&error).into());
+                projection.issue_detail = Some(first_run_issue_detail(&error));
+            }
         }
         projection
     }
@@ -4126,23 +4157,43 @@ impl RpcService for CompanySurfacesRpc {
                         proof_run_id: None,
                         receipt_id: None,
                         issue_code: Some(first_run_issue_code(&error).into()),
+                        issue_detail: Some(first_run_issue_detail(&error)),
                     });
                 }
             }
             let projection = match self.resolved_client() {
                 Ok(client) => client.first_run_projection().await,
-                Err(_) => CompanyFirstRunProjection {
-                    schema: COMPANY_FIRST_RUN_SCHEMA.to_owned(),
-                    company_id: None,
-                    company_name: None,
-                    principal_active: false,
-                    model_ready: false,
-                    proof_run_id: None,
-                    receipt_id: None,
-                    issue_code: active_startup_issue(startup_issue_code(), &startup_api_base())
-                        .await
-                        .or_else(|| Some("company_required".into())),
-                },
+                Err(_) => {
+                    // No company selected yet is the ordinary first run. Any
+                    // other binding failure (a missing bearer or verifying
+                    // key, a file in the wrong credentials home, a bad mode)
+                    // is named, instead of asking for a sign-in that cannot
+                    // fix it.
+                    let binding_error = CompanyOsBinding::from_environment()
+                        .err()
+                        .filter(|error| error != "HSM_COMPANY_ID is not configured");
+                    let startup = active_startup_issue(startup_issue_code(), &startup_api_base())
+                        .await;
+                    let issue_code = startup.or_else(|| {
+                        Some(
+                            binding_error
+                                .as_deref()
+                                .map_or("company_required", first_run_issue_code)
+                                .to_owned(),
+                        )
+                    });
+                    CompanyFirstRunProjection {
+                        schema: COMPANY_FIRST_RUN_SCHEMA.to_owned(),
+                        company_id: None,
+                        company_name: None,
+                        principal_active: false,
+                        model_ready: false,
+                        proof_run_id: None,
+                        receipt_id: None,
+                        issue_code,
+                        issue_detail: binding_error.as_deref().map(first_run_issue_detail),
+                    }
+                }
             };
             return RpcReply::value(&projection);
         }
@@ -4682,6 +4733,22 @@ impl RpcService for CompanySurfacesRpc {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn credential_failures_are_named_instead_of_reported_as_an_unresponsive_service() {
+        let cases = [
+            ("This device is not enrolled with Company OS: sign in from the Company OS workspace on this computer", "device_not_enrolled"),
+            ("Company OS API bearer is missing from /home/a/.hsmii/company-os-api.bearer (mode 600 required)", "credentials_missing"),
+            ("Company OS run capability verifying key is missing from /x (mode 600 required), but one exists at /y. Company OS was started with a different credentials home", "credentials_missing"),
+            ("Company OS rejected the principal authorization", "principal_expired"),
+            ("This device is no longer authorized for the selected company (HTTP 403: device_not_authorized)", "access_refused"),
+            ("Company OS authorization check failed: error sending request", "api_unavailable"),
+        ];
+        for (error, code) in cases {
+            assert_eq!(first_run_issue_code(error), code, "{error}");
+        }
+        assert!(first_run_issue_detail("a\nb").eq("a"));
+    }
+
     use super::*;
 
     #[test]
@@ -4820,6 +4887,7 @@ mod tests {
             proof_run_id: None,
             receipt_id: None,
             issue_code: None,
+            issue_detail: None,
         };
         apply_setup_readiness(
             &mut projection,
@@ -4854,6 +4922,7 @@ mod tests {
             proof_run_id: None,
             receipt_id: None,
             issue_code: None,
+            issue_detail: None,
         };
         apply_setup_readiness(
             &mut projection,

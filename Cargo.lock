@@ -1611,6 +1611,7 @@ dependencies = [
  "tracing-subscriber",
  "windows-sys 0.61.2",
  "zeron-engine",
+ "zeron-harness",
  "zeron-mcp",
  "zeron-rpc",
  "zeron-ui",

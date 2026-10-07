@@ -485,6 +485,11 @@ pub struct CompanyFirstRunProjection {
     pub receipt_id: Option<String>,
     /// Stable recovery category; raw HTTP bodies and secrets are excluded.
     pub issue_code: Option<String>,
+    /// The specific reason behind `issue_code` (which credential file is
+    /// missing and where, what the server refused), for the recovery card.
+    /// Never carries a credential.
+    #[serde(default)]
+    pub issue_detail: Option<String>,
 }
 
 /// Bounded read-only repository work, independent of Company OS task imports.

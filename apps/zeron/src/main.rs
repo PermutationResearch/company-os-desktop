@@ -818,7 +818,19 @@ fn installer_command(
         .arg(install_dir)
         .arg("--telemetry")
         .arg(telemetry.as_flag());
+    apply_company_os_auth_home(&mut command);
     command
+}
+
+/// The launcher and the installer write the Company OS credential files
+/// (API bearer, run-capability keys, tenant binding) where this desktop reads
+/// them: one credentials home, exported explicitly. Without this the source
+/// launcher defaulted to `HSMII_HOME` (the code checkout) while the desktop
+/// read `~/.hsmii`, and the app could never connect.
+fn apply_company_os_auth_home(command: &mut std::process::Command) {
+    if let Some(auth_home) = zeron_harness::company_auth::company_os_auth_home() {
+        command.env("HSM_COMPANY_OS_AUTH_HOME", auth_home);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1025,6 +1037,7 @@ fn apply_company_os_launcher_environment(
     // runs even when its separate default native worker has no cloud key. Let
     // the API/UI boot in the documented degraded mode; the provider broker
     // still authenticates the selected model and remains the execution gate.
+    apply_company_os_auth_home(command);
     command
         .env("HSMII_HOME", root)
         .env("HSM_AGENTCHAT_STACK_LOG", log_path)

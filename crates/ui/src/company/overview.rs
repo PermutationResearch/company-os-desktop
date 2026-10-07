@@ -33,6 +33,28 @@ fn panel() -> gpui::Div {
     div().flex().flex_col().gap(px(12.0))
 }
 
+/// The Company OS console the recovery actions open. A deployment that moves
+/// the console (installer `COMPANY_OS_CONSOLE_PORT`, or a remote host) is
+/// followed instead of always opening the default local port.
+fn company_os_console_url(path: &str) -> String {
+    let base = ["HSM_COMPANY_CONSOLE_URL", "COMPANY_OS_CONSOLE_URL"]
+        .iter()
+        .find_map(|name| {
+            std::env::var(name)
+                .ok()
+                .map(|value| value.trim().trim_end_matches('/').to_owned())
+                .filter(|value| value.starts_with("http://") || value.starts_with("https://"))
+        })
+        .or_else(|| {
+            std::env::var("COMPANY_OS_CONSOLE_PORT")
+                .ok()
+                .and_then(|port| port.trim().parse::<u16>().ok())
+                .map(|port| format!("http://127.0.0.1:{port}"))
+        })
+        .unwrap_or_else(|| "http://127.0.0.1:3050".to_owned());
+    format!("{base}{path}")
+}
+
 fn relaunch_installed_desktop(cx: &mut Context<CompanyHomePage>) -> bool {
     let zeron_update::InstallKind::MacApp { bundle } = zeron_update::detect_install() else {
         return false;
@@ -814,7 +836,7 @@ impl CompanyHomePage {
     ) -> AnyElement {
         use recovery::RecoveryAction;
 
-        const WORKSPACE_START: &str = "http://127.0.0.1:3050/workspace/start";
+        let workspace_start = company_os_console_url("/workspace/start");
         const DOCKER_DESKTOP: &str = "https://www.docker.com/products/docker-desktop/";
         let theme = Theme::of(cx).clone();
         let stage = evidence.stage();
@@ -823,12 +845,7 @@ impl CompanyHomePage {
             .as_deref()
             .map(recovery::failure_from_issue_code)
             .map(recovery::FirstRunFailure::card);
-        let startup_repair = matches!(
-            evidence.issue_code.as_deref(),
-            Some(
-                "docker_missing" | "installer_failed" | "api_unavailable" | "database_unavailable"
-            )
-        );
+        let issue_detail = evidence.issue_detail.clone();
         let step_rows = ["Company", "Identity", "Model", "Proof task", "Receipt"]
             .into_iter()
             .enumerate()
@@ -889,6 +906,8 @@ impl CompanyHomePage {
             .copied()
             .enumerate()
             .map(|(index, action)| {
+                let click_url = workspace_start.clone();
+                let key_url = workspace_start.clone();
                 div()
                     .id(("first-run-recovery-action", index))
                     .role(gpui::Role::Button)
@@ -902,11 +921,6 @@ impl CompanyHomePage {
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.element_hover))
                     .on_click(cx.listener(move |this, _, _, cx| match action {
-                        RecoveryAction::Retry if startup_repair => {
-                            if !relaunch_installed_desktop(cx) {
-                                this.load(cx);
-                            }
-                        }
                         RecoveryAction::RestartRuntime => {
                             if !relaunch_installed_desktop(cx) {
                                 this.load(cx);
@@ -919,19 +933,14 @@ impl CompanyHomePage {
                         | RecoveryAction::ContinueWaiting => this.load(cx),
                         RecoveryAction::OpenDocker => cx.open_url(DOCKER_DESKTOP),
                         RecoveryAction::SignInAgain | RecoveryAction::RequestAccess => {
-                            cx.open_url(WORKSPACE_START)
+                            cx.open_url(&click_url)
                         }
-                        _ => cx.open_url(WORKSPACE_START),
+                        _ => cx.open_url(&click_url),
                     }))
                     .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
                         if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
                             cx.stop_propagation();
                             match action {
-                                RecoveryAction::Retry if startup_repair => {
-                                    if !relaunch_installed_desktop(cx) {
-                                        this.load(cx);
-                                    }
-                                }
                                 RecoveryAction::RestartRuntime => {
                                     if !relaunch_installed_desktop(cx) {
                                         this.load(cx);
@@ -944,9 +953,9 @@ impl CompanyHomePage {
                                 | RecoveryAction::ContinueWaiting => this.load(cx),
                                 RecoveryAction::OpenDocker => cx.open_url(DOCKER_DESKTOP),
                                 RecoveryAction::SignInAgain | RecoveryAction::RequestAccess => {
-                                    cx.open_url(WORKSPACE_START)
+                                    cx.open_url(&key_url)
                                 }
-                                _ => cx.open_url(WORKSPACE_START),
+                                _ => cx.open_url(&key_url),
                             }
                         }
                     }))
@@ -978,18 +987,27 @@ impl CompanyHomePage {
                         div().rounded(px(12.0)).bg(theme.surface_card).p(px(18.0)).flex().flex_col().gap(px(7.0))
                             .child(div().text_size(px(15.0)).font_weight(gpui::FontWeight::SEMIBOLD).child(card.title))
                             .child(div().text_size(px(13.0)).line_height(px(20.0)).text_color(theme.text_muted).child(card.message))
+                            .when_some(issue_detail, |element, detail| element.child(
+                                div().text_size(px(12.0)).line_height(px(18.0)).text_color(theme.text_muted).child(SharedString::from(detail))
+                            ))
                     ))
                     .child(div().flex().flex_wrap().gap(px(10.0)).children(action_buttons))
                     .child(
                         div().id("first-run-open-guided-setup").role(gpui::Role::Button).aria_label("Open guided setup").tab_index(0)
                             .px(px(16.0)).py(px(11.0)).rounded(px(8.0)).bg(theme.solid).text_color(theme.on_solid).cursor_pointer()
-                            .on_click(cx.listener(|_, _, _, cx| cx.open_url(WORKSPACE_START)))
-                            .on_key_down(cx.listener(|_, event: &gpui::KeyDownEvent, _, cx| {
-                                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
-                                    cx.stop_propagation();
-                                    cx.open_url(WORKSPACE_START);
-                                }
-                            }))
+                            .on_click({
+                                let url = company_os_console_url("/workspace/start");
+                                cx.listener(move |_, _, _, cx| cx.open_url(&url))
+                            })
+                            .on_key_down({
+                                let url = company_os_console_url("/workspace/start");
+                                cx.listener(move |_, event: &gpui::KeyDownEvent, _, cx| {
+                                    if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                                        cx.stop_propagation();
+                                        cx.open_url(&url);
+                                    }
+                                })
+                            })
                             .child("Open guided setup")
                     ),
             )

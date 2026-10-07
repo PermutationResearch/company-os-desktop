@@ -7,7 +7,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use company_os_run_capability::{
     SignedGrant as SignedRunCapabilityGrant, VerificationTime, decode_base64_key_material,
@@ -17,8 +18,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-#[cfg(target_os = "macos")]
-mod device_refresh;
+#[cfg(unix)]
+mod device;
 
 const DEFAULT_API_BASE: &str = "http://127.0.0.1:3847";
 const TASK_SCOPE: &str = "company_os:tasks";
@@ -32,6 +33,13 @@ const HOST_MODEL_BINDING_SOURCE: &str = "zeron_selected";
 const LOCAL_API_STARTUP_ATTEMPTS: usize = 241;
 const LOCAL_API_STARTUP_RETRY_DELAY: Duration = Duration::from_millis(250);
 const TURN_RECEIPT_SUMMARY_MAX_BYTES: usize = 16 * 1024;
+/// The server issues desktop agent principals for 60 minutes; reuse one well
+/// inside that and re-exchange after.
+const DESKTOP_AGENT_REUSE: Duration = Duration::from_secs(40 * 60);
+
+/// Desktop agent principals by (API base, company), held in this process only.
+static DESKTOP_AGENTS: LazyLock<Mutex<HashMap<(String, String), (String, Instant)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn admitted_zeron_provider(provider: &str) -> bool {
     matches!(
@@ -314,14 +322,26 @@ fn verify_signed_run_capability_grant(
 }
 
 /// The local material used to perform the one host-side validation request.
-/// This type is deliberately not serializable and is never passed to ACP.
-#[derive(Debug, Clone)]
+/// This type is deliberately not serializable and is never passed to ACP; its
+/// `Debug` output redacts every credential.
+#[derive(Clone)]
 pub struct CompanyOsBinding {
     pub api_base: String,
     pub company_id: String,
     pub principal_token: String,
     pub api_bearer_token: String,
     pub(crate) run_capability_verifying_key: Vec<u8>,
+}
+
+impl std::fmt::Debug for CompanyOsBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompanyOsBinding")
+            .field("api_base", &self.api_base)
+            .field("company_id", &self.company_id)
+            .field("principal_token", &"<redacted>")
+            .field("api_bearer_token", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -492,9 +512,9 @@ impl CompanyOsBinding {
         match self.verify().await {
             Ok(_) => Ok(self),
             Err(error) if error == "Company OS rejected the principal authorization" => {
-                #[cfg(target_os = "macos")]
+                #[cfg(unix)]
                 {
-                    match device_refresh::renew(&self).await {
+                    match device::renew(&self).await {
                         Ok(refreshed) => Ok(refreshed),
                         Err(error)
                             if error == "The selected Company OS binding changed during renewal" =>
@@ -513,10 +533,54 @@ impl CompanyOsBinding {
                         Err(error) => Err(error),
                     }
                 }
-                #[cfg(not(target_os = "macos"))]
-                { Err(error) }
+                #[cfg(not(unix))]
+                {
+                    Err(format!(
+                        "{error}. Access renewal is not available on this platform yet; sign in again from Company OS"
+                    ))
+                }
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// The binding governed runs are admitted and receipted under: this
+    /// company's desktop agent principal from `desktop-agent-exchange`.
+    /// Company OS refuses run admission with a person's principal; the person's
+    /// binding stays for the human UI. The agent principal is never written to
+    /// disk.
+    pub async fn for_governed_runs(&self) -> Result<Self, String> {
+        let key = (self.api_base.clone(), self.company_id.clone());
+        let cached = DESKTOP_AGENTS
+            .lock()
+            .map_err(|_| "Company OS desktop agent cache is unavailable".to_owned())?
+            .get(&key)
+            .filter(|(_, issued)| issued.elapsed() < DESKTOP_AGENT_REUSE)
+            .map(|(token, _)| token.clone());
+        if let Some(token) = cached {
+            let agent = Self {
+                principal_token: token,
+                ..self.clone()
+            };
+            if agent.verify().await.is_ok() {
+                return Ok(agent);
+            }
+        }
+        #[cfg(unix)]
+        {
+            let token = device::exchange_desktop_agent(self).await?;
+            DESKTOP_AGENTS
+                .lock()
+                .map_err(|_| "Company OS desktop agent cache is unavailable".to_owned())?
+                .insert(key, (token.clone(), Instant::now()));
+            Ok(Self {
+                principal_token: token,
+                ..self.clone()
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Err("Governed runs need this device enrolled with Company OS, which this platform does not support yet".to_owned())
         }
     }
 
@@ -564,7 +628,7 @@ impl CompanyOsBinding {
         let api_bearer_token = env_value("HSM_COMPANY_API_BEARER_TOKEN")
             .or_else(|| env_value("HSM_COMPANY_API_BEARER"))
             .or_else(read_bearer_file)
-            .ok_or_else(|| "Company OS API bearer is not configured".to_owned())?;
+            .ok_or_else(|| missing_auth_file_error("company-os-api.bearer", "API bearer"))?;
         let api_base = env_value("HSM_COMPANY_API_BASE")
             .or_else(|| env_value("HSM_CONSOLE_URL"))
             .unwrap_or_else(|| DEFAULT_API_BASE.to_owned());
@@ -1392,14 +1456,7 @@ fn resolved_binding_file() -> Result<(Option<PathBuf>, bool), String> {
 }
 
 fn active_company_binding_file() -> Result<Option<PathBuf>, String> {
-    let auth_home = env_value("HSM_COMPANY_OS_AUTH_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .map(|home| home.join(".hsmii"))
-        });
-    auth_home
+    company_os_auth_home()
         .as_deref()
         .map(active_company_binding_file_in)
         .transpose()
@@ -1460,34 +1517,51 @@ fn active_company_binding_file_in(auth_home: &Path) -> Result<Option<PathBuf>, S
     Ok(Some(binding_path))
 }
 
-fn bearer_file_path(
-    explicit_file: Option<&Path>,
-    auth_home: Option<&Path>,
-    hsmii_home: Option<&Path>,
-    home: Option<&Path>,
-) -> Option<PathBuf> {
+/// The one directory every Company OS credential file lives in:
+/// `HSM_COMPANY_OS_AUTH_HOME`, otherwise `~/.hsmii`. The desktop exports it to
+/// the launcher and installer it starts, so the host writes the files where
+/// the desktop reads them. `HSMII_HOME` is a code root, never an auth home.
+pub fn company_os_auth_home() -> Option<PathBuf> {
+    env_value("HSM_COMPANY_OS_AUTH_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".hsmii")))
+}
+
+fn bearer_file_path(explicit_file: Option<&Path>, auth_home: Option<&Path>) -> Option<PathBuf> {
     explicit_file
         .map(Path::to_path_buf)
         .or_else(|| auth_home.map(|root| root.join("company-os-api.bearer")))
-        // HSMII_HOME is also used by the headed desktop as a code/resource
-        // root. Keep the stable private auth home ahead of it so that the
-        // desktop does not silently select a second transport bearer.
-        .or_else(|| home.map(|root| root.join(".hsmii/company-os-api.bearer")))
-        .or_else(|| hsmii_home.map(|root| root.join("company-os-api.bearer")))
 }
 
 fn read_bearer_file() -> Option<String> {
     let explicit_file = env_value("HSM_COMPANY_API_BEARER_FILE").map(PathBuf::from);
-    let auth_home = env_value("HSM_COMPANY_OS_AUTH_HOME").map(PathBuf::from);
-    let hsmii_home = env_value("HSMII_HOME").map(PathBuf::from);
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let path = bearer_file_path(
-        explicit_file.as_deref(),
-        auth_home.as_deref(),
-        hsmii_home.as_deref(),
-        home.as_deref(),
-    )?;
+    let path = bearer_file_path(explicit_file.as_deref(), company_os_auth_home().as_deref())?;
     read_private_value(&path)
+}
+
+/// Name the missing credential file, and say so when a stack started outside
+/// the desktop left it under the code root instead of the auth home.
+fn missing_auth_file_error(file: &str, what: &str) -> String {
+    let Some(auth_home) = company_os_auth_home() else {
+        return format!("Company OS {what} is not configured: HOME is not set");
+    };
+    let expected = auth_home.join(file);
+    let stray = env_value("HSMII_HOME")
+        .map(|root| PathBuf::from(root).join(file))
+        .filter(|path| path != &expected && path.exists());
+    match stray {
+        Some(stray) => format!(
+            "Company OS {what} is missing from {} (mode 600 required), but one exists at {}. \
+             Company OS was started with a different credentials home: restart it from the \
+             desktop, or set HSM_COMPANY_OS_AUTH_HOME to the same directory for both",
+            expected.display(),
+            stray.display()
+        ),
+        None => format!(
+            "Company OS {what} is missing from {} (mode 600 required)",
+            expected.display()
+        ),
+    }
 }
 
 fn read_run_capability_verifying_key() -> Result<Vec<u8>, String> {
@@ -1497,20 +1571,16 @@ fn read_run_capability_verifying_key() -> Result<Vec<u8>, String> {
         let path = env_value("HSM_RUN_CAPABILITY_VERIFYING_KEY_FILE")
             .map(PathBuf::from)
             .or_else(|| {
-                env_value("HSM_COMPANY_OS_AUTH_HOME")
-                    .map(PathBuf::from)
-                    .map(|root| root.join("company-os-run-capability-signing.pub"))
-            })
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .map(|home| home.join(".hsmii/company-os-run-capability-signing.pub"))
+                company_os_auth_home().map(|root| root.join("company-os-run-capability-signing.pub"))
             })
             .ok_or_else(|| {
                 "Company OS run capability verifying key is not configured".to_owned()
             })?;
         read_private_value(&path).ok_or_else(|| {
-            "Company OS run capability verifying key file is missing or not mode 600".to_owned()
+            missing_auth_file_error(
+                "company-os-run-capability-signing.pub",
+                "run capability verifying key",
+            )
         })?
     };
     let key = decode_base64_key_material(&value, "run capability verifying key")?;
@@ -1810,17 +1880,29 @@ mod tests {
     }
 
     #[test]
-    fn bearer_resolution_keeps_repository_root_from_shadowing_user_private_auth_home() {
-        let home = tempfile::tempdir().unwrap();
-        let repository_root = tempfile::tempdir().unwrap();
-
-        let resolved =
-            bearer_file_path(None, None, Some(repository_root.path()), Some(home.path()));
+    fn bearer_resolution_reads_only_the_auth_home() {
+        let auth_home = tempfile::tempdir().unwrap();
+        let explicit = auth_home.path().join("explicit.bearer");
 
         assert_eq!(
-            resolved,
-            Some(home.path().join(".hsmii/company-os-api.bearer"))
+            bearer_file_path(None, Some(auth_home.path())),
+            Some(auth_home.path().join("company-os-api.bearer"))
         );
+        assert_eq!(
+            bearer_file_path(Some(&explicit), Some(auth_home.path())),
+            Some(explicit)
+        );
+        assert_eq!(bearer_file_path(None, None), None);
+    }
+
+    #[test]
+    fn binding_debug_output_redacts_credentials() {
+        let rendered = format!("{:?}", binding("http://127.0.0.1:1".into()));
+        assert!(
+            !rendered.contains("principal-secret") && !rendered.contains(TEST_API_BEARER),
+            "{rendered}"
+        );
+        assert!(rendered.contains("<redacted>"), "{rendered}");
     }
 
     #[test]

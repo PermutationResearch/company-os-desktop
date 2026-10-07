@@ -116,20 +116,51 @@ servers, and any future harness remain unavailable in the customer desktop
 until a governed broker adapter exists. Lower-level direct constructors may be
 used by isolated crate tests, but are not registered or selectable by the app.
 
-Required host configuration:
+## Connecting to a company
+
+What the desktop needs, all in one credentials home: `HSM_COMPANY_OS_AUTH_HOME`,
+otherwise `~/.hsmii`. `HSMII_HOME` is the Company OS code root and is never
+read for credentials. The desktop exports this home to the launcher and the
+installer it starts, so they write the files where it reads them.
+
+| File (mode 600) | Written by | Used for |
+|---|---|---|
+| `company-os-api.bearer` | `scripts/company-os-local-auth.sh` | transport bearer |
+| `company-os-run-capability-signing.pub` | same | verifying signed run grants |
+| `company-os-active-company.env` + `company-os-tenants/<id>.env` | console sign-in | selected company and the person's principal |
+| `company-os-device-identity.json` (non-macOS) or the Keychain item `com.hsmii.company-os.device-identity` | console device enrolment | signing device exchanges |
+
+- **Two principals.** The person's principal serves the human UI and is
+  renewed with the device key (`principal-exchange`; macOS and Linux). Governed
+  runs are admitted, receipted and settled under a desktop agent principal from
+  `desktop-agent-exchange`. Company OS refuses run admission with a person's
+  principal. That exchange needs an enrolled device of a company owner or
+  administrator. The agent principal is held in memory only.
+- **Failure messages.** A missing or misplaced file, an unenrolled device, a
+  rejected or expired principal and a revoked device each have their own
+  recovery card naming the cause. They are never reported as "Company OS is
+  not responding". "Try again" re-checks; only "Restart Company OS" restarts
+  anything.
+- **Console address.** The console that recovery actions open comes from
+  `HSM_COMPANY_CONSOLE_URL` or `COMPANY_OS_CONSOLE_URL`, then
+  `COMPANY_OS_CONSOLE_PORT`, then `http://127.0.0.1:3050`.
+- **Known gap.** The packaged Docker install does not yet write the bearer or
+  verifying key to the credentials home, and configures no run-capability
+  signing key. Device enrolment outside macOS is development-only. Treat the
+  packaged path as unable to connect until that is fixed and proven.
+
+Provider handoff configuration for standalone ACP use:
 
 ```text
-HSMII_HOME=/path/to/hyper-stigmergic-morphogenesisII
 HSM_ACP_PROVIDER_BASE_URL=http://127.0.0.1:8080/v1
 HSM_ACP_MODEL=<provider-model>
 HSM_ACP_API_KEY_ENV=<name-of-provider-key-env>   # optional
-HSM_ACP_VERIFIED_COMPANY_ID=<verified-company-id>
-HSM_ACP_VERIFIED_PRINCIPAL=<verified-principal>
-HSM_ACP_VERIFIED_SCOPES=company_os:tasks
 ```
 
-The `HSM_ACP_VERIFIED_*` values are ephemeral authenticated-host handoff
-values. They are intentionally excluded from launchd/systemd persistence.
+The desktop sets the `HSM_ACP_VERIFIED_*` values itself, from the verified
+company, principal and scope, for the processes it starts. They are ephemeral
+authenticated-host handoff values, intentionally excluded from launchd/systemd
+persistence.
 
 Company OS ACP extensions use `company_os.viewport_event.v1` and map to the
 existing native transcript/diff components:

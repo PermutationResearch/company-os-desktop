@@ -44,6 +44,9 @@ pub(crate) struct FirstRunEvidence {
     pub receipt_id: Option<String>,
     #[serde(default)]
     pub issue_code: Option<String>,
+    /// The specific reason behind `issue_code`, shown under the recovery card.
+    #[serde(default)]
+    pub issue_detail: Option<String>,
 }
 
 impl FirstRunEvidence {

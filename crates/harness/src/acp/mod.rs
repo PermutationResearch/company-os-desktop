@@ -2545,7 +2545,13 @@ impl AcpHarness {
         let provider = crate::runtime_policy::broker_provider_name(provider)
             .ok_or_else(|| HarnessError::Protocol("unsupported governed provider".into()))?;
         let broker_executable = self.launch_program()?;
-        let binding = CompanyOsBinding::from_environment().map_err(HarnessError::Protocol)?;
+        // Runs are admitted, receipted and settled under the desktop agent
+        // principal; Company OS refuses a person's principal at /agent-runs.
+        let binding = CompanyOsBinding::from_environment()
+            .map_err(HarnessError::Protocol)?
+            .for_governed_runs()
+            .await
+            .map_err(HarnessError::Protocol)?;
         let grant = binding
             .admit_provider_runtime_with_options(
                 provider,
