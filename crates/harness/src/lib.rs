@@ -259,6 +259,7 @@ pub trait Harness: Send + Sync {
 
 pub mod acp;
 pub(crate) mod adapter_install;
+pub(crate) mod admission_retry;
 pub mod archive_install;
 mod catalog;
 mod catalog_failure;

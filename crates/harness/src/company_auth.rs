@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::admission_retry::{ReadinessPolicy, error_chain, send_admission};
+
 #[cfg(target_os = "macos")]
 mod device_refresh;
 
@@ -611,7 +613,10 @@ impl CompanyOsBinding {
                         tokio::time::sleep(LOCAL_API_STARTUP_RETRY_DELAY).await;
                     }
                     Err(error) => {
-                        return Err(format!("Company OS authorization check failed: {error}"));
+                        return Err(format!(
+                            "Company OS authorization check failed: {}",
+                            error_chain(&error)
+                        ));
                     }
                 }
             }
@@ -674,7 +679,12 @@ impl CompanyOsBinding {
             .header("x-hsm-principal-token", &self.principal_token)
             .send()
             .await
-            .map_err(|error| format!("Company OS company-context check failed: {error}"))?;
+            .map_err(|error| {
+                format!(
+                    "Company OS company-context check failed: {}",
+                    error_chain(&error)
+                )
+            })?;
         if !response.status().is_success() {
             return Err(format!(
                 "Company OS company-context check returned HTTP {}",
@@ -717,7 +727,12 @@ impl CompanyOsBinding {
             .header("x-hsm-principal-token", &self.principal_token)
             .send()
             .await
-            .map_err(|error| format!("Company OS runtime policy check failed: {error}"))?;
+            .map_err(|error| {
+                format!(
+                    "Company OS runtime policy check failed: {}",
+                    error_chain(&error)
+                )
+            })?;
         if !response.status().is_success() {
             return Err(format!(
                 "Company OS runtime policy check returned HTTP {}",
@@ -778,7 +793,12 @@ impl CompanyOsBinding {
             .header("x-hsm-principal-token", &self.principal_token)
             .send()
             .await
-            .map_err(|error| format!("Company OS active model check failed: {error}"))?;
+            .map_err(|error| {
+                format!(
+                    "Company OS active model check failed: {}",
+                    error_chain(&error)
+                )
+            })?;
         if !response.status().is_success() {
             return Err(format!(
                 "Company OS active model check returned HTTP {}",
@@ -898,27 +918,35 @@ impl CompanyOsBinding {
             .timeout(Duration::from_secs(8))
             .build()
             .map_err(|error| format!("Company OS run client unavailable: {error}"))?;
-        let response = client
-            .post(url)
-            .bearer_auth(&self.api_bearer_token)
-            .header("x-hsm-principal-token", &self.principal_token)
-            .header("x-hsm-principal-company-id", &self.company_id)
-            .json(&provider_run_admission_body(
-                &external_run_id,
-                &provider,
-                &host_model_binding,
-                &authorization,
-                policy_version.as_deref(),
-                &workspace_root,
-                task_id.as_deref(),
-                request_allow_subagents,
-                std::env::var("COMPANY_OS_DESKTOP_COMPUTER_CONTROL")
-                    .ok()
-                    .as_deref(),
-            ))
-            .send()
-            .await
-            .map_err(|error| format!("Company OS run admission failed: {error}"))?;
+        let admission_body = provider_run_admission_body(
+            &external_run_id,
+            &provider,
+            &host_model_binding,
+            &authorization,
+            policy_version.as_deref(),
+            &workspace_root,
+            task_id.as_deref(),
+            request_allow_subagents,
+            std::env::var("COMPANY_OS_DESKTOP_COMPUTER_CONTROL")
+                .ok()
+                .as_deref(),
+        );
+        // Every attempt resends this exact body, so the server sees one
+        // external_run_id and returns the run it already admitted rather than
+        // creating another. That makes it safe to retry after the 8 s timeout
+        // or a dropped connection, when the first attempt may have landed.
+        let readiness = ReadinessPolicy::for_api_base(&self.api_base);
+        let response = send_admission(&client, &readiness, || {
+            client
+                .post(&url)
+                .bearer_auth(&self.api_bearer_token)
+                .header("x-hsm-principal-token", &self.principal_token)
+                .header("x-hsm-principal-company-id", &self.company_id)
+                .json(&admission_body)
+                .send()
+        })
+        .await
+        .map_err(|error| format!("Company OS run admission failed: {error}"))?;
         let status = response.status();
         if !status.is_success() {
             let detail = response
@@ -1020,7 +1048,12 @@ impl CompanyOsBinding {
             .json(&intent)
             .send()
             .await
-            .map_err(|error| format!("Company OS native action authorization failed: {error}"))?;
+            .map_err(|error| {
+                format!(
+                    "Company OS native action authorization failed: {}",
+                    error_chain(&error)
+                )
+            })?;
         if !response.status().is_success() {
             return Err(format!(
                 "Company OS native action authorization returned HTTP {}",
@@ -1085,7 +1118,12 @@ impl CompanyOsBinding {
             }))
             .send()
             .await
-            .map_err(|error| format!("Company OS native action settlement failed: {error}"))?;
+            .map_err(|error| {
+                format!(
+                    "Company OS native action settlement failed: {}",
+                    error_chain(&error)
+                )
+            })?;
         if !response.status().is_success() {
             return Err(format!(
                 "Company OS native action settlement returned HTTP {}",
@@ -1120,7 +1158,12 @@ impl CompanyOsBinding {
             .header("x-hsm-run-capability-signature", &grant.signature)
             .send()
             .await
-            .map_err(|error| format!("Company OS native action status failed: {error}"))?;
+            .map_err(|error| {
+                format!(
+                    "Company OS native action status failed: {}",
+                    error_chain(&error)
+                )
+            })?;
         if !response.status().is_success() {
             return Err(format!(
                 "Company OS native action status returned HTTP {}",
@@ -1260,7 +1303,12 @@ impl CompanyOsBinding {
             }))
             .send()
             .await
-            .map_err(|error| format!("Company OS runtime turn event failed: {error}"))?;
+            .map_err(|error| {
+                format!(
+                    "Company OS runtime turn event failed: {}",
+                    error_chain(&error)
+                )
+            })?;
         if !event_response.status().is_success() {
             return Err(format!(
                 "Company OS runtime turn event returned HTTP {}",
@@ -1291,7 +1339,12 @@ impl CompanyOsBinding {
             }))
             .send()
             .await
-            .map_err(|error| format!("Company OS runtime turn receipt failed: {error}"))?;
+            .map_err(|error| {
+                format!(
+                    "Company OS runtime turn receipt failed: {}",
+                    error_chain(&error)
+                )
+            })?;
         if !response.status().is_success() {
             return Err(format!(
                 "Company OS runtime turn receipt returned HTTP {}",
@@ -1344,7 +1397,12 @@ impl CompanyOsBinding {
             }))
             .send()
             .await
-            .map_err(|error| format!("Company OS runtime settlement failed: {error}"))?;
+            .map_err(|error| {
+                format!(
+                    "Company OS runtime settlement failed: {}",
+                    error_chain(&error)
+                )
+            })?;
         if !response.status().is_success() {
             return Err(format!(
                 "Company OS runtime settlement returned HTTP {}",
@@ -1583,6 +1641,9 @@ mod tests {
 
     const TEST_API_BEARER: &str = "api-secret-long-enough";
     const TEST_SIGNING_KEY: [u8; 32] = *b"0123456789abcdef0123456789abcdef";
+    /// `mock_company_os` status that reads the request and closes the
+    /// connection without answering, as a crashed or restarting server does.
+    const HANG_UP: u16 = 0;
 
     #[derive(Debug)]
     struct CapturedRequest {
@@ -1641,29 +1702,36 @@ mod tests {
                     .send(CapturedRequest { method, path, body })
                     .await
                     .unwrap();
-
-                let response = serde_json::to_vec(&response_body).unwrap();
-                let reason = match status {
-                    200 => "OK",
-                    201 => "Created",
-                    403 => "Forbidden",
-                    500 => "Internal Server Error",
-                    _ => "Response",
-                };
-                stream
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                            response.len()
-                        )
-                        .as_bytes(),
-                    )
-                    .await
-                    .unwrap();
-                stream.write_all(&response).await.unwrap();
+                respond(&mut stream, status, &response_body).await;
             }
         });
         (format!("http://{address}"), request_rx, task)
+    }
+
+    /// Write one JSON response, or close without answering for `HANG_UP`.
+    async fn respond(stream: &mut tokio::net::TcpStream, status: u16, body: &Value) {
+        if status == HANG_UP {
+            return;
+        }
+        let response = serde_json::to_vec(body).unwrap();
+        let reason = match status {
+            200 => "OK",
+            201 => "Created",
+            403 => "Forbidden",
+            500 => "Internal Server Error",
+            _ => "Response",
+        };
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    response.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        stream.write_all(&response).await.unwrap();
     }
 
     fn binding(api_base: String) -> CompanyOsBinding {
@@ -2215,6 +2283,72 @@ mod tests {
             "{error}"
         );
         server.await.unwrap();
+    }
+
+    /// A dropped admission connection used to surface as "Company OS run
+    /// admission failed: error sending request for url (...)". The admission
+    /// must instead wait for health and resend the identical body, so the
+    /// server deduplicates on external_run_id and the run proceeds.
+    #[tokio::test]
+    async fn dropped_run_admission_is_resent_with_the_same_external_run_id() {
+        let run_id = "00000000-0000-4000-8000-000000000002";
+        let run_capability_grant = signed_run_grant(
+            run_id,
+            "omp",
+            "openai-codex/gpt-5.5",
+            "/private/tmp",
+            Some("allow-v1"),
+        );
+        let (api_base, mut requests, server) = mock_company_os(vec![
+            (
+                200,
+                serde_json::json!({
+                    "company_id": "00000000-0000-4000-8000-000000000001",
+                    "principal": "owner",
+                    "role": "owner"
+                }),
+            ),
+            (
+                200,
+                serde_json::json!({
+                    "active_runtime_policy": {
+                        "version": "allow-v1",
+                        "policy": { "provider_runtimes": { "omp": { "decision": "allow" } } }
+                    }
+                }),
+            ),
+            (HANG_UP, Value::Null),
+            (200, serde_json::json!({ "probe_ok": true })),
+            (
+                200,
+                serde_json::json!({
+                    "run": { "id": run_id },
+                    "run_capability_grant": run_capability_grant,
+                }),
+            ),
+        ])
+        .await;
+
+        let grant = binding(api_base)
+            .admit_provider_runtime_with_model("omp", Some("openai-codex/gpt-5.5"), "/private/tmp")
+            .await
+            .expect("a dropped admission must be retried, not surfaced");
+        server.await.unwrap();
+
+        assert_eq!(grant.run_id, run_id);
+        let captured: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok()).collect();
+        let paths: Vec<_> = captured
+            .iter()
+            .map(|request| request.path.as_str())
+            .collect();
+        assert!(paths[2].ends_with("/agent-runs"), "{paths:?}");
+        assert_eq!(paths[3], "/api/company/health", "{paths:?}");
+        assert!(paths[4].ends_with("/agent-runs"), "{paths:?}");
+        assert_eq!(
+            captured[2].body["external_run_id"], captured[4].body["external_run_id"],
+            "a retry must reuse the external_run_id the server deduplicates on"
+        );
+        assert!(captured[2].body["external_run_id"].is_string());
     }
 
     #[tokio::test]
