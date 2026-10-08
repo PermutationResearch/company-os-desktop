@@ -182,10 +182,12 @@ struct CompanyExtensionsClient {
 
 impl CompanyExtensionsClient {
     fn new(config: CompanyExtensionsConfig) -> Self {
+        // Credentials ride every request; never carry them to a redirect.
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(15))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("Company OS extensions HTTP client");
         Self { config, http }
     }
 
@@ -573,18 +575,23 @@ impl std::fmt::Display for CompanyExtensionsError {
 /// the safe viewport projection.
 pub struct CompanyExtensionsRpc {
     client: Result<CompanyExtensionsClient, String>,
+    /// The live binding's host must prove its identity before each request
+    /// carries credentials (`zeron_harness::company_auth::ensure_host_identity`).
+    verify_host: bool,
 }
 
 impl CompanyExtensionsRpc {
     pub fn new(config: CompanyExtensionsConfig) -> Self {
         Self {
             client: Ok(CompanyExtensionsClient::new(config)),
+            verify_host: false,
         }
     }
 
     pub fn from_env() -> Self {
         Self {
             client: CompanyExtensionsConfig::from_env().map(CompanyExtensionsClient::new),
+            verify_host: true,
         }
     }
 
@@ -618,6 +625,19 @@ impl RpcService for CompanyExtensionsRpc {
             .client
             .as_ref()
             .map_err(|error| RpcError::Failed(error.clone()))?;
+        if self.verify_host {
+            let binding = CompanyOsBinding::from_environment().map_err(|error| {
+                RpcError::Failed(format!(
+                    "Company OS host identity cannot be checked ({error}); no credentials were sent"
+                ))
+            })?;
+            zeron_harness::company_auth::ensure_host_identity(
+                &client.config.api_base,
+                binding.host_identity_key(),
+            )
+            .await
+            .map_err(RpcError::Failed)?;
+        }
         let projection = match method {
             methods::LIST_COMPANY_EXTENSIONS => {
                 let catalog = client

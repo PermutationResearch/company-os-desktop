@@ -11298,10 +11298,16 @@ mod tests {
             "command_digest": command_digest,
         });
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = vec![0_u8; 16 * 1024];
-            let read = socket.read(&mut request).await.unwrap();
-            let request = String::from_utf8_lossy(&request[..read]);
+            let (mut socket, request) = loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = vec![0_u8; 16 * 1024];
+                let read = socket.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                match crate::company_auth::host::test_support::reply(&request) {
+                    Some(reply) => socket.write_all(&reply).await.unwrap(),
+                    None => break (socket, request),
+                }
+            };
             assert!(request.starts_with("GET "));
             assert!(request.contains(&format!("/capability-actions/{action_id}/status")));
             let body = status_body.to_string();
@@ -11322,7 +11328,7 @@ mod tests {
                 company_id: "00000000-0000-4000-8000-000000000001".into(),
                 principal_token: "principal-secret".into(),
                 api_bearer_token: "api-secret".into(),
-                run_capability_verifying_key: vec![0; 32],
+                run_capability_verifying_key: crate::company_auth::host::test_support::trusted_host_key(),
             },
             grant: CompanyOsRuntimeGrant {
                 company_id: "00000000-0000-4000-8000-000000000001".into(),

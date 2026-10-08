@@ -141,6 +141,16 @@ installer it starts, so they write the files where it reads them.
   recovery card naming the cause. They are never reported as "Company OS is
   not responding". "Try again" re-checks; only "Restart Company OS" restarts
   anything.
+- **Host identity.** No credential (bearer, principal, device proof) leaves
+  the desktop until the API base passes two checks. It must be HTTPS, or HTTP
+  to a loopback address. And it must sign a fresh nonce at
+  `GET /api/company/host-proof` with the run-capability key whose verifying
+  half the desktop holds (`company_os_run_capability::host_proof`). A
+  verified host is remembered for 60 seconds. Credentialed clients never
+  follow redirects. A Company OS server without the route fails the check
+  ("did not prove its identity", HTTP 404), so it needs a server that
+  carries it. The proof shows the host holds the key; it does not protect
+  cleartext from an active relay, which is why remote bases must be HTTPS.
 - **Console address.** The console that recovery actions open comes from
   `HSM_COMPANY_CONSOLE_URL` or `COMPANY_OS_CONSOLE_URL`, then
   `COMPANY_OS_CONSOLE_PORT`, then `http://127.0.0.1:3050`.

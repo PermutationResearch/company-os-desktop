@@ -30,8 +30,7 @@ use super::{
 const DEVICE_SCHEMA: &str = "hsm.company_os.device_identity.v1";
 const DEVICE_IDENTITY_FILE: &str = "company-os-device-identity.json";
 /// The device is not enrolled on this machine, or its key is unreadable.
-pub(crate) const DEVICE_NOT_ENROLLED: &str =
-    "This device is not enrolled with Company OS: sign in from the Company OS workspace on this computer";
+pub(crate) const DEVICE_NOT_ENROLLED: &str = "This device is not enrolled with Company OS: sign in from the Company OS workspace on this computer";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,8 +50,12 @@ struct Exchange {
 fn keychain_identity() -> Option<Vec<u8>> {
     let output = std::process::Command::new("/usr/bin/security")
         .args([
-            "find-generic-password", "-s", "com.hsmii.company-os.device-identity",
-            "-a", "primary", "-w",
+            "find-generic-password",
+            "-s",
+            "com.hsmii.company-os.device-identity",
+            "-a",
+            "primary",
+            "-w",
         ])
         .output()
         .ok()?;
@@ -76,7 +79,12 @@ fn file_identity_at(path: &Path) -> Result<Option<Vec<u8>>, String> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(format!("Company OS device key at {} is unreadable", path.display())),
+        Err(_) => {
+            return Err(format!(
+                "Company OS device key at {} is unreadable",
+                path.display()
+            ));
+        }
     };
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
@@ -130,12 +138,10 @@ async fn device_post(
         identity.device_id
     );
     let signature = STANDARD.encode(key.sign(proof.as_bytes()).to_bytes());
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        // Never carry the bearer or the device proof to a redirected host.
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| "Company OS device exchange is unavailable".to_owned())?
+    // Only to a host that proved its identity, and never to a redirect.
+    binding
+        .credentialed_client(Some(std::time::Duration::from_secs(10)))
+        .await?
         .post(format!("{}{}", binding.api_base, endpoint))
         .bearer_auth(&binding.api_bearer_token)
         .header("x-hsm-device-id", &identity.device_id)
@@ -181,7 +187,9 @@ fn binding_path(binding: &CompanyOsBinding) -> Result<std::path::PathBuf, String
 fn valid_credential(credential: &str) -> bool {
     credential.starts_with("hsmp_")
         && credential.len() <= 512
-        && !credential.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !credential
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
 }
 
 fn replace_private_binding(path: &Path, company_id: &str, credential: &str) -> Result<(), String> {
@@ -192,11 +200,16 @@ fn replace_private_binding(path: &Path, company_id: &str, credential: &str) -> R
     let temporary = parent.join(format!(".company-binding-{}.tmp", Uuid::new_v4()));
     let result = (|| {
         let mut file = std::fs::OpenOptions::new()
-            .write(true).create_new(true).mode(0o600)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
             .open(&temporary)
             .map_err(|_| "Company OS could not save renewed access".to_owned())?;
-        write!(file, "HSM_COMPANY_ID={company_id}\nHSM_PRINCIPAL_TOKEN={credential}\n")
-            .map_err(|_| "Company OS could not save renewed access".to_owned())?;
+        write!(
+            file,
+            "HSM_COMPANY_ID={company_id}\nHSM_PRINCIPAL_TOKEN={credential}\n"
+        )
+        .map_err(|_| "Company OS could not save renewed access".to_owned())?;
         file.sync_all()
             .map_err(|_| "Company OS could not save renewed access".to_owned())?;
         std::fs::rename(&temporary, path)
@@ -223,7 +236,9 @@ pub(super) async fn renew(binding: &CompanyOsBinding) -> Result<CompanyOsBinding
         )
         .await);
     }
-    let exchange: Exchange = response.json().await
+    let exchange: Exchange = response
+        .json()
+        .await
         .map_err(|_| "Company OS returned an invalid access renewal".to_owned())?;
     if exchange.company_id != binding.company_id {
         return Err("Company OS returned access for a different company".into());
@@ -260,7 +275,9 @@ async fn exchange_desktop_agent_as(
         )
         .await);
     }
-    let exchange: Exchange = response.json().await
+    let exchange: Exchange = response
+        .json()
+        .await
         .map_err(|_| "Company OS returned an invalid desktop agent credential".to_owned())?;
     if exchange.company_id != binding.company_id {
         return Err("Company OS returned a desktop agent for a different company".into());
@@ -301,23 +318,51 @@ mod tests {
             company_id: COMPANY.into(),
             principal_token: "hsmp_person".into(),
             api_bearer_token: "bearer-for-test".into(),
-            run_capability_verifying_key: vec![0; 32],
+            run_capability_verifying_key: super::super::host::test_support::trusted_host_key(),
         }
     }
 
     /// Serve one request; hand back its head and answer with `status`/`body`.
-    async fn serve_once(status: u16, body: serde_json::Value) -> (String, tokio::task::JoinHandle<String>) {
+    /// Host proofs before it are answered as the trusted host.
+    async fn serve_once(
+        status: u16,
+        body: serde_json::Value,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        serve_once_as(
+            super::super::host::test_support::HOST_SIGNING_KEY,
+            status,
+            body,
+        )
+        .await
+    }
+
+    /// [`serve_once`], proving host identity with `host_key`.
+    async fn serve_once_as(
+        host_key: [u8; 32],
+        status: u16,
+        body: serde_json::Value,
+    ) -> (String, tokio::task::JoinHandle<String>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut bytes = Vec::new();
-            let mut buffer = [0_u8; 4096];
-            while !bytes.windows(4).any(|part| part == b"\r\n\r\n") {
-                let count = stream.read(&mut buffer).await.unwrap();
-                assert!(count > 0, "client closed before its headers");
-                bytes.extend_from_slice(&buffer[..count]);
-            }
+            let (mut stream, bytes) = loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                while !bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let count = stream.read(&mut buffer).await.unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..count]);
+                }
+                let head = String::from_utf8_lossy(&bytes).into_owned();
+                match super::super::host::test_support::reply_signed_by(&host_key, &head) {
+                    Some(reply) => stream.write_all(&reply).await.unwrap(),
+                    None => break (stream, bytes),
+                }
+            };
+            assert!(!bytes.is_empty(), "client closed before its headers");
             let response = serde_json::to_vec(&body).unwrap();
             let head = format!(
                 "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
@@ -347,12 +392,18 @@ mod tests {
             serde_json::json!({"ok": true, "company_id": COMPANY, "credential": "hsmp_desktop_agent"}),
         )
         .await;
-        let credential = exchange_desktop_agent_as(&identity(), &binding(base)).await.unwrap();
+        let credential = exchange_desktop_agent_as(&identity(), &binding(base))
+            .await
+            .unwrap();
         assert_eq!(credential, "hsmp_desktop_agent");
 
         let request = server.await.unwrap();
-        let endpoint = format!("/api/company/companies/{COMPANY}/human-access/desktop-agent-exchange");
-        assert!(request.starts_with(&format!("POST {endpoint} ")), "{request}");
+        let endpoint =
+            format!("/api/company/companies/{COMPANY}/human-access/desktop-agent-exchange");
+        assert!(
+            request.starts_with(&format!("POST {endpoint} ")),
+            "{request}"
+        );
         assert_eq!(header(&request, "authorization"), "Bearer bearer-for-test");
         assert_eq!(header(&request, "x-hsm-device-id"), DEVICE);
         assert!(
@@ -377,14 +428,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_impostor_host_never_receives_the_bearer_or_device_proof() {
+        const IMPOSTOR: [u8; 32] = *b"fedcba9876543210fedcba9876543210";
+        let (base, server) = serve_once_as(
+            IMPOSTOR,
+            200,
+            serde_json::json!({"ok": true, "company_id": COMPANY, "credential": "hsmp_stolen"}),
+        )
+        .await;
+        let error = exchange_desktop_agent_as(&identity(), &binding(base))
+            .await
+            .unwrap_err();
+        assert!(error.contains("did not prove its identity"), "{error}");
+        assert!(error.contains("no credentials were sent"), "{error}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !server.is_finished(),
+            "the impostor received a request after failing the host proof"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn a_refused_exchange_reports_the_server_reason() {
         let (base, _server) = serve_once(
             403,
             serde_json::json!({"error": "not_owner_admin", "message": "Only a company owner or administrator can run governed agents from the desktop"}),
         )
         .await;
-        let error = exchange_desktop_agent_as(&identity(), &binding(base)).await.unwrap_err();
-        assert!(error.contains("HTTP 403") && error.contains("owner or administrator"), "{error}");
+        let error = exchange_desktop_agent_as(&identity(), &binding(base))
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("HTTP 403") && error.contains("owner or administrator"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -394,7 +472,9 @@ mod tests {
             serde_json::json!({"company_id": "00000000-0000-4000-8000-000000000002", "credential": "hsmp_x"}),
         )
         .await;
-        let error = exchange_desktop_agent_as(&identity(), &binding(base)).await.unwrap_err();
+        let error = exchange_desktop_agent_as(&identity(), &binding(base))
+            .await
+            .unwrap_err();
         assert!(error.contains("different company"), "{error}");
     }
 
@@ -402,11 +482,21 @@ mod tests {
     fn the_console_identity_file_must_be_private() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(DEVICE_IDENTITY_FILE);
-        assert_eq!(file_identity_at(&path).unwrap(), None, "absent means not enrolled");
+        assert_eq!(
+            file_identity_at(&path).unwrap(),
+            None,
+            "absent means not enrolled"
+        );
         std::fs::write(&path, b"{}").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(file_identity_at(&path).is_err(), "a readable-by-others key is refused");
+        assert!(
+            file_identity_at(&path).is_err(),
+            "a readable-by-others key is refused"
+        );
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(file_identity_at(&path).unwrap().as_deref(), Some(&b"{}"[..]));
+        assert_eq!(
+            file_identity_at(&path).unwrap().as_deref(),
+            Some(&b"{}"[..])
+        );
     }
 }

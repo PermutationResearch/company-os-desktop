@@ -20,6 +20,8 @@ use uuid::Uuid;
 
 #[cfg(unix)]
 mod device;
+pub(crate) mod host;
+pub use host::ensure_host_identity;
 
 const DEFAULT_API_BASE: &str = "http://127.0.0.1:3847";
 const TASK_SCOPE: &str = "company_os:tasks";
@@ -649,10 +651,9 @@ impl CompanyOsBinding {
             "{}/api/company/companies/{}/work-packages/principal-session",
             self.api_base, self.company_id
         );
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|error| format!("Company OS authorization client unavailable: {error}"))?;
+        let client = self
+            .credentialed_client_at_startup(Some(Duration::from_secs(8)))
+            .await?;
         // The headed app starts the managed Company OS stack immediately
         // before the picker asks for its model catalog. A localhost connect
         // refusal in that narrow window means "still starting", not "log in".
@@ -728,10 +729,9 @@ impl CompanyOsBinding {
             "{}/api/company/companies/{}",
             self.api_base, self.company_id
         );
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|error| format!("Company OS company-context client unavailable: {error}"))?;
+        let client = self
+            .credentialed_client(Some(Duration::from_secs(8)))
+            .await?;
         let response = client
             .get(url)
             .bearer_auth(&self.api_bearer_token)
@@ -771,10 +771,9 @@ impl CompanyOsBinding {
             "{}/api/company/companies/{}/runtime-policy/active",
             self.api_base, self.company_id
         );
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|error| format!("Company OS policy client unavailable: {error}"))?;
+        let client = self
+            .credentialed_client(Some(Duration::from_secs(8)))
+            .await?;
         let response = client
             .get(url)
             .bearer_auth(&self.api_bearer_token)
@@ -832,10 +831,9 @@ impl CompanyOsBinding {
             "{}/api/company/companies/{}/models/active",
             self.api_base, self.company_id
         );
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|error| format!("Company OS model governance client unavailable: {error}"))?;
+        let client = self
+            .credentialed_client(Some(Duration::from_secs(8)))
+            .await?;
         let response = client
             .get(url)
             .bearer_auth(&self.api_bearer_token)
@@ -958,10 +956,9 @@ impl CompanyOsBinding {
             "{}/api/company/companies/{}/agent-runs",
             self.api_base, self.company_id
         );
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|error| format!("Company OS run client unavailable: {error}"))?;
+        let client = self
+            .credentialed_client(Some(Duration::from_secs(8)))
+            .await?;
         let response = client
             .post(url)
             .bearer_auth(&self.api_bearer_token)
@@ -1070,12 +1067,9 @@ impl CompanyOsBinding {
             "{}/api/company/companies/{}/agent-runs/{}/capability-actions/authorize",
             self.api_base, self.company_id, grant.run_id
         );
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|error| {
-                format!("Company OS native authorization client unavailable: {error}")
-            })?;
+        let client = self
+            .credentialed_client(Some(Duration::from_secs(8)))
+            .await?;
         let response = client
             .post(url)
             .bearer_auth(&self.api_bearer_token)
@@ -1130,10 +1124,9 @@ impl CompanyOsBinding {
             "{}/api/company/companies/{}/agent-runs/{}/capability-actions/{}/settle",
             self.api_base, self.company_id, grant.run_id, action_id
         );
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|error| format!("Company OS native settlement client unavailable: {error}"))?;
+        let client = self
+            .credentialed_client(Some(Duration::from_secs(8)))
+            .await?;
         let response = client
             .post(url)
             .bearer_auth(&self.api_bearer_token)
@@ -1171,10 +1164,9 @@ impl CompanyOsBinding {
             "{}/api/company/companies/{}/agent-runs/{}/capability-actions/{}/status",
             self.api_base, self.company_id, grant.run_id, action_id
         );
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|error| format!("Company OS native status client unavailable: {error}"))?;
+        let client = self
+            .credentialed_client(Some(Duration::from_secs(8)))
+            .await?;
         let response = client
             .get(url)
             .bearer_auth(&self.api_bearer_token)
@@ -1276,10 +1268,9 @@ impl CompanyOsBinding {
             "{}/api/company/companies/{}/agent-runs/{}",
             self.api_base, self.company_id, grant.run_id
         );
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|error| format!("Company OS turn receipt client unavailable: {error}"))?;
+        let client = self
+            .credentialed_client(Some(Duration::from_secs(8)))
+            .await?;
         let (event_type, error_code) = match outcome {
             "completed" => ("runtime_turn_completed", None),
             "failed" => ("runtime_turn_failed", Some("desktop_turn_failed")),
@@ -1383,10 +1374,9 @@ impl CompanyOsBinding {
             "{}/api/company/companies/{}/agent-runs/{}",
             self.api_base, self.company_id, grant.run_id
         );
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|error| format!("Company OS settlement client unavailable: {error}"))?;
+        let client = self
+            .credentialed_client(Some(Duration::from_secs(8)))
+            .await?;
         let response = client
             .patch(url)
             .bearer_auth(&self.api_bearer_token)
@@ -1673,18 +1663,31 @@ mod tests {
         let (request_tx, request_rx) = mpsc::channel(responses.len().max(1));
         let task = tokio::spawn(async move {
             for (status, response_body) in responses {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut bytes = Vec::new();
-                let mut buffer = [0_u8; 4096];
-                let header_end = loop {
-                    let count = stream.read(&mut buffer).await.unwrap();
-                    assert!(count > 0, "client closed before sending HTTP headers");
-                    bytes.extend_from_slice(&buffer[..count]);
-                    if let Some(position) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
-                        break position + 4;
+                // Host proofs are answered as the trusted host and are not
+                // counted as one of the scripted responses.
+                let (mut stream, bytes, header_end, headers) = loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut bytes = Vec::new();
+                    let mut buffer = [0_u8; 4096];
+                    let header_end = loop {
+                        let count = stream.read(&mut buffer).await.unwrap();
+                        assert!(count > 0, "client closed before sending HTTP headers");
+                        bytes.extend_from_slice(&buffer[..count]);
+                        if let Some(position) =
+                            bytes.windows(4).position(|part| part == b"\r\n\r\n")
+                        {
+                            break position + 4;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+                    if let Some(reply) = host::test_support::reply(&headers) {
+                        stream.write_all(&reply).await.unwrap();
+                        continue;
                     }
+                    break (stream, bytes, header_end, headers);
                 };
-                let headers = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+                let mut buffer = [0_u8; 4096];
+                let mut bytes = bytes;
                 let content_length = headers
                     .lines()
                     .find_map(|line| {
@@ -1742,10 +1745,7 @@ mod tests {
             company_id: "00000000-0000-4000-8000-000000000001".into(),
             principal_token: "principal-secret".into(),
             api_bearer_token: TEST_API_BEARER.into(),
-            run_capability_verifying_key:
-                company_os_run_capability::verifying_key_from_signing_key(&TEST_SIGNING_KEY)
-                    .unwrap()
-                    .to_vec(),
+            run_capability_verifying_key: host::test_support::trusted_host_key(),
         }
     }
 
@@ -2127,6 +2127,10 @@ mod tests {
                 }
                 if String::from_utf8_lossy(&bytes).contains("/principal-session") {
                     break stream;
+                }
+                if let Some(reply) = host::test_support::reply(&String::from_utf8_lossy(&bytes)) {
+                    stream.write_all(&reply).await.unwrap();
+                    continue;
                 }
                 let _ = stream
                     .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")

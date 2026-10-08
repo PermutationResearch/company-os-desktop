@@ -145,7 +145,11 @@ fn env_value(name: &str) -> Option<String> {
 
 fn first_run_issue_code(error: &str) -> &'static str {
     let error = error.to_ascii_lowercase();
-    if error.contains("not enrolled") || error.contains("device key") {
+    if error.contains("did not prove its identity") {
+        "host_unverified"
+    } else if error.contains("cleartext http") {
+        "insecure_api_base"
+    } else if error.contains("not enrolled") || error.contains("device key") {
         "device_not_enrolled"
     } else if error.contains("is missing from")
         || error.contains("is not configured")
@@ -711,11 +715,13 @@ struct CompanySurfacesClient {
 
 impl CompanySurfacesClient {
     fn new(config: CompanySurfacesConfig) -> Self {
+        // Never follow a redirect with credentials attached. `Client::new()`
+        // would panic on the same failure, so there is no weaker fallback.
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(15))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("Company OS HTTP client");
         Self { config, http }
     }
 
@@ -4044,12 +4050,26 @@ impl CompanySurfacesRpc {
         }
     }
 
-    fn resolved_client(&self) -> Result<CompanySurfacesClient, String> {
-        if self.reload_binding {
-            CompanySurfacesConfig::from_env().map(CompanySurfacesClient::new)
-        } else {
-            self.client.clone()
+    /// The client for this request. The live (environment) binding is used
+    /// only after its host proves its identity
+    /// (`CompanyOsBinding::ensure_host_identity`): credentials go nowhere the
+    /// trusted run capability key cannot vouch for.
+    async fn resolved_client(&self) -> Result<CompanySurfacesClient, String> {
+        if !self.reload_binding {
+            return self.client.clone();
         }
+        let config = CompanySurfacesConfig::from_env()?;
+        if config.api_bearer_token.is_some() || config.principal_token.is_some() {
+            CompanyOsBinding::from_environment()
+                .map_err(|error| {
+                    format!(
+                        "Company OS host identity cannot be checked ({error}); no credentials were sent"
+                    )
+                })?
+                .ensure_host_identity()
+                .await?;
+        }
+        Ok(CompanySurfacesClient::new(config))
     }
 
     pub fn handles(method: &str) -> bool {
@@ -4161,9 +4181,9 @@ impl RpcService for CompanySurfacesRpc {
                     });
                 }
             }
-            let projection = match self.resolved_client() {
+            let projection = match self.resolved_client().await {
                 Ok(client) => client.first_run_projection().await,
-                Err(_) => {
+                Err(resolve_error) => {
                     // No company selected yet is the ordinary first run. Any
                     // other binding failure (a missing bearer or verifying
                     // key, a file in the wrong credentials home, a bad mode)
@@ -4171,7 +4191,11 @@ impl RpcService for CompanySurfacesRpc {
                     // fix it.
                     let binding_error = CompanyOsBinding::from_environment()
                         .err()
-                        .filter(|error| error != "HSM_COMPANY_ID is not configured");
+                        .or(Some(resolve_error))
+                        .filter(|error| {
+                            error != "HSM_COMPANY_ID is not configured"
+                                && error != "HSM_COMPANY_ID is required"
+                        });
                     let startup = active_startup_issue(startup_issue_code(), &startup_api_base())
                         .await;
                     let issue_code = startup.or_else(|| {
@@ -4197,7 +4221,7 @@ impl RpcService for CompanySurfacesRpc {
             };
             return RpcReply::value(&projection);
         }
-        let client = self.resolved_client().map_err(RpcError::Failed)?;
+        let client = self.resolved_client().await.map_err(RpcError::Failed)?;
         match method {
             methods::READ_COMPANY_IDENTITY => {
                 if !params.as_object().is_some_and(|object| object.is_empty()) {
@@ -4742,6 +4766,8 @@ mod tests {
             ("Company OS rejected the principal authorization", "principal_expired"),
             ("This device is no longer authorized for the selected company (HTTP 403: device_not_authorized)", "access_refused"),
             ("Company OS authorization check failed: error sending request", "api_unavailable"),
+            ("Company OS at http://127.0.0.1:3847 did not prove its identity (host-proof returned HTTP 404); no credentials were sent", "host_unverified"),
+            ("Company OS API base http://10.0.0.4:3847 is cleartext HTTP to a non-loopback host; use HTTPS. No credentials were sent", "insecure_api_base"),
         ];
         for (error, code) in cases {
             assert_eq!(first_run_issue_code(error), code, "{error}");
