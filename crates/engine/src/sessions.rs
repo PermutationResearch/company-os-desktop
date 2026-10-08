@@ -2221,7 +2221,7 @@ async fn drive_run(
 
     let mut final_completed_turn = None;
     let final_status = loop {
-        let event: AgentEvent = if let Some(event) = prepared_events.pop_front() {
+        let mut event: AgentEvent = if let Some(event) = prepared_events.pop_front() {
             event
         } else {
             let raw_event = tokio::select! {
@@ -2424,6 +2424,34 @@ async fn drive_run(
             };
             event
         };
+
+        // Cancellation is a one-way transition. Check the watch at the event
+        // boundary too: prepared frames and async image preparation can bypass
+        // the select branch that normally observes the stop. Once stopping,
+        // freeze output and accept only terminal teardown; an adapter's late
+        // success cannot turn the operator's stop into a completed turn.
+        if !interrupted && *cancel_rx.borrow() {
+            interrupted = true;
+            interrupt_deadline =
+                Some(tokio::time::Instant::now() + std::time::Duration::from_secs(3));
+        }
+        if interrupted {
+            match &mut event {
+                AgentEvent::Done {
+                    status,
+                    result,
+                    error,
+                    error_class,
+                    ..
+                } => {
+                    *status = DoneStatus::Interrupted;
+                    *result = None;
+                    *error = None;
+                    *error_class = None;
+                }
+                _ => continue,
+            }
+        }
 
         // ── subagent routing ───────────────────────────────────────────
         // Tagged events NEVER fold into the parent transcript: they stream

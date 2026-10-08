@@ -138,6 +138,103 @@ impl Harness for ScriptedHarness {
     }
 }
 
+/// Deliberately misbehaves during teardown: sends content and claims success
+/// after the operator's stop. The engine owns cancellation semantics.
+struct LateAfterStopHarness;
+
+#[async_trait]
+impl Harness for LateAfterStopHarness {
+    fn id(&self) -> HarnessId {
+        HarnessId::Mock
+    }
+    fn display_name(&self) -> &str {
+        "LateAfterStop"
+    }
+    fn supports_steering(&self) -> bool {
+        false
+    }
+    fn steering_mode(&self) -> SteeringMode {
+        SteeringMode::TurnBoundary
+    }
+    fn reasoning_levels(&self) -> &[ReasoningLevel] {
+        &[ReasoningLevel::Medium]
+    }
+    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+        Ok(vec![])
+    }
+    async fn run(
+        &self,
+        _request: RunRequest,
+        controls: RunControls,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        let token = controls.interrupt.clone();
+        Ok(futures::stream::once(async {
+            Ok(AgentEvent::TextDelta {
+                text: "before stop".into(),
+            })
+        })
+        .chain(futures::stream::once(async move {
+            token.cancelled().await;
+            Ok(AgentEvent::TextDelta {
+                text: "LATE OUTPUT".into(),
+            })
+        }))
+        .chain(futures::stream::once(async {
+            Ok(done(DoneStatus::Completed))
+        }))
+        .boxed())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupt_freezes_output_and_overrides_late_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = assemble(dir.path(), Arc::new(LateAfterStopHarness));
+    core.sessions
+        .dispatch(CHAT, HarnessId::Mock, run_request("stop race"), None)
+        .await
+        .unwrap();
+    wait_for(
+        || {
+            entries(&core).iter().any(|entry| {
+                entry.parts.iter().any(
+                    |part| matches!(part, MessagePart::Text { text, .. } if text == "before stop"),
+                )
+            })
+        },
+        "pre-stop output",
+    )
+    .await;
+    assert!(core.sessions.interrupt(CHAT).await.unwrap());
+    let all = entries(&core);
+    let assistant = all
+        .iter()
+        .find(|entry| entry.role == MessageRole::Assistant)
+        .unwrap();
+    assert_eq!(
+        assistant.status,
+        Some(MessageStatus::Aborted),
+        "stop wins over a late completed event"
+    );
+    assert!(
+        assistant
+            .parts
+            .iter()
+            .any(|part| matches!(part, MessagePart::Text { text, .. } if text == "before stop")),
+        "keep pre-stop text"
+    );
+    assert!(
+        !assistant.parts.iter().any(
+            |part| matches!(part, MessagePart::Text { text, .. } if text.contains("LATE OUTPUT"))
+        ),
+        "freeze transcript after stop"
+    );
+    assert!(
+        core.sessions.session_status(CHAT).is_none(),
+        "stopped run must retire"
+    );
+}
+
 /// Two-run harness for interrupt isolation. Run B stays parked until the test
 /// releases it, then records whether its own token was cancelled before it
 /// completes. This makes a cross-chat cancellation observable even if B has
