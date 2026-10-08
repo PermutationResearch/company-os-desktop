@@ -137,7 +137,9 @@ pub struct TaskUi {
 #[derive(Clone)]
 pub struct MediaUi {
     pub diagram: Option<Rc<dyn Fn(&str, SharedString, &Theme) -> DiagramUi>>,
-    pub image: Rc<dyn Fn(&super::parser::InlineImage, SharedString, &Theme) -> AnyElement>,
+    pub image: Option<Rc<dyn Fn(&super::parser::InlineImage, SharedString, &Theme) -> AnyElement>>,
+    /// Settled HTML/OpenUI fences resolve to an isolated transcript-owned WebView.
+    pub html: Option<Rc<dyn Fn(SharedString) -> Option<AnyElement>>>,
 }
 
 pub struct DiagramUi {
@@ -573,6 +575,50 @@ pub(crate) fn code_block_indices(block: &Block, ix: usize) -> Vec<usize> {
     let mut indices = Vec::new();
     collect(block, ix, &mut indices);
     indices
+}
+
+/// The settled `t3-html` and `openui` fences below a transcript row, paired with the same
+/// stable element discriminator used by `render_block`.
+pub(crate) fn html_fences(block: &Block, ix: usize) -> Vec<(usize, String, bool)> {
+    fn collect(block: &Block, ix: usize, out: &mut Vec<(usize, String, bool)>) {
+        match block {
+            Block::CodeBlock {
+                language: Some(language),
+                code,
+                ..
+            } if language.eq_ignore_ascii_case("t3-html")
+                || (language.eq_ignore_ascii_case("openui")
+                    && crate::openui_visualization::enabled()) =>
+            {
+                out.push((ix, code.clone(), language.eq_ignore_ascii_case("openui")));
+            }
+            Block::BlockQuote { children } => {
+                for (child_ix, child) in children.iter().enumerate() {
+                    collect(child, quote_child_ix(ix, child_ix), out);
+                }
+            }
+            Block::List { items, .. } => {
+                for (item_ix, item) in items.iter().enumerate() {
+                    for (child_ix, child) in item.iter().enumerate() {
+                        collect(child, list_child_ix(ix, item_ix, child_ix), out);
+                    }
+                }
+            }
+            Block::CodeBlock { .. }
+            | Block::Paragraph { .. }
+            | Block::Heading { .. }
+            | Block::Table { .. }
+            | Block::Rule
+            | Block::TaskList { .. }
+            | Block::DataTable { .. }
+            | Block::InlineCitations { .. }
+            | Block::WebSearch { .. } => {}
+        }
+    }
+
+    let mut fences = Vec::new();
+    collect(block, ix, &mut fences);
+    fences
 }
 
 /// Render one block (top-level or nested). `top_ix` is the enclosing top-level
@@ -1428,7 +1474,7 @@ fn render_table_static(
                 TableAlign::Center => cell.text_center(),
                 TableAlign::Right => cell.text_right(),
             };
-            if opts.media.is_some()
+            if opts.media.as_ref().is_some_and(|media| media.image.is_some())
                 && all[r]
                     .get(c)
                     .is_some_and(|runs| runs.iter().any(|run| run.style.image.is_some()))
@@ -2671,7 +2717,7 @@ fn text_element(
     opts: &RenderOptions,
     theme: &Theme,
 ) -> AnyElement {
-    if let Some(media) = &opts.media {
+    if let Some(image_ui) = opts.media.as_ref().and_then(|media| media.image.as_ref()) {
         if runs.iter().any(|run| run.style.image.is_some()) {
             let mut elements = Vec::new();
             let mut start = 0;
@@ -2689,7 +2735,7 @@ fn text_element(
                             theme,
                         ));
                     }
-                    elements.push((media.image)(
+                    elements.push(image_ui(
                         image,
                         format!("{}-image-{ix}-{index}", opts.row_key).into(),
                         theme,
@@ -2884,6 +2930,24 @@ fn render_code_block(
     theme: &Theme,
     highlight: CodeHighlight,
 ) -> AnyElement {
+    if language.is_some_and(|l| {
+        l.eq_ignore_ascii_case("t3-html")
+            || (l.eq_ignore_ascii_case("openui") && crate::openui_visualization::enabled())
+    }) && let Some(render_html) = opts.media.as_ref().and_then(|media| media.html.as_ref())
+        && let Some(body) = render_html(format!("{}-html-{ix}", opts.row_key).into())
+    {
+        let actions = code_copy_button(code, ix, opts, theme)
+            .into_iter()
+            .collect();
+        return code_block_frame(
+            format!("{}-html-frame-{ix}", opts.row_key).into(),
+            language,
+            actions,
+            body,
+            theme,
+        )
+        .into_any_element();
+    }
     if language.is_some_and(|l| l.eq_ignore_ascii_case("mermaid")) {
         if let Some(handler) = opts.media.as_ref().and_then(|media| media.diagram.as_ref()) {
             let frame_id: SharedString = format!("{}-mermaid-{ix}", opts.row_key).into();

@@ -117,6 +117,12 @@ pub mod methods {
     /// conversational trace debugger. This is evidence only and never mutates
     /// run history.
     pub const READ_COMPANY_RUN_STORY: &str = "ReadCompanyRunStory";
+    /// Read bounded, server-owned semantic Surfaces for one company run.
+    pub const READ_COMPANY_RUN_SURFACES: &str = "ReadCompanyRunSurfaces";
+    /// Resolve one stored Surface workspace request, apply the desktop's
+    /// local operation grant, and record the operator's action.
+    pub const ACTIVATE_COMPANY_SURFACE_WORKSPACE_REQUEST: &str =
+        "ActivateCompanySurfaceWorkspaceRequest";
     /// Read the ordered workflow-frame timeline for one Company OS run.
     pub const READ_COMPANY_RUN_TIMELINE: &str = "ReadCompanyRunTimeline";
     /// Compare two workflow frames from one run through the authoritative API.

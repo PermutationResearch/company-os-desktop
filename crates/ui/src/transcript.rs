@@ -3495,6 +3495,20 @@ pub struct Transcript {
     /// Focused while the lightbox is open so Escape reaches it.
     attachment_preview_focus: gpui::FocusHandle,
     attachment_preview_return_focus: Option<gpui::FocusHandle>,
+    /// Sandboxed WebViews keyed by transcript row and fence index. The
+    /// virtualized list retains only elements belonging to recently visible
+    /// rows, so native pages are released when their rows leave the viewport.
+    html_surfaces: Rc<RefCell<HashMap<String, Entity<crate::browser::BrowserSurface>>>>,
+    /// Host documents built per HTML fence, keyed like `html_surfaces`, so a
+    /// repaint does not re-read workspace images or rebuild the wrapper.
+    html_documents: HashMap<String, HtmlDocument>,
+    /// Fences whose document could not be built (too large, unreadable);
+    /// shown as a notice in place of the preview.
+    html_errors: Rc<RefCell<HashMap<String, String>>>,
+    /// Resize/full-view subscriptions, one per entry in `html_surfaces`.
+    html_subscriptions: HashMap<String, Subscription>,
+    /// The HTML fence currently shown in the transcript's full-view overlay.
+    html_expanded: Rc<RefCell<Option<String>>>,
     /// In-flight ReadAttachmentChunk loads, keyed by device, path and validation
     /// policy; results land in the global attachment cache.
     attachment_loads: HashMap<crate::attachments::AttachmentKey, Task<()>>,
@@ -3850,6 +3864,11 @@ impl Transcript {
             attachment_preview: None,
             attachment_preview_focus: cx.focus_handle(),
             attachment_preview_return_focus: None,
+            html_surfaces: Rc::default(),
+            html_documents: HashMap::new(),
+            html_errors: Rc::default(),
+            html_subscriptions: HashMap::new(),
+            html_expanded: Rc::default(),
             attachment_loads: HashMap::new(),
             attachment_retries: HashMap::new(),
             follow_ups: Vec::new(),
@@ -6533,6 +6552,196 @@ impl Transcript {
             .into_any_element()
     }
 
+    /// Prepare one native WebView per settled HTML fence in this visible row.
+    /// The frame itself remains owned by the virtualized transcript.
+    fn prepare_html_surfaces(
+        &mut self,
+        row_id: &SharedString,
+        block_ix: usize,
+        block: &Block,
+        workspace_root: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let theme = Theme::of(cx).clone();
+        let theme_key = format!("{:?}/{:?}", theme.bg, theme.text);
+        let fences = render::html_fences(block, block_ix);
+        let data_dir = self.state.read(cx).data_dir.clone();
+        let mut surfaces = self.html_surfaces.borrow_mut();
+        let mut errors = self.html_errors.borrow_mut();
+        let mut retained = HashSet::new();
+        for (ix, source, openui) in fences {
+            let key = format!("{row_id}-html-{ix}");
+            retained.insert(key.clone());
+            let cached = self.html_documents.get(&key).filter(|cached| {
+                cached.source == source
+                    && cached.openui == openui
+                    && cached.theme_key == theme_key
+                    && cached.workspace_root.as_deref() == workspace_root
+            });
+            let document = match cached {
+                Some(cached) => cached.document.clone(),
+                None => {
+                    let document = if openui {
+                        crate::openui_visualization::themed_document(&source, &theme)
+                    } else {
+                        crate::html_visualization::themed_document(&source, &theme, workspace_root)
+                    };
+                    self.html_documents.insert(
+                        key.clone(),
+                        HtmlDocument {
+                            openui,
+                            source: source.clone(),
+                            theme_key: theme_key.clone(),
+                            workspace_root: workspace_root.map(str::to_owned),
+                            document: document.clone(),
+                        },
+                    );
+                    document
+                }
+            };
+            let document = match document {
+                Ok(document) => {
+                    errors.remove(&key);
+                    document
+                }
+                Err(error) => {
+                    surfaces.remove(&key);
+                    errors.insert(key, error);
+                    continue;
+                }
+            };
+            // The transcript scrolls under the titlebar and the composer stack;
+            // keep the native view out of both bands.
+            let top_occlusion = if self.doc_override.is_some() {
+                px(0.0)
+            } else {
+                px(Theme::TITLEBAR_HEIGHT)
+            };
+            let bottom_occlusion = px(self.bottom_clearance + Theme::TRANSCRIPT_FADE_BAND);
+            if let Some(surface) = surfaces.get(&key).cloned() {
+                surface.update(cx, |surface, cx| {
+                    surface.set_vertical_occlusion(top_occlusion, bottom_occlusion, cx);
+                    surface.update_inline_content(source.clone(), document.clone(), cx);
+                });
+            } else {
+                let surface = cx.new(|cx| {
+                    let mut surface = crate::browser::BrowserSurface::new_inline_visualization(
+                        source.clone(),
+                        document.clone(),
+                        data_dir.clone(),
+                        window,
+                        cx,
+                    );
+                    surface.set_vertical_occlusion(top_occlusion, bottom_occlusion, cx);
+                    surface
+                });
+                let row = row_id.clone();
+                let event_key = key.clone();
+                let subscription = cx.subscribe(
+                    &surface,
+                    move |this, _, event: &crate::browser::BrowserEvent, cx| match event {
+                        crate::browser::BrowserEvent::InlineResized => {
+                            this.diagram_layout_changed(std::slice::from_ref(&row), cx);
+                        }
+                        crate::browser::BrowserEvent::InlineExpanded(expanded) => {
+                            {
+                                let mut current = this.html_expanded.borrow_mut();
+                                if *expanded {
+                                    *current = Some(event_key.clone());
+                                } else if current.as_deref() == Some(event_key.as_str()) {
+                                    *current = None;
+                                }
+                            }
+                            this.diagram_layout_changed(std::slice::from_ref(&row), cx);
+                            cx.notify();
+                        }
+                        _ => {}
+                    },
+                );
+                self.html_subscriptions.insert(key.clone(), subscription);
+                surfaces.insert(key, surface);
+            }
+        }
+        let row_prefix = format!("{row_id}-html-");
+        let expanded = self.html_expanded.borrow().clone();
+        let keep = |key: &String| {
+            !key.starts_with(&row_prefix)
+                || retained.contains(key)
+                || expanded.as_ref() == Some(key)
+        };
+        surfaces.retain(|key, _| keep(key));
+        errors.retain(|key, _| keep(key));
+        self.html_documents.retain(|key, _| keep(key));
+        self.html_subscriptions
+            .retain(|key, _| surfaces.contains_key(key));
+    }
+
+    fn html_media(&self) -> render::MediaUi {
+        let html_surfaces = self.html_surfaces.clone();
+        let html_errors = self.html_errors.clone();
+        let html_expanded = self.html_expanded.clone();
+        render::MediaUi {
+            image: None,
+            diagram: None,
+            html: Some(Rc::new(move |id| {
+                // Native views draw above GPUI content, so while any fence is
+                // in full view every row fence yields to a placeholder.
+                if let Some(expanded) = html_expanded.borrow().as_deref() {
+                    let label = if expanded == id.as_ref() {
+                        "Showing in full view"
+                    } else {
+                        "Hidden while another visualization is in full view"
+                    };
+                    return Some(
+                        div()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .text_size(px(12.0))
+                            .child(label)
+                            .into_any_element(),
+                    );
+                }
+                if let Some(surface) = html_surfaces.borrow().get(id.as_ref()).cloned() {
+                    return Some(div().child(surface).into_any_element());
+                }
+                let error = html_errors.borrow().get(id.as_ref()).cloned()?;
+                Some(
+                    div()
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .text_size(px(12.0))
+                        .child(format!("Couldn't show this visualization: {error}"))
+                        .into_any_element(),
+                )
+            })),
+        }
+    }
+
+    /// A diagram replaced its source (or the reverse): remeasure the rows
+    /// painting it and let the bottom pin and the own-turn runway absorb the
+    /// height change, exactly like any other layout-affecting row update.
+    fn diagram_layout_changed(&mut self, rows: &[SharedString], cx: &mut Context<Self>) {
+        let mut changed = false;
+        for (ix, row) in self.rows.iter().enumerate() {
+            if rows.contains(&row.id) {
+                self.list.remeasure_items(ix..ix + 1);
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        self.viewport_layout_revision = self.viewport_layout_revision.wrapping_add(1);
+        if self.pinned {
+            self.wake_spring();
+        }
+        if self.own_turn.is_some() {
+            self.own_turn_kick = true;
+        }
+        cx.notify();
+    }
+
     fn render_generated_image(
         &mut self,
         row_id: &SharedString,
@@ -7279,10 +7488,18 @@ impl Transcript {
                 let Some(top) = tree.blocks.get(*block_ix) else {
                     return gpui::Empty.into_any_element();
                 };
+                self.prepare_html_surfaces(
+                    &row.id,
+                    *block_ix,
+                    &top.block,
+                    workspace_root.as_deref(),
+                    window,
+                    cx,
+                );
                 let code = self.code_uis_for(&row.id, &top.block, *block_ix, cx);
                 let opts = RenderOptions {
                     tasks: None,
-                    media: None,
+                    media: Some(self.html_media()),
                     row_key: row.id.clone(),
                     veil: None,
                     cache: (!render_cache_disabled()).then(|| self.render_cache.clone()),
@@ -7346,9 +7563,28 @@ impl Transcript {
                         .clone()
                 });
                 let task_list = self.task_list_ui(&row.id, cx);
+                // A streaming fence may still be growing, so only blocks the
+                // reply has already moved past draw diagrams: a later row of
+                // the same entry proves this block is complete. The tail
+                // keeps its source until the next block or completion, and
+                // per-token commits never start a render.
+                let settled = self
+                    .rows
+                    .get(ix + 1)
+                    .is_some_and(|next| next.entry_id == row.entry_id);
+                if settled {
+                    self.prepare_html_surfaces(
+                        &row.id,
+                        *block_ix,
+                        &top.block,
+                        workspace_root.as_deref(),
+                        window,
+                        cx,
+                    );
+                }
                 let opts = RenderOptions {
                     tasks: None,
-                    media: None,
+                    media: settled.then(|| self.html_media()),
                     row_key: row.id.clone(),
                     veil: veil.clone(),
                     cache: (!render_cache_disabled()).then(|| self.render_cache.clone()),
@@ -7372,6 +7608,7 @@ impl Transcript {
                         let seed_opts = RenderOptions {
                             cache: None,
                             link: None,
+                            media: None,
                             ..opts.clone()
                         };
                         let _ = render::render_block(
@@ -9825,6 +10062,15 @@ fn entry_fingerprint(entry: &SessionMessageEntry, pending: bool) -> u64 {
     fnv1a(&acc)
 }
 
+/// A built host document for one HTML or OpenUI fence and its input format.
+struct HtmlDocument {
+    openui: bool,
+    source: String,
+    theme_key: String,
+    workspace_root: Option<String>,
+    document: Result<String, String>,
+}
+
 impl Render for Transcript {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if record_view_frame("transcript") {
@@ -9841,6 +10087,38 @@ impl Render for Transcript {
         self.render_cache
             .borrow_mut()
             .retain_rows(&self.rendered_rows);
+        let retained_html_rows: Vec<String> = self
+            .rendered_rows
+            .iter()
+            .map(|row| format!("{row}-html-"))
+            .collect();
+        let expanded_html = self.html_expanded.borrow().clone();
+        let rendered_html = |key: &String| {
+            expanded_html.as_ref() == Some(key)
+                || retained_html_rows
+                    .iter()
+                    .any(|prefix| key.starts_with(prefix))
+        };
+        self.html_surfaces
+            .borrow_mut()
+            .retain(|key, _| rendered_html(key));
+        self.html_errors
+            .borrow_mut()
+            .retain(|key, _| rendered_html(key));
+        self.html_documents.retain(|key, _| rendered_html(key));
+        {
+            let surfaces = self.html_surfaces.borrow();
+            self.html_subscriptions
+                .retain(|key, _| surfaces.contains_key(key));
+            let mut expanded = self.html_expanded.borrow_mut();
+            if expanded
+                .as_ref()
+                .is_some_and(|key| !surfaces.contains_key(key))
+            {
+                *expanded = None;
+            }
+        }
+
         self.rendered_rows.clear();
         let compact_mode = crate::settings::transcript_compact_mode(cx);
         if self.compact_mode != compact_mode {
@@ -10034,6 +10312,38 @@ impl Render for Transcript {
             .child(crate::markdown::render::selection_frame_reset())
             .child(content)
             .child(rail);
+        // Full view for an inline HTML visualization: the same surface entity
+        // moves from its row (which shows a placeholder) into this overlay.
+        let expanded_surface = self
+            .html_expanded
+            .borrow()
+            .as_ref()
+            .and_then(|key| self.html_surfaces.borrow().get(key).cloned());
+        let root = if let Some(surface) = expanded_surface {
+            let theme = Theme::of(cx);
+            root.child(
+                div()
+                    .id("html-visualization-full-view")
+                    .absolute()
+                    .inset_0()
+                    .pt(px(Theme::TITLEBAR_HEIGHT + 12.0))
+                    .px(px(24.0))
+                    .pb(px(self.bottom_clearance + 12.0))
+                    .bg(theme.bg.opacity(0.92))
+                    .occlude()
+                    .child(
+                        div()
+                            .size_full()
+                            .rounded(px(8.0))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(theme.border)
+                            .child(surface),
+                    ),
+            )
+        } else {
+            root
+        };
         // Full-size viewer for a clicked user-bubble thumbnail
         // (AttachmentPreviewDialog: bare lightbox, click closes).
         if let Some(preview) = self.attachment_preview.clone() {

@@ -182,6 +182,10 @@ impl Worker {
     }
 }
 
+/// Frame and document limits; keep in sync with `linux/helper.c`.
+const MAX_COMMAND: usize = 4 * 1024 * 1024;
+const MAX_INLINE_HTML: usize = 2 * 1024 * 1024;
+
 pub struct NativePage {
     worker: Arc<Worker>,
     route: Arc<Route>,
@@ -237,6 +241,21 @@ impl NativePage {
     }
     pub fn load(&self, url: &str) -> Result<(), String> {
         self.worker.send(self.id, json!({"cmd":"load","url":url}))
+    }
+    pub fn load_html(&self, html: &str) -> Result<(), String> {
+        // The helper exits on an oversized frame, which would take every
+        // browser tab with it; refuse here instead.
+        if html.len() > MAX_INLINE_HTML {
+            return Err("This visualization is too large to preview.".into());
+        }
+        let command = json!({"cmd":"load-html","html":html,"id":self.id});
+        let encoded = serde_json::to_vec(&command)
+            .map_err(|e| e.to_string())?
+            .len();
+        if encoded > MAX_COMMAND {
+            return Err("This visualization is too large to preview.".into());
+        }
+        self.worker.send(self.id, command)
     }
     pub fn reload(&self) {
         self.command(json!({"cmd":"reload"}));
@@ -358,10 +377,7 @@ impl super::BrowserSurface {
                     }
                     self.address_edited = false;
                 }
-                if page != self.page {
-                    self.page = page;
-                    cx.emit(super::BrowserEvent::Changed);
-                }
+                self.set_page(page, cx);
             }
         }
         cx.notify();

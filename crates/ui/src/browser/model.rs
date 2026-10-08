@@ -137,6 +137,18 @@ pub fn allowed_navigation(address: &str) -> bool {
     })
 }
 
+/// Navigation policy for app-owned inline HTML visualizations. The host page
+/// is loaded as `about:blank` and its only child is a `srcdoc` iframe; every
+/// other navigation (web, file, data, blob, custom schemes) is cancelled so a
+/// generated document cannot leave its sandbox through the native view.
+pub fn allowed_inline_navigation(address: &str, main_frame: bool) -> bool {
+    match address {
+        "about:blank" => true,
+        "about:srcdoc" => !main_frame,
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Presentation {
     #[default]
@@ -191,6 +203,25 @@ mod tests {
         }
         assert!(!allowed_navigation("javascript:alert(1)"));
         assert!(!allowed_navigation("https://user@example.com/"));
+    }
+    #[test]
+    fn inline_visualizations_only_load_their_own_documents() {
+        assert!(allowed_inline_navigation("about:blank", true));
+        assert!(allowed_inline_navigation("about:srcdoc", false));
+        assert!(!allowed_inline_navigation("about:srcdoc", true));
+        for denied in [
+            "https://example.com/",
+            "http://localhost:3000/",
+            "data:text/html,hi",
+            "blob:null/0f6c",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "about:blank#x",
+            "",
+        ] {
+            assert!(!allowed_inline_navigation(denied, false), "{denied}");
+            assert!(!allowed_inline_navigation(denied, true), "{denied}");
+        }
     }
     #[test]
     fn native_visibility_never_outlives_its_surface() {

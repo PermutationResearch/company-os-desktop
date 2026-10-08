@@ -41,6 +41,8 @@ pub mod history;
 pub mod icons;
 pub(crate) mod image_media;
 pub(crate) mod image_viewer;
+pub(crate) mod html_visualization;
+pub(crate) mod openui_visualization;
 pub mod links;
 pub mod loaders;
 pub mod markdown;

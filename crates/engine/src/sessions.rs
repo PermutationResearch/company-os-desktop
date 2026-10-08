@@ -2018,6 +2018,10 @@ async fn drive_run(
                     wire_request.prompt =
                         zeron_proto::invocation::harness_prompt(&wire_request.prompt, harness_id);
                 }
+                if std::env::var("HSM_COMPANY_OPENUI").as_deref() != Ok("0") {
+                    wire_request.prompt.push_str("\n\n");
+                    wire_request.prompt.push_str(include_str!("../assets/openui/prompt.txt"));
+                }
                 harness.run(wire_request, controls).await
             } else {
                 Ok(futures::stream::once(async {

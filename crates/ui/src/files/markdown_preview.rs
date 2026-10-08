@@ -1169,7 +1169,7 @@ impl MarkdownPreview {
                             }),
                         }
                     })),
-                    image: Rc::new(move |image, id, theme| match images.get(&image.source) {
+                    image: Some(Rc::new(move |image, id, theme| match images.get(&image.source) {
                         Some(Ok(loaded)) => {
                             let mut el =
                                 div()
@@ -1248,7 +1248,8 @@ impl MarkdownPreview {
                                 })
                                 .into_any_element()
                         }
-                    }),
+                    })),
+                    html: None,
                 });
                 opts.link = Some(link.clone());
                 opts.copy = Some(self.copy_ui_for(&opts.row_key, cx));

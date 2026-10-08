@@ -9,7 +9,9 @@
 #include <unistd.h>
 #include <webkit2/webkit2.h>
 
-#define MAX_COMMAND (1024 * 1024)
+// Keep in sync with MAX_COMMAND in mod.rs.
+#define MAX_COMMAND (4 * 1024 * 1024)
+#define MAX_INLINE_HTML (2 * 1024 * 1024)
 #define MAX_DIMENSION 8192
 
 typedef struct {
@@ -22,7 +24,15 @@ typedef struct {
     double scale;
     WebKitOptionMenu *options;
     gchar *context_link;
+    gboolean inline_only;
 } Page;
+// Removes WebRTC from every frame of an inline visualization; CSP cannot
+// govern ICE/STUN traffic. Mirrors INLINE_GUARD_SCRIPT in macos.rs.
+static const char *INLINE_GUARD_SCRIPT =
+    "(() => { for (const name of ['RTCPeerConnection','webkitRTCPeerConnection','RTCDataChannel',"
+    "'RTCRtpSender','RTCRtpReceiver','RTCIceCandidate','RTCSessionDescription']) { try { "
+    "Object.defineProperty(globalThis, name, { value: undefined, configurable: false, writable: false }); "
+    "} catch (_) {} } })();";
 static GHashTable *pages;
 static WebKitWebContext *context;
 static GByteArray *input;
@@ -198,6 +208,16 @@ static gboolean policy(WebKitWebView *web, WebKitPolicyDecision *decision,
         WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(
             WEBKIT_NAVIGATION_POLICY_DECISION(decision));
         const char *uri = webkit_uri_request_get_uri(webkit_navigation_action_get_request(action));
+        if (p->inline_only) {
+            // Inline visualizations may only load their own about: documents.
+            gboolean own = type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION && uri &&
+                           (!strcmp(uri, "about:blank") || !strcmp(uri, "about:srcdoc"));
+            if (own)
+                webkit_policy_decision_use(decision);
+            else
+                webkit_policy_decision_ignore(decision);
+            return TRUE;
+        }
         if (!allowed(uri)) {
             webkit_policy_decision_ignore(decision);
             return TRUE;
@@ -489,6 +509,20 @@ static void command(JsonObject *o) {
         const char *url = string(o, "url");
         if (allowed(url))
             webkit_web_view_load_uri(p->web, url);
+    } else if (!strcmp(cmd, "load-html")) {
+        const char *html = string(o, "html");
+        if (html && strlen(html) <= MAX_INLINE_HTML) {
+            if (!p->inline_only) {
+                p->inline_only = TRUE;
+                WebKitUserContentManager *manager = webkit_web_view_get_user_content_manager(p->web);
+                WebKitUserScript *guard = webkit_user_script_new(
+                    INLINE_GUARD_SCRIPT, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+                    WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+                webkit_user_content_manager_add_script(manager, guard);
+                webkit_user_script_unref(guard);
+            }
+            webkit_web_view_load_html(p->web, html, NULL);
+        }
     } else if (!strcmp(cmd, "dismiss-menu")) {
         if (p->options) {
             webkit_option_menu_close(p->options);

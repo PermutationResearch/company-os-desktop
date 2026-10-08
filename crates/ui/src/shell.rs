@@ -3717,6 +3717,8 @@ impl Shell {
                 crate::browser::BrowserEvent::Close => {
                     this.close_right_surface(RightSurface::Browser(id), window, cx)
                 }
+                crate::browser::BrowserEvent::InlineResized
+                | crate::browser::BrowserEvent::InlineExpanded(_) => {}
             }
         });
         self.browsers.insert(id, browser.clone());
@@ -14285,7 +14287,10 @@ impl Render for Shell {
             .children(self.render_linux_caption_controls(window, cx))
             // Last so the invisible CSD resize strips sit above every other
             // element at the window edges.
-            .children(Self::render_linux_resize_borders(window));
+            .children(Self::render_linux_resize_borders(window))
+            // Painted last: hides inline chat visualizations whose rows did
+            // not paint in this frame.
+            .child(crate::browser::inline_presence_sweep());
         self.render_time = None;
         root
     }
