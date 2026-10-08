@@ -3698,6 +3698,8 @@ fn parse_goals(value: &Value, company_id: &str) -> Vec<GoalProjection> {
                     .or_else(|| row.get("parentGoalId"))
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                description: string_field(row, "description")
+                    .map(|text| sanitize_public_text(&text)),
                 cache_only: true,
             })
         })
@@ -3801,7 +3803,7 @@ fn parse_activity(value: &Value) -> Vec<ActivityProjection> {
                         subject_type.to_ascii_lowercase().as_str(),
                         "blob_artifact" | "evidence_artifact"
                     )
-                    .then_some(subject_id)
+                    .then_some(subject_id.clone())
                     .flatten()
                     .map(|id| sanitize_public_text(&id))
                 });
@@ -3844,8 +3846,11 @@ fn parse_activity(value: &Value) -> Vec<ActivityProjection> {
                     .map(|path| format!("Workspace file updated: {}", sanitize_public_text(path)))
                     .unwrap_or_else(|| "Workspace file updated".into()),
                 "workspace_file_trashed" => "Workspace file moved to recycle".into(),
-                "goal_created" | "goal_updated" => "Company OS goal changed".into(),
-                "task_created" | "task_updated" => "Company OS task changed".into(),
+                "goal_created" => "Company OS goal created".into(),
+                "goal_updated" => "Company OS goal updated".into(),
+                "task_created" => "Company OS task created".into(),
+                "task_updated" => "Company OS task updated".into(),
+                "run_feedback_recorded" => "Feedback recorded for agent run".into(),
                 _ => {
                     if let Some(tool_name) = tool_name.as_deref() {
                         format!("Tool call recorded: {}", sanitize_public_text(tool_name))
@@ -3865,7 +3870,7 @@ fn parse_activity(value: &Value) -> Vec<ActivityProjection> {
                     .get("metadata")
                     .and_then(|metadata| payload_string(metadata, &["digest", "content_digest"]))
             });
-            Some(project_activity(
+            let mut projected = project_activity(
                 &event_id,
                 kind,
                 &status,
@@ -3876,7 +3881,14 @@ fn parse_activity(value: &Value) -> Vec<ActivityProjection> {
                 evidence_id.as_deref(),
                 source_path.as_deref(),
                 digest.as_deref(),
-            ))
+            );
+            projected.actor = string_field(row, "actor").map(|text| sanitize_public_text(&text));
+            projected.action = string_field(row, "action").map(|text| sanitize_public_text(&text));
+            projected.subject_type =
+                string_field(row, "subject_type").map(|text| sanitize_public_text(&text));
+            projected.subject_id = subject_id.map(|text| sanitize_public_text(&text));
+            projected.origin = string_field(row, "origin").map(|text| sanitize_public_text(&text));
+            Some(projected)
         })
         .collect()
 }
@@ -5585,6 +5597,47 @@ mod tests {
         assert!(!serialized.contains("must-not-cross"));
         assert!(!serialized.contains("access_token"));
         assert!(!serialized.contains("secret"));
+    }
+
+    #[test]
+    fn goal_context_preserves_description_without_inventing_success_criteria() {
+        let goals = parse_goals(
+            &serde_json::json!({"goals": [
+                {"id": "g1", "title": "Launch", "description": "Help operators finish their work"},
+                {"id": "g2", "title": "Older goal"}
+            ]}),
+            "company",
+        );
+        let projected = serde_json::to_value(goals).unwrap();
+        assert_eq!(
+            projected[0]["description"],
+            "Help operators finish their work"
+        );
+        assert!(projected[1].get("description").is_none());
+        assert!(projected[0].get("successCriteria").is_none());
+    }
+
+    #[test]
+    fn contribution_context_uses_governance_columns_only() {
+        let activity = parse_activity(&serde_json::json!({"events": [{
+            "id": "event-1", "actor": "operator-7", "action": "run_feedback_recorded",
+            "origin": "external",
+            "subject_type": "task", "subject_id": "task-3",
+            "payload": {"actor": "forged-actor", "brief": "private brief"}
+        }, {
+            "id": "event-2", "payload": {"actor": "forged-actor", "action": "approved"}
+        }]}));
+        let projected = serde_json::to_value(activity).unwrap();
+        assert_eq!(projected[0]["actor"], "operator-7");
+        assert_eq!(projected[0]["origin"], "external");
+        assert_eq!(projected[0]["action"], "run_feedback_recorded");
+        assert_eq!(projected[0]["summary"], "Feedback recorded for agent run");
+        assert_eq!(projected[0]["subjectType"], "task");
+        assert_eq!(projected[0]["subjectId"], "task-3");
+        assert!(projected[1].get("actor").is_none());
+        assert!(projected[1].get("action").is_none());
+        assert!(!projected.to_string().contains("private brief"));
+        assert!(!projected.to_string().contains("forged-actor"));
     }
 
     #[test]

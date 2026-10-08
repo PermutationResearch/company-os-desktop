@@ -45,6 +45,7 @@ pub struct WorkflowStoryPage {
     decision_task: Option<Task<()>>,
     task_detail: Option<Entity<TaskDetailPage>>,
     task_detail_event: Option<gpui::Subscription>,
+    task_detail_split: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +95,7 @@ impl WorkflowStoryPage {
             decision_task: None,
             task_detail: None,
             task_detail_event: None,
+            task_detail_split: false,
         };
         page.load(cx);
         page.start_stream(cx);
@@ -101,21 +103,32 @@ impl WorkflowStoryPage {
     }
 
     fn open_task(&mut self, task_id: String, cx: &mut Context<Self>) {
+        self.open_task_with_layout(task_id, false, cx);
+    }
+
+    fn split_task(&mut self, task_id: String, cx: &mut Context<Self>) {
+        self.open_task_with_layout(task_id, true, cx);
+    }
+
+    fn open_task_with_layout(&mut self, task_id: String, split: bool, cx: &mut Context<Self>) {
         let state = self.state.clone();
         let detail = cx
             .new(|cx| TaskDetailPage::new(state, task_id, cx).with_back_label("Back to workflow"));
         self.task_detail_event = Some(cx.subscribe(&detail, |this, _, event, cx| match event {
             TaskDetailEvent::Back => {
                 this.task_detail = None;
+                this.task_detail_split = false;
                 cx.notify();
             }
             TaskDetailEvent::OpenRun(run_id) => {
                 this.task_detail = None;
+                this.task_detail_split = false;
                 this.select_run(run_id.clone(), cx);
                 cx.notify();
             }
         }));
         self.task_detail = Some(detail);
+        self.task_detail_split = split;
         cx.notify();
     }
 
@@ -303,6 +316,10 @@ impl WorkflowStoryPage {
             return;
         }
         self.selected_run_id = Some(run_id);
+        // A brief opened for the previous run must not appear beside this run.
+        self.task_detail = None;
+        self.task_detail_event = None;
+        self.task_detail_split = false;
         self.selected_frame_id = None;
         self.replay_event_seq = None;
         self.armed_decision = None;
@@ -453,7 +470,7 @@ impl WorkflowStoryPage {
         if self.armed_decision.as_ref() != Some(&(approval_id.clone(), decision.clone())) {
             self.armed_decision = Some((approval_id, decision));
             self.status =
-                Some("Confirm the decision below. Company OS will re-check your authority.".into());
+                Some("Confirm this approval decision below. Company OS will re-check your authority and the current request. Cancel confirmation only dismisses this choice; it does not cancel the run.".into());
             cx.notify();
             return;
         }
@@ -565,7 +582,9 @@ impl WorkflowStoryPage {
 
 impl Render for WorkflowStoryPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(detail) = &self.task_detail {
+        if let Some(detail) = &self.task_detail
+            && !self.task_detail_split
+        {
             return detail.clone().into_any_element();
         }
         let theme = Theme::of(cx).clone();
@@ -757,7 +776,7 @@ impl Render for WorkflowStoryPage {
                     .child(inspector),
             );
 
-        div().id("company-os-workflows").size_full().overflow_y_scroll().bg(paper)
+        let workflow_content = div().id("company-os-workflows").size_full().overflow_y_scroll().bg(paper)
             .pt(px(Theme::TITLEBAR_HEIGHT + 18.0)).pb(px(28.0))
             .px(px(if compact { 12.0 } else { 22.0 }))
             .child(div().max_w(px(1440.0)).mx_auto()
@@ -770,7 +789,7 @@ impl Render for WorkflowStoryPage {
                         if self.loading { "Refreshing…" } else { "Refresh" },
                         cx.listener(|this, _, _, cx| this.load(cx)), wash, ink)))
                 .child(div().mt(px(5.0)).text_size(px(13.0)).line_height(px(19.0)).text_color(muted)
-                    .child("Follow company work, review the available records, and handle approvals."))
+                    .child("Follow company work, review the available records, and handle approvals. Refresh reloads the records; it does not retry or restart work."))
                 .child(div().mt(px(18.0)).text_size(px(20.0)).line_height(px(26.0))
                     .font_weight(gpui::FontWeight::MEDIUM).text_color(ink)
                     .child(SharedString::from(header_title)))
@@ -818,7 +837,35 @@ impl Render for WorkflowStoryPage {
                     .when(compact, |el| el.flex_col())
                     .child(catalog)
                     .child(workspace)))
-            .into_any_element()
+            .into_any_element();
+        if self.task_detail_split {
+            if let Some(detail) = &self.task_detail {
+                return div()
+                    .id("company-os-workflow-surface-split")
+                    .size_full()
+                    .flex()
+                    .when(compact, |el| el.flex_col().overflow_y_scroll())
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .when(compact, |el| el.w_full().h(px(640.0)).flex_none())
+                            .child(workflow_content),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .w(px(440.0))
+                            .flex_none()
+                            .h_full()
+                            .when(compact, |el| el.w_full().h(px(640.0)))
+                            .child(detail.clone()),
+                    )
+                    .into_any_element();
+            }
+        }
+        workflow_content
     }
 }
 
@@ -1943,14 +1990,6 @@ fn decision_controls(
     if let Some(reason) = unavailable {
         return empty_row(reason, ink);
     }
-    if !decision.can_decide {
-        return div()
-            .mt(px(8.0))
-            .text_size(px(12.0))
-            .text_color(red)
-            .child("This approval cannot be decided from this desktop. Use an authorized Company OS approval surface, then refresh to see the decision.")
-            .into_any_element();
-    }
     let approve_choice = decision
         .choices
         .iter()
@@ -1961,12 +2000,29 @@ fn decision_controls(
         .iter()
         .find(|choice| choice.id == "rejected")
         .cloned();
-    if approve_choice.is_none() && reject_choice.is_none() {
+    if !decision.can_decide || (approve_choice.is_none() && reject_choice.is_none()) {
         return div()
             .mt(px(8.0))
-            .text_size(px(12.0))
-            .text_color(red)
-            .child("This approval has no action supported by the desktop. Review it through its owning Company OS surface.")
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(8.0))
+            .child(div().text_size(px(12.0)).text_color(red).child(
+                "This approval cannot be decided here. Open the Company OS workspace in your browser to review it with authorized access, then return and Refresh. Opening the workspace does not submit a decision.",
+            ))
+            .child(
+                decision_button("workflow-open-approval-workspace", "Open Company OS workspace", ink, wash, border)
+                    .role(gpui::Role::Button)
+                    .aria_label("Open Company OS workspace in browser to review approval")
+                    .tab_index(0)
+                    .on_click(cx.listener(|_, _, _, cx| cx.open_url("http://127.0.0.1:3050/workspace/start")))
+                    .on_key_down(cx.listener(|_, event: &gpui::KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                            cx.stop_propagation();
+                            cx.open_url("http://127.0.0.1:3050/workspace/start");
+                        }
+                    })),
+            )
             .into_any_element();
     }
     let approve_armed = armed == Some(&(decision.approval_id.clone(), "approved".to_owned()));
@@ -1978,6 +2034,9 @@ fn decision_controls(
         .flex_wrap()
         .items_center()
         .gap(px(6.0))
+        .child(div().w_full().text_size(px(12.0)).text_color(ink).child(
+            "Approve or reject only the request shown above. Company OS verifies your authority and that the request is still current before recording the decision.",
+        ))
         .when_some(approve_choice, |element, choice| {
             element.child(
                 decision_button(

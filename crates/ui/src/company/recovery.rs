@@ -34,13 +34,13 @@ impl RecoveryAction {
             Self::RequestAccess => "Open Company OS workspace",
             Self::ConnectProvider => "Connect a model provider",
             Self::ChooseModel => "Choose another model",
-            Self::RetryModelTest => "Test the model again",
-            Self::ReviewReason => "Review the reason",
-            Self::RetryProof => "Retry the proof task",
-            Self::Reconnect => "Reconnect",
+            Self::RetryModelTest => "Refresh model status",
+            Self::ReviewReason => "Review in workspace",
+            Self::RetryProof => "Refresh proof status",
+            Self::Reconnect => "Reconnect in workspace",
             Self::RefreshReceipt => "Refresh receipt",
             Self::ContinueWaiting => "Keep waiting",
-            Self::OpenActivity => "Open activity",
+            Self::OpenActivity => "Open Company OS workspace",
             Self::ContactSupport => "Copy support details",
         }
     }
@@ -128,37 +128,37 @@ impl FirstRunFailure {
             },
             Self::CredentialInvalid => RecoveryCard {
                 title: "The model connection was refused",
-                message: "Update the provider connection, then test it again. The saved credential is never shown here.",
+                message: "Open the workspace to update and test the provider connection, then return here and refresh model status.",
                 actions: &[Action::ConnectProvider, Action::RetryModelTest],
             },
             Self::LocalModelUnavailable => RecoveryCard {
                 title: "The local model is unavailable",
-                message: "Start the local model service or choose another model for this proof.",
+                message: "Open the workspace to choose another model or check the local model connection. Refresh model status rereads the saved status; it does not run a model test.",
                 actions: &[Action::ChooseModel, Action::RetryModelTest],
             },
             Self::ModelTimeout => RecoveryCard {
                 title: "The model test took too long",
-                message: "The provider may be busy. Retry the test or choose another model.",
+                message: "The provider may be busy. Refresh model status to check for an update, or open the workspace to choose another model.",
                 actions: &[Action::RetryModelTest, Action::ChooseModel],
             },
             Self::ProofAdmissionRefused => RecoveryCard {
                 title: "The proof task needs your review",
-                message: "Company policy did not admit this task. Review the reason before trying again.",
+                message: "Company policy did not admit this task. Review the reason in the workspace. Refresh proof status rereads the record; it does not submit another task.",
                 actions: &[Action::ReviewReason, Action::RetryProof],
             },
             Self::ProofProviderFailed => RecoveryCard {
                 title: "The provider could not finish the proof",
-                message: "The task record is preserved. Retry it safely or choose another model.",
+                message: "The task record is preserved. Refresh proof status rereads the record. Open the workspace to choose another model or arrange a new attempt.",
                 actions: &[Action::RetryProof, Action::ChooseModel],
             },
             Self::ProofCancelled => RecoveryCard {
                 title: "The proof task was cancelled",
-                message: "No completion was claimed. You can retry the same bounded task.",
+                message: "No completion was claimed. Refresh proof status rereads this task; it does not restart it. Open the workspace to arrange a new attempt.",
                 actions: &[Action::RetryProof, Action::OpenActivity],
             },
             Self::ProofConnectionLost => RecoveryCard {
                 title: "The proof lost its connection",
-                message: "The durable task record is still available. Reconnect before retrying.",
+                message: "Open the workspace to reconnect, then refresh proof status to reread the task record. Refresh does not restart the task.",
                 actions: &[Action::Reconnect, Action::RetryProof],
             },
             Self::ReceiptPending => RecoveryCard {
@@ -168,12 +168,12 @@ impl FirstRunFailure {
             },
             Self::ReceiptDelayed => RecoveryCard {
                 title: "The receipt is taking longer than expected",
-                message: "Refresh the receipt while Company OS finishes projecting the durable result.",
+                message: "Refresh receipt rereads the existing result while Company OS prepares its record; it does not rerun the task.",
                 actions: &[Action::RefreshReceipt, Action::ContinueWaiting],
             },
             Self::ReceiptTerminalFailure => RecoveryCard {
                 title: "The proof ended without a successful receipt",
-                message: "Open activity to review the recorded outcome, then retry with the same company context.",
+                message: "Open the workspace to review the recorded outcome or arrange a new attempt. Refresh proof status only rereads the existing record.",
                 actions: &[Action::OpenActivity, Action::RetryProof],
             },
             Self::ReceiptMissing => RecoveryCard {

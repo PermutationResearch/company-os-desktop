@@ -1105,6 +1105,20 @@ impl CompanyHomePage {
             .into_any_element()
     }
 
+    fn open_activity_record(&mut self, activity: ActivityProjection, cx: &mut Context<Self>) {
+        if activity.evidence_id.is_some() || activity.source_path.is_some() {
+            self.open_evidence(activity, cx);
+        } else if activity.origin.as_deref() == Some("system") {
+            if let Some(subject_id) = activity.subject_id {
+                match activity.subject_type.as_deref() {
+                    Some("task") => self.select_task(subject_id, cx),
+                    Some("agent_run") => cx.emit(CompanyHomeEvent::OpenRun(subject_id)),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     fn render_activity(
         rows: &[ActivityProjection],
         theme: &Theme,
@@ -1122,8 +1136,13 @@ impl CompanyHomePage {
             .flex_col()
             .gap(px(7.0))
             .children(rows.iter().take(20).map(|row| {
-                let openable = row.evidence_id.is_some() || row.source_path.is_some();
+                let openable = row.evidence_id.is_some()
+                    || row.source_path.is_some()
+                    || (row.origin.as_deref() == Some("system")
+                        && row.subject_id.is_some()
+                        && matches!(row.subject_type.as_deref(), Some("task" | "agent_run")));
                 let activity = row.clone();
+                let key_activity = activity.clone();
                 let mut item = div()
                     .id(SharedString::from(format!(
                         "company-activity-{}",
@@ -1156,6 +1175,14 @@ impl CompanyHomePage {
                                     .text_color(theme.text)
                                     .child(SharedString::from(user_facing_title(&row.summary))),
                             )
+                            .when_some(ux_context::contribution_context(row), |el, contribution| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child(SharedString::from(contribution)),
+                                )
+                            })
                             .child(
                                 div()
                                     .text_size(px(10.0))
@@ -1171,10 +1198,23 @@ impl CompanyHomePage {
                     );
                 if openable {
                     item = item
+                        .role(gpui::Role::Button)
+                        .aria_label(SharedString::from(format!(
+                            "Review record: {}",
+                            user_facing_title(&row.summary)
+                        )))
+                        .tab_index(0)
                         .cursor_pointer()
                         .hover(|style| style.bg(theme.glass_hover()))
+                        .focus_visible(|style| style.bg(theme.element_active))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_evidence(activity.clone(), cx)
+                            this.open_activity_record(activity.clone(), cx)
+                        }))
+                        .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                                cx.stop_propagation();
+                                this.open_activity_record(key_activity.clone(), cx);
+                            }
                         }))
                         .child(
                             crate::icons::icon(crate::icons::DOCUMENT)
@@ -1515,6 +1555,7 @@ mod queue;
 mod recovery;
 mod reporting;
 mod traces;
+mod ux_context;
 pub(crate) use agent_work::AgentWorkEvent;
 pub(crate) mod tasks;
 pub use lessons::LessonsPage;

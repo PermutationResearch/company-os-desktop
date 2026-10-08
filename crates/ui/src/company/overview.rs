@@ -665,6 +665,10 @@ impl CompanyHomePage {
             .as_ref()
             .map(|h| h.goals.clone())
             .unwrap_or_default();
+        let selected_goal = goals
+            .iter()
+            .find(|goal| self.work_goal.as_deref() == Some(goal.goal_id.as_str()))
+            .cloned();
         let tasks = self.home.as_ref().map(ordered_tasks).unwrap_or_default();
         let visible: Vec<_> = tasks
             .iter()
@@ -683,6 +687,9 @@ impl CompanyHomePage {
         let mut filters = vec![
             div()
                 .id("company-work-all")
+                .role(gpui::Role::Button)
+                .aria_label("Show tasks for all goals")
+                .tab_index(0)
                 .px(px(12.0))
                 .py(px(8.0))
                 .rounded(px(8.0))
@@ -696,15 +703,30 @@ impl CompanyHomePage {
                     this.work_goal = None;
                     cx.notify();
                 }))
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                        cx.stop_propagation();
+                        this.work_goal = None;
+                        cx.notify();
+                    }
+                }))
+                .focus_visible(|style| style.bg(theme.element_active))
                 .child("All goals")
                 .into_any_element(),
         ];
         for goal in goals {
             let selected = self.work_goal.as_deref() == Some(goal.goal_id.as_str());
             let goal_id = goal.goal_id.clone();
+            let key_goal_id = goal_id.clone();
             filters.push(
                 div()
                     .id(SharedString::from(format!("company-goal-{}", goal.goal_id)))
+                    .role(gpui::Role::Button)
+                    .aria_label(SharedString::from(format!(
+                        "Show goal context and tasks: {}",
+                        goal.title
+                    )))
+                    .tab_index(0)
                     .px(px(12.0))
                     .py(px(8.0))
                     .rounded(px(8.0))
@@ -718,6 +740,14 @@ impl CompanyHomePage {
                         this.work_goal = Some(goal_id.clone());
                         cx.notify();
                     }))
+                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                            cx.stop_propagation();
+                            this.work_goal = Some(key_goal_id.clone());
+                            cx.notify();
+                        }
+                    }))
+                    .focus_visible(|style| style.bg(theme.element_active))
                     .child(SharedString::from(goal.title))
                     .into_any_element(),
             );
@@ -770,6 +800,9 @@ impl CompanyHomePage {
                             .text_size(px(13.0))
                             .children(filters),
                     )
+                    .when_some(selected_goal, |el, goal| {
+                        el.child(super::ux_context::goal_context(&goal, &theme))
+                    })
                     .child(
                         div()
                             .id("company-work-attention-filter")
@@ -970,7 +1003,7 @@ impl CompanyHomePage {
                     .flex_col()
                     .gap(px(24.0))
                     .child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.accent).child("GUIDED FIRST RUN"))
-                    .child(div().text_size(px(30.0)).line_height(px(38.0)).font_weight(gpui::FontWeight::MEDIUM).child("Create real company work, then verify its receipt."))
+                    .child(div().text_size(px(30.0)).line_height(px(38.0)).font_weight(gpui::FontWeight::MEDIUM).child("Choose work that matters. See what it achieves."))
                     .child(div().text_size(px(14.0)).line_height(px(21.0)).text_color(theme.text_muted).child("The guided setup opens in your browser while this desktop watches protected Company OS records. Return here at any time; progress refreshes automatically."))
                     .when_some(evidence.company_name, |element, company_name| element.child(div().text_size(px(13.0)).text_color(theme.text_muted).child(SharedString::from(format!("Active company: {company_name}")))))
                     .child(div().rounded(px(12.0)).border_1().border_color(theme.border).p(px(18.0)).flex().flex_col().children(step_rows))
@@ -1307,7 +1340,7 @@ impl CompanyHomePage {
                     .pt(px(24.0))
                     .child(section(
                         &theme,
-                        "Recent activity",
+                        "Who moved work forward",
                         "Company records and results.",
                     ))
                     .when_some(activity, |el, activity| el.child(activity)),

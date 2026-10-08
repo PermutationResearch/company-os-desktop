@@ -259,7 +259,7 @@ impl TaskDetailPage {
                     .text_size(px(14.0))
                     .line_height(px(22.0))
                     .text_color(theme.text_muted)
-                    .child("No instructions have been saved for this task yet.")
+                    .child("No task brief has been saved yet. Success criteria are not available in this record.")
                     .into_any_element()
             });
         let run = match &detail.run {
@@ -285,11 +285,11 @@ impl TaskDetailPage {
                         |el, date| el.child(detail_line("Finished", &date, &theme)),
                     )
                     .child(div().text_size(px(13.0)).line_height(px(20.0)).text_color(theme.text_muted)
-                        .child("Execution status is recorded here. Open the run to inspect the result, checks, and any pending decision."))
+                        .child("A finished run records execution, not proof that your goal was achieved. Compare the saved brief with the delivered work and its checks before accepting the outcome."))
                     .when_some(run.run_id.clone(), |el, run_id| {
                         let key_id = run_id.clone();
                         el.child(div().id("task-open-recorded-run").role(Role::Button).tab_index(0)
-                            .aria_label("Open recorded result and evidence").px(px(12.0)).py(px(9.0)).rounded(px(6.0))
+                            .aria_label("Review recorded run in Workflows").px(px(12.0)).py(px(9.0)).rounded(px(6.0))
                             .bg(theme.element_hover).text_size(px(13.0)).cursor_pointer()
                             .hover(|s| s.bg(theme.element_active)).focus_visible(|s| s.bg(theme.element_active))
                             .on_click(cx.listener(move |_, _, _, cx| cx.emit(TaskDetailEvent::OpenRun(run_id.clone()))))
@@ -297,8 +297,10 @@ impl TaskDetailPage {
                                 if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
                                     cx.stop_propagation(); cx.emit(TaskDetailEvent::OpenRun(key_id.clone()));
                                 }
-                            })).child("Open result & evidence →"))
+                            })).child("Review recorded run →"))
                     })
+                    .when(run.run_id.is_some(), |el| el.child(div().text_size(px(13.0)).line_height(px(20.0)).text_color(theme.text_muted)
+                        .child("Opens this run in Workflows. Use Conversation for recorded messages and Receipts & approvals for evidence references and current approval controls. These records may not include the delivered work or its verification.")))
                     .when(run.run_id.is_none(), |el| el.child(div().text_size(px(12.0)).text_color(theme.text_muted)
                         .child("No run link was supplied for this record.")))
                     .into_any_element()
@@ -307,7 +309,7 @@ impl TaskDetailPage {
                 .text_size(px(14.0))
                 .line_height(px(22.0))
                 .text_color(theme.text_muted)
-                .child("No agent run has been recorded for this task.")
+                .child("No agent run has been recorded for this task. A delivered result and verification are not available here yet.")
                 .into_any_element(),
         };
 
@@ -334,14 +336,14 @@ impl TaskDetailPage {
                     .aria_label("This task is marked for human review")
                     .py(px(12.0)).px(px(14.0)).rounded(px(7.0)).bg(theme.warning.opacity(0.10))
                     .text_size(px(14.0)).line_height(px(21.0)).text_color(theme.text)
-                    .child("This task is marked for human review."))
+                    .child("This task is marked for human review. When a run link is available, review it in Workflows for any current approval; this flag alone does not confirm that an approval is pending."))
             })
             .child(div().flex().flex_wrap().gap(px(20.0)).py(px(18.0)).border_y_1().border_color(theme.border)
                 .child(metadata("Owner", detail.owner.as_deref().unwrap_or("Unassigned"), theme.text, &theme))
                 .child(metadata(if overdue { "Due · overdue" } else { "Due date" }, due.as_deref().unwrap_or("No due date"),
                     if overdue { theme.warning } else { theme.text }, &theme)))
             .child(div().w_full().min_w_0().flex().flex_col().gap(px(14.0))
-                .child(section_title("Task instructions", &theme))
+                .child(section_title("Saved brief · intended outcome", &theme))
                 .child(specification)
                 .when(detail.specification_truncated, |el| {
                     el.child(div().text_size(px(12.0)).line_height(px(18.0)).text_color(theme.text_muted)
@@ -349,7 +351,7 @@ impl TaskDetailPage {
                 }))
             .child(div().pt(px(22.0)).border_t_1().border_color(theme.border)
                 .flex().flex_col().gap(px(14.0))
-                .child(section_title("Latest agent run", &theme))
+                .child(section_title("Outcome review · latest recorded run", &theme))
                 .child(run))
             .child(div().text_size(px(12.0)).text_color(theme.text_muted)
                 .child(SharedString::from(format!("Source: Company OS · {} · Times are local.", detail.task_id))))
@@ -428,6 +430,8 @@ impl Render for TaskDetailPage {
                         el.child(div().text_size(px(12.0)).text_color(theme.text_muted)
                             .child(SharedString::from(format!("Updated {}", date.with_timezone(&Local).format("%-I:%M %p")))))
                     })
+                    .child(div().text_size(px(12.0)).line_height(px(18.0)).text_color(theme.text_muted)
+                        .child("Refresh and Try again reload this task record. They do not restart work or submit a decision."))
                     .child(body)))
     }
 }
