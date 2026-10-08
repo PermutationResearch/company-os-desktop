@@ -34,6 +34,7 @@ mod model_catalogs;
 pub mod profile;
 pub mod project_actions;
 pub mod registry;
+pub mod relay_policy;
 pub mod repos;
 pub mod rpc;
 pub mod run_journal;
@@ -434,7 +435,8 @@ impl EngineCore {
             .map_err(|e| EngineError::Other(e.to_string()))
     }
 
-    /// Start hosting our device room: serve the full RPC surface to relay clients and
+    /// Start hosting our device room: serve the RPC surface, minus what
+    /// [`relay_policy`] keeps on this computer, to relay clients and
     /// warm-open chat docs on nudges (§7 cold-chat command delivery). The token source
     /// re-reads auth on every (re)dial, so token refreshes take effect at reconnect.
     pub fn start_host_relay(&self, edge_url: &str) -> zeron_rpc::HostRelay {
@@ -451,7 +453,10 @@ impl EngineCore {
                 }
             }
         });
-        zeron_rpc::HostRelay::spawn(config, self.rpc_service(), on_nudge)
+        let service = Arc::new(relay_policy::RelayRpc {
+            inner: self.rpc_service(),
+        });
+        zeron_rpc::HostRelay::spawn(config, service, on_nudge)
     }
 
     pub fn rpc_service(&self) -> Arc<EngineRpc> {

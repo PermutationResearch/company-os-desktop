@@ -408,6 +408,9 @@ pub(super) fn open(
     ] {
         environment.insert(env_key(OsStr::new(key)), (key.into(), value.into()));
     }
+    for name in zeron_harness::CREDENTIAL_ENV {
+        environment.remove(&env_key(OsStr::new(name)));
+    }
     for (key, value) in overrides {
         environment.insert(
             env_key(OsStr::new(key)),

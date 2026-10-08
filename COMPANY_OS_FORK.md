@@ -151,6 +151,19 @@ installer it starts, so they write the files where it reads them.
   ("did not prove its identity", HTTP 404), so it needs a server that
   carries it. The proof shows the host holds the key; it does not protect
   cleartext from an active relay, which is why remote bases must be HTTPS.
+- **Blast radius (first slice).** No child process (agent harnesses, CLIs,
+  git, terminals) inherits the Company OS bearer, principals, signing key or
+  edge token (`zeron_harness::CREDENTIAL_ENV`). The device relay refuses
+  every Company OS method, terminals and project actions
+  (`zeron_engine::relay_policy`); those work only from this computer.
+  Still open:
+  - The bearer and principals are plain mode-600 files, not OS-keychain items.
+  - The loopback RPC token is a file any same-user process can read. A local
+    agent could therefore answer its own permission prompt or call Company OS
+    methods through the IPC socket. Fixing that needs a UI-held capability
+    separate from that token; a UI attached to a daemon is an IPC client today.
+  - Permission answers still cross the relay from the person's other devices.
+  - Agents are not sandboxed.
 - **Console address.** The console that recovery actions open comes from
   `HSM_COMPANY_CONSOLE_URL` or `COMPANY_OS_CONSOLE_URL`, then
   `COMPANY_OS_CONSOLE_PORT`, then `http://127.0.0.1:3050`.

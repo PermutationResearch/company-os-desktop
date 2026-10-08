@@ -316,13 +316,14 @@ pub fn picker_preview_models(harness: HarnessId) -> Option<Vec<Model>> {
 }
 
 /// Add the login shell's PATH to a child process while preserving the PATH of
-/// the current process. This lets GUI/service launches find user-installed
+/// the current process, and drop [`CREDENTIAL_ENV`]. This lets GUI/service launches find user-installed
 /// CLIs such as Homebrew's `gh` without changing the daemon's own environment.
 pub fn compose_login_shell_path(cmd: &mut tokio::process::Command) {
     compose_path(cmd.as_std_mut(), std::iter::empty());
 }
 
-/// Compose the child's PATH: the resolved executable's directory first, then
+/// Compose the child's PATH (and drop [`CREDENTIAL_ENV`]): the resolved
+/// executable's directory first, then
 /// our own PATH, then the login-shell PATH snapshot — deduped. npm-shim CLIs
 /// are `#!/usr/bin/env node` scripts whose `node` lives beside them in the
 /// version manager's bin dir, and the CLIs themselves shell out to tools
@@ -334,10 +335,30 @@ pub fn compose_child_path(cmd: &mut process::Command, exe: &std::path::Path) {
     );
 }
 
+/// Company OS and edge credentials the desktop may hold in its own
+/// environment. No child (agent harness, CLI, tool, terminal) inherits them:
+/// an agent running as the person must not hold the person's bearer or
+/// principal. A child that needs Company OS authority gets a scoped grant set
+/// explicitly after this scrub (the governed broker rebuilds its environment
+/// from the run grant alone).
+pub const CREDENTIAL_ENV: &[&str] = &[
+    "HSM_COMPANY_API_BEARER_TOKEN",
+    "HSM_COMPANY_API_BEARER",
+    "HSM_COMPANY_API_TOKEN",
+    "HSM_PRINCIPAL_TOKEN",
+    "HSM_COMPANY_PRINCIPAL_TOKEN",
+    "HSM_RUN_CAPABILITY_SIGNING_KEY",
+    "HSM_RUN_CAPABILITY_SIGNING_KEY_FILE",
+    "ZERON_EDGE_TOKEN",
+];
+
 fn compose_path<'a>(
     cmd: &mut std::process::Command,
     executable_dir: impl IntoIterator<Item = &'a std::path::Path>,
 ) {
+    for name in CREDENTIAL_ENV {
+        cmd.env_remove(name);
+    }
     let mut paths: Vec<std::path::PathBuf> = Vec::new();
     for dir in executable_dir {
         paths.push(dir.to_path_buf());
@@ -773,5 +794,23 @@ mod provider_error_class_tests {
                 .provider_error_class(),
             ProviderErrorClass::AuthExpired
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod credential_env_tests {
+    #[tokio::test]
+    async fn children_never_inherit_company_os_credentials() {
+        let mut cmd = crate::process::Command::new("/usr/bin/env");
+        // Stand in for values the desktop inherited at launch.
+        for name in super::CREDENTIAL_ENV {
+            cmd.env(name, "inherited-secret");
+        }
+        cmd.env("HSM_COMPANY_ID", "kept");
+        super::compose_child_path(&mut cmd, std::path::Path::new("/usr/bin/env"));
+        let output = cmd.output().await.expect("run env");
+        let env = String::from_utf8_lossy(&output.stdout);
+        assert!(!env.contains("inherited-secret"), "{env}");
+        assert!(env.contains("HSM_COMPANY_ID=kept"), "{env}");
     }
 }

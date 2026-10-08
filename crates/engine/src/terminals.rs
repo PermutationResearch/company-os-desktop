@@ -277,6 +277,9 @@ impl Terminals {
                 cmd.arg("-l"); // login shell — the user's real PATH/profile
             }
             cmd.cwd(cwd);
+            for name in zeron_harness::CREDENTIAL_ENV {
+                cmd.env_remove(name);
+            }
             cmd.env("TERM", "xterm-256color");
             cmd.env("COLORTERM", "truecolor");
             cmd.env("TERM_PROGRAM", "Company OS");
