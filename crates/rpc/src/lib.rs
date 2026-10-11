@@ -119,6 +119,8 @@ pub mod methods {
     pub const READ_COMPANY_RUN_STORY: &str = "ReadCompanyRunStory";
     /// Read bounded, server-owned semantic Surfaces for one company run.
     pub const READ_COMPANY_RUN_SURFACES: &str = "ReadCompanyRunSurfaces";
+    /// Compile and operate interactive visuals through the selected company authority.
+    pub const COMPANY_OPENUI: &str = "CompanyOpenUI";
     /// Resolve one stored Surface workspace request, apply the desktop's
     /// local operation grant, and record the operator's action.
     pub const ACTIVATE_COMPANY_SURFACE_WORKSPACE_REQUEST: &str =

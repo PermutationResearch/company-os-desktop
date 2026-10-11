@@ -335,6 +335,14 @@ pub(super) fn sweep_inline_hosts() {
 }
 
 impl NativePage {
+    pub fn evaluate(&self, script: &str) {
+        unsafe {
+            self.0
+                .borrow()
+                .view
+                .evaluateJavaScript_completionHandler(&NSString::from_str(script), None);
+        }
+    }
     pub fn new(window: &Window, data: &BrowserData, tx: Sender) -> Result<Self, String> {
         let mtm = MainThreadMarker::new().ok_or("Browser must be created on the main thread")?;
         let new_tab = tx.clone();

@@ -691,7 +691,11 @@ impl Render for BrowserSurface {
                         .truncate()
                         .text_size(px(10.5))
                         .text_color(theme.text_faint)
-                        .child("Sandboxed HTML"),
+                        .child(if inline.compiled_host {
+                            "Agent visual"
+                        } else {
+                            "Sandboxed HTML"
+                        }),
                 )
                 .child(inline_button(
                     "visualization-source",
@@ -711,34 +715,38 @@ impl Render for BrowserSurface {
                         }
                     }),
                 ))
-                .child(inline_button(
-                    "visualization-expand",
-                    expand_label,
-                    &theme,
-                    cx.listener(|this, _, _, cx| {
-                        let expanded = this
-                            .inline_visualization
-                            .as_ref()
-                            .is_some_and(|inline| inline.expanded);
-                        this.set_inline_expanded(!expanded, cx);
-                    }),
-                ))
-                .child(inline_button(
-                    "visualization-save",
-                    save_label,
-                    &theme,
-                    cx.listener(|this, _, _, cx| {
-                        let saved = this
-                            .inline_visualization
-                            .as_ref()
-                            .and_then(|inline| inline.saved.clone())
-                            .filter(|path| path.is_file());
-                        match saved {
-                            Some(path) => cx.reveal_path(&path),
-                            None => this.save_inline_visualization(cx),
-                        }
-                    }),
-                ))
+                .when(!inline.compiled_host, |el| {
+                    el.child(inline_button(
+                        "visualization-expand",
+                        expand_label,
+                        &theme,
+                        cx.listener(|this, _, _, cx| {
+                            let expanded = this
+                                .inline_visualization
+                                .as_ref()
+                                .is_some_and(|inline| inline.expanded);
+                            this.set_inline_expanded(!expanded, cx);
+                        }),
+                    ))
+                })
+                .when(!inline.compiled_host, |el| {
+                    el.child(inline_button(
+                        "visualization-save",
+                        save_label,
+                        &theme,
+                        cx.listener(|this, _, _, cx| {
+                            let saved = this
+                                .inline_visualization
+                                .as_ref()
+                                .and_then(|inline| inline.saved.clone())
+                                .filter(|path| path.is_file());
+                            match saved {
+                                Some(path) => cx.reveal_path(&path),
+                                None => this.save_inline_visualization(cx),
+                            }
+                        }),
+                    ))
+                })
         });
         let source_body = self.inline_visualization.as_ref().and_then(|inline| {
             inline.show_source.then(|| {

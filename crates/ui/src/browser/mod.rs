@@ -119,6 +119,8 @@ pub struct BrowserSurface {
 
 pub(crate) struct InlineVisualization {
     pub source: String,
+    pub host_height: Option<f32>,
+    pub compiled_host: bool,
     document: String,
     data_dir: Option<PathBuf>,
     pub expanded: bool,
@@ -238,6 +240,8 @@ impl BrowserSurface {
         surface.presentation = Presentation::Live;
         surface.inline_visualization = Some(InlineVisualization {
             source,
+            host_height: None,
+            compiled_host: false,
             document,
             data_dir,
             expanded: false,
@@ -347,6 +351,16 @@ impl BrowserSurface {
         }
     }
 
+    /// Execute host-owned bridge code, never model-authored JavaScript.
+    pub(crate) fn evaluate_js(&self, script: &str) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(native) = &self.native {
+            native.evaluate(script);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let _ = script;
+    }
+
     pub fn title(&self) -> gpui::SharedString {
         self.page.label().into()
     }
@@ -446,8 +460,10 @@ impl BrowserSurface {
 
     /// Content height the inline visualization's host page last reported.
     pub(crate) fn inline_content_height(&self) -> Option<f32> {
-        self.inline_visualization.as_ref()?;
-        crate::html_visualization::reported_height(&self.page.title)
+        let inline = self.inline_visualization.as_ref()?;
+        inline
+            .host_height
+            .or_else(|| crate::html_visualization::reported_height(&self.page.title))
     }
 
     pub(crate) fn set_inline_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {

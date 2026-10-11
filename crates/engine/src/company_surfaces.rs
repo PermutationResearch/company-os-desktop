@@ -35,6 +35,7 @@ mod agent_builder;
 mod beads;
 mod connector_sign_in;
 mod desktop_control;
+mod openui;
 mod records;
 mod recurring_overrides;
 
@@ -4047,6 +4048,7 @@ impl CompanySurfacesRpc {
                 | methods::QUERY_COMPANY_TRACES
                 | methods::WATCH_COMPANY_TRACES
                 | methods::READ_COMPANY_RUN_STORY
+                | methods::COMPANY_OPENUI
                 | methods::READ_COMPANY_RUN_TIMELINE
                 | methods::READ_COMPANY_RUN_DIFF
                 | methods::PREVIEW_COMPANY_RUN_OPERATION
@@ -4160,6 +4162,9 @@ impl RpcService for CompanySurfacesRpc {
         }
         let client = self.resolved_client().map_err(RpcError::Failed)?;
         match method {
+            methods::COMPANY_OPENUI => {
+                RpcReply::value(&client.openui(params).await.map_err(RpcError::Failed)?)
+            }
             methods::READ_COMPANY_IDENTITY => {
                 if !params.as_object().is_some_and(|object| object.is_empty()) {
                     return Err(RpcError::BadParams(

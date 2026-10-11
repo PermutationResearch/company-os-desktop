@@ -138,9 +138,92 @@ mod tests {
     }
 
     #[test]
+    fn compiled_visual_uses_opaque_runtime_and_acknowledged_host_events() {
+        let doc = compiled_document(&crate::theme::Theme::default()).unwrap();
+        assert!(doc.contains("sandbox=\"allow-scripts\""));
+        assert!(!doc.contains("allow-same-origin"));
+        assert!(doc.contains("connect-src 'none'"));
+        assert!(doc.contains("if(e.source!==frame.contentWindow"));
+        assert!(doc.contains("window.zeronOpenUIAck=id=>"));
+        assert!(doc.contains("queue.shift();pump();"));
+        let child_json = doc
+            .split("frame.srcdoc = ")
+            .nth(1)
+            .unwrap()
+            .split(";\n")
+            .next()
+            .unwrap();
+        let child: String = serde_json::from_str(child_json).unwrap();
+        assert!(child.contains("window.CompanyOpenUI.renderCompiled(root,d.document"));
+        assert!(child.contains("if(e.source!==parent"));
+        assert!(
+            !child.contains("window.CompanyOpenUI.render("),
+            "host must only deliver compiled data"
+        );
+        assert!(child.contains("type: 'zeron:visual-height'"));
+        assert!(
+            doc.contains("if(d.type==='zeron:visual-height')"),
+            "native bridge must consume the child's actual height protocol"
+        );
+    }
+
+    #[test]
     fn openui_model_source_limit_excludes_the_packaged_runtime() {
         let theme = crate::theme::Theme::default();
         assert!(themed_document(&"x".repeat(MAX_SOURCE_BYTES + 1), &theme).is_err());
         assert!(themed_document("root = TextContent(\"Hello\")", &theme).is_ok());
     }
+}
+
+/// Stable opaque child. Only compiled data crosses its bridge.
+pub(crate) fn compiled_document(theme: &crate::theme::Theme) -> Result<String, String> {
+    let renderer = RENDERER.replace("</script", "<\\/script");
+    let child = format!(
+        r#"<div id="openui-root"></div><script>{renderer}</script><script>
+const root=document.getElementById('openui-root'); let state={{}}, initialized=false;
+window.addEventListener('message',e=>{{
+ if(e.source!==parent || e.data?.type!=='company-os:openui-compiled')return;
+ try{{const d=e.data;state=initialized?{{...d.state,...state}}:(d.state??state);initialized=true;
+ const render=()=>window.CompanyOpenUI.renderCompiled(root,d.document,{{state,
+ onState:next=>{{state=next;render();parent.postMessage({{type:'company-os:openui-state',state}},'*');}},
+ onSubmit:d.canSubmit?input=>parent.postMessage({{type:'company-os:openui-submit',...input}},'*'):undefined}});render();
+ }}catch{{root.textContent='Visual unavailable';}}
+}});
+</script>"#
+    );
+    let doc = document(&child, &Palette::from_theme(theme))?;
+    let bridge = r#"
+const queue=[];let seq=0;let lastHeight;
+const pump=()=>{if(queue.length)document.title='zeron:openui:'+JSON.stringify(queue[0]);};
+const enqueue=data=>{
+ if(data.type==='height' || data.type==='company-os:openui-state'){
+  const i=queue.findIndex((item,index)=>index>0 && item.data.type===data.type);
+  if(i>=0){queue[i].data=data;return;}
+ }
+ if(queue.length>=64)return;
+ queue.push({id:++seq,data});pump();
+};
+window.zeronOpenUIAck=id=>{if(queue[0]?.id===id){queue.shift();pump();}};
+window.zeronOpenUIUpdate=data=>{frame.contentWindow.postMessage(data,'*');};
+frame.addEventListener('load',()=>enqueue({type:'ready'}));
+window.addEventListener('message',e=>{
+ if(e.source!==frame.contentWindow || !e.data || typeof e.data!=='object')return;
+ const d=e.data;
+ if(d.type==='zeron:visual-height'){
+ const n=Number(d.height);if(!Number.isFinite(n))return;
+ const height=Math.max(120,Math.min(4000,Math.ceil(n)));frame.style.height=height+'px';
+ if(height!==lastHeight){lastHeight=height;enqueue({type:'height',height});}
+ }else if(d.type==='company-os:openui-state' && new TextEncoder().encode(JSON.stringify(d.state)).length<=98304){enqueue(d);}
+ else if(d.type==='company-os:openui-submit' && typeof d.formId==='string' && new TextEncoder().encode(JSON.stringify(d.values)).length<=4096){enqueue(d);}
+});
+"#;
+    let start = doc
+        .find(";\nwindow.addEventListener('message'")
+        .ok_or("Missing host bridge")?
+        + 2;
+    let end = doc[start..]
+        .find("</script>")
+        .ok_or("Missing host script")?
+        + start;
+    Ok(format!("{}{}{}", &doc[..start], bridge, &doc[end..]))
 }

@@ -3499,6 +3499,7 @@ pub struct Transcript {
     /// virtualized list retains only elements belonging to recently visible
     /// rows, so native pages are released when their rows leave the viewport.
     html_surfaces: Rc<RefCell<HashMap<String, Entity<crate::browser::BrowserSurface>>>>,
+    openui_surfaces: Rc<RefCell<HashMap<String, Entity<crate::openui_host::OpenUIHost>>>>,
     /// Host documents built per HTML fence, keyed like `html_surfaces`, so a
     /// repaint does not re-read workspace images or rebuild the wrapper.
     html_documents: HashMap<String, HtmlDocument>,
@@ -3865,6 +3866,7 @@ impl Transcript {
             attachment_preview_focus: cx.focus_handle(),
             attachment_preview_return_focus: None,
             html_surfaces: Rc::default(),
+            openui_surfaces: Rc::default(),
             html_documents: HashMap::new(),
             html_errors: Rc::default(),
             html_subscriptions: HashMap::new(),
@@ -6568,11 +6570,46 @@ impl Transcript {
         let fences = render::html_fences(block, block_ix);
         let data_dir = self.state.read(cx).data_dir.clone();
         let mut surfaces = self.html_surfaces.borrow_mut();
+        let mut openui_surfaces = self.openui_surfaces.borrow_mut();
         let mut errors = self.html_errors.borrow_mut();
         let mut retained = HashSet::new();
         for (ix, source, openui) in fences {
             let key = format!("{row_id}-html-{ix}");
             retained.insert(key.clone());
+            if openui {
+                let top = if self.doc_override.is_some() {
+                    px(0.0)
+                } else {
+                    px(Theme::TITLEBAR_HEIGHT)
+                };
+                let bottom = px(self.bottom_clearance + Theme::TRANSCRIPT_FADE_BAND);
+                if let Some(host) = openui_surfaces.get(&key).cloned() {
+                    host.update(cx, |host, cx| {
+                        host.set_vertical_occlusion(top, bottom, cx);
+                        host.update_source(source.clone(), false, cx);
+                    });
+                } else {
+                    let state = self.state.clone();
+                    let host = cx.new(|cx| {
+                        let mut host = crate::openui_host::OpenUIHost::new_preview(
+                            source.clone(),
+                            false,
+                            state,
+                            window,
+                            cx,
+                        );
+                        host.set_vertical_occlusion(top, bottom, cx);
+                        host
+                    });
+                    let row = row_id.clone();
+                    let subscription = cx.subscribe(&host, move |this, _, _event, cx| {
+                        this.diagram_layout_changed(std::slice::from_ref(&row), cx);
+                    });
+                    self.html_subscriptions.insert(key.clone(), subscription);
+                    openui_surfaces.insert(key, host);
+                }
+                continue;
+            }
             let cached = self.html_documents.get(&key).filter(|cached| {
                 cached.source == source
                     && cached.openui == openui
@@ -6671,14 +6708,16 @@ impl Transcript {
                 || expanded.as_ref() == Some(key)
         };
         surfaces.retain(|key, _| keep(key));
+        openui_surfaces.retain(|key, _| keep(key));
         errors.retain(|key, _| keep(key));
         self.html_documents.retain(|key, _| keep(key));
         self.html_subscriptions
-            .retain(|key, _| surfaces.contains_key(key));
+            .retain(|key, _| surfaces.contains_key(key) || openui_surfaces.contains_key(key));
     }
 
     fn html_media(&self) -> render::MediaUi {
         let html_surfaces = self.html_surfaces.clone();
+        let openui_surfaces = self.openui_surfaces.clone();
         let html_errors = self.html_errors.clone();
         let html_expanded = self.html_expanded.clone();
         render::MediaUi {
@@ -6701,6 +6740,9 @@ impl Transcript {
                             .child(label)
                             .into_any_element(),
                     );
+                }
+                if let Some(host) = openui_surfaces.borrow().get(id.as_ref()).cloned() {
+                    return Some(div().child(host).into_any_element());
                 }
                 if let Some(surface) = html_surfaces.borrow().get(id.as_ref()).cloned() {
                     return Some(div().child(surface).into_any_element());

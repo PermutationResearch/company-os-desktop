@@ -45,6 +45,8 @@ fn main() {
     assert!(encoded < 4 * 1024 * 1024, "exceeds Linux encoded command cap");
     println!("Native document: {} bytes; encoded command: {} bytes", document.len(), encoded);
     std::fs::write(&args[2], document).unwrap();
+    let compiled = openui_visualization::compiled_document(&theme::Theme).unwrap();
+    std::fs::write(format!("{}.compiled.html", args[2]), compiled).unwrap();
 }
 ''')
 PY
