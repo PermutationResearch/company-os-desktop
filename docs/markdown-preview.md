@@ -50,16 +50,6 @@ Rows request their fences while they lay out, so only painted diagrams cost anyt
 
 A diagram swap remeasures only the rows painting it and uses the same layout signals as other row-height changes. The bottom pin glides to the new end, and the own-turn runway reservation absorbs the change in the same layout without moving the sent prompt. Source toggles keep the stable row identity across streaming completion. The lightbox enlarges the diagram within the memory the retained diagrams leave available and releases that raster when it closes.
 
-## Charts
-
-A ```` ```chart ```` fence holds one JSON object and draws natively with gpui: stacked `area` and `line` charts with markers and a hover readout, `bar` (ranked list for one series, stacked horizontal bars for several), `heatmap`, `treemap`, and `codebase`. The format reference for agents is `skills/zeron-visuals/SKILL.md`; the parser is `crates/ui/src/charts/spec.rs`.
-
-Charts follow the Mermaid streaming rule: only a settled fence (the owner supplies media) is parsed, so a growing reply shows source until the block completes. Invalid JSON or mismatched series lengths keep the source with the reason in the header marker. Fences are capped at 2 MiB, 20,000 points and 60,000 tree nodes; parsed specs are cached by source hash so a large treemap is not re-parsed every frame.
-
-Treemaps paint on one canvas and hit-test the pointer against the last layout, so thousands of files cost one element. Click zooms into the deepest directory under the pointer, right click zooms out, and the breadcrumb jumps to any ancestor.
-
-`{"type":"codebase"}` measures the chat's checkout on a background executor: tracked source files from `git ls-files` (size = lines), edits per file from `git log --since=<days>` (color), test share by file-name conventions (Rust inline `#[cfg(test)]` modules are not counted), and the hottest files in view. The requested `path` must resolve inside the checkout. Results are cached for two minutes per directory, window and extension set. The scan runs in the UI process, so it needs the checkout on the same computer; a chat on a remote host shows a notice instead.
-
 ## Implementation validation
 
 The implementation was checked on Linux with the following commands:
