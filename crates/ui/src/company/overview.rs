@@ -101,7 +101,11 @@ fn operational_health_panel(theme: &Theme, snapshot: Option<&serde_json::Value>)
                 ),
             ),
             _ => (
-                "Unavailable".to_owned(),
+                if value["status"] == "insufficient_data" {
+                    "No samples".to_owned()
+                } else {
+                    "Unavailable".to_owned()
+                },
                 value["reason"]
                     .as_str()
                     .unwrap_or("No verified refresh samples")
@@ -115,10 +119,33 @@ fn operational_health_panel(theme: &Theme, snapshot: Option<&serde_json::Value>)
         .as_str()
         .unwrap_or("time unavailable");
     let subtitle = format!("Company OS evidence · last 24 hours · observed {observed}");
-    let latency_detail = snapshot["added_latency"]["reason"]
-        .as_str()
-        .unwrap_or("No paired overhead benchmark is available")
-        .to_owned();
+    let latency = &snapshot["added_latency"];
+    let (latency_value, latency_detail) = match (
+        latency["status"].as_str(),
+        latency["median_ms"].as_f64(),
+        latency["p95_ms"].as_f64(),
+        latency["p99_ms"].as_f64(),
+    ) {
+        (Some("measured"), Some(median), Some(p95), Some(p99)) => (
+            format!("{median:.2} ms median"),
+            format!(
+                "P95 {p95:.2} ms · P99 {:.2} ms · {} paired Code Mode calls",
+                p99,
+                latency["samples"].as_i64().unwrap_or(0),
+            ),
+        ),
+        _ => (
+            if latency["status"] == "insufficient_data" {
+                "No samples".to_owned()
+            } else {
+                "Unavailable".to_owned()
+            },
+            latency["reason"]
+                .as_str()
+                .unwrap_or("No paired tool timings are available")
+                .to_owned(),
+        ),
+    };
     let provider_rows = snapshot["oauth"]["providers"]
         .as_array()
         .into_iter()
@@ -171,7 +198,7 @@ fn operational_health_panel(theme: &Theme, snapshot: Option<&serde_json::Value>)
                 .child(operational_metric_card(
                     theme,
                     "Added latency",
-                    "Unavailable".to_owned(),
+                    latency_value,
                     latency_detail,
                 ))
                 .child(operational_metric_card(
