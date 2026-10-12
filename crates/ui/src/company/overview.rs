@@ -33,6 +33,188 @@ fn panel() -> gpui::Div {
     div().flex().flex_col().gap(px(12.0))
 }
 
+fn operational_metric_card(theme: &Theme, title: &str, value: String, detail: String) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_w(px(190.0))
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(theme.border)
+        .p(px(14.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(title.to_owned())),
+        )
+        .child(
+            div()
+                .text_size(px(20.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(SharedString::from(value)),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .line_height(px(16.0))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(detail)),
+        )
+}
+
+fn operational_health_panel(theme: &Theme, snapshot: Option<&serde_json::Value>) -> gpui::Div {
+    let Some(snapshot) = snapshot else {
+        return panel().child(section(
+            theme,
+            "Operational health",
+            "Current measurements are unavailable. Refresh to try again.",
+        ));
+    };
+    let tool = &snapshot["tool_search"];
+    let tool_value = tool["searches_per_tool_call"]
+        .as_f64()
+        .map(|value| format!("{value:.2} searches / tool"))
+        .unwrap_or_else(|| "Unavailable".to_owned());
+    let tool_detail = if tool["status"] == "measured" {
+        format!(
+            "{} searches · {} completed tools · Code Mode only",
+            tool["searches"].as_i64().unwrap_or(0),
+            tool["executed_tool_calls"].as_i64().unwrap_or(0)
+        )
+    } else {
+        tool["reason"]
+            .as_str()
+            .unwrap_or("No verified tool samples")
+            .to_owned()
+    };
+    let rate = |value: &serde_json::Value| -> (String, String) {
+        match value["success_rate"].as_f64() {
+            Some(rate) if value["status"] == "measured" => (
+                format!("{:.1}%", rate * 100.0),
+                format!(
+                    "{} of {} refresh attempts succeeded",
+                    value["successes"].as_i64().unwrap_or(0),
+                    value["attempts"].as_i64().unwrap_or(0)
+                ),
+            ),
+            _ => (
+                "Unavailable".to_owned(),
+                value["reason"]
+                    .as_str()
+                    .unwrap_or("No verified refresh samples")
+                    .to_owned(),
+            ),
+        }
+    };
+    let (connector_value, connector_detail) = rate(&snapshot["oauth"]["third_party"]);
+    let (mcp_value, mcp_detail) = rate(&snapshot["oauth"]["mcp_server"]);
+    let observed = snapshot["observed_at"]
+        .as_str()
+        .unwrap_or("time unavailable");
+    let subtitle = format!("Company OS evidence · last 24 hours · observed {observed}");
+    let latency_detail = snapshot["added_latency"]["reason"]
+        .as_str()
+        .unwrap_or("No paired overhead benchmark is available")
+        .to_owned();
+    let provider_rows = snapshot["oauth"]["providers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["source"] == "connector")
+        .take(5)
+        .map(|row| {
+            let provider = row["provider"].as_str().unwrap_or("Provider");
+            let attempts = row["attempts"].as_i64().unwrap_or(0);
+            let success = row["success_rate"].as_f64().unwrap_or(0.0) * 100.0;
+            div()
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(format!(
+                    "{provider}: {success:.1}% · {attempts} attempts"
+                )))
+        })
+        .collect::<Vec<_>>();
+    let recent_attempts = snapshot["oauth"]["recent_attempts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(5)
+        .map(|row| {
+            let provider = row["provider"].as_str().unwrap_or("provider");
+            let outcome = row["outcome"].as_str().unwrap_or("unknown");
+            let at = row["finished_at"].as_str().unwrap_or("time unavailable");
+            let reason = row["reason_code"].as_str().unwrap_or("completed");
+            div()
+                .text_size(px(11.0))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(format!(
+                    "{at} · {provider} · {outcome} · {reason}"
+                )))
+        })
+        .collect::<Vec<_>>();
+    panel()
+        .child(section(theme, "Operational health", &subtitle))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(10.0))
+                .child(operational_metric_card(
+                    theme,
+                    "Tool discovery",
+                    tool_value,
+                    tool_detail,
+                ))
+                .child(operational_metric_card(
+                    theme,
+                    "Added latency",
+                    "Unavailable".to_owned(),
+                    latency_detail,
+                ))
+                .child(operational_metric_card(
+                    theme,
+                    "Connector OAuth refresh",
+                    connector_value,
+                    connector_detail,
+                ))
+                .child(operational_metric_card(
+                    theme,
+                    "MCP session refresh",
+                    mcp_value,
+                    mcp_detail,
+                )),
+        )
+        .child(
+            div()
+                .mt(px(3.0))
+                .text_size(px(12.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .child("Provider refresh health"),
+        )
+        .when(provider_rows.is_empty(), |element| {
+            element.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child("No provider refresh attempts have been recorded in this window."),
+            )
+        })
+        .children(provider_rows)
+        .when(!recent_attempts.is_empty(), |element| {
+            element.child(
+                div()
+                    .mt(px(5.0))
+                    .text_size(px(12.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child("Recent refresh evidence"),
+            )
+        })
+        .children(recent_attempts)
+}
+
 fn relaunch_installed_desktop(cx: &mut Context<CompanyHomePage>) -> bool {
     let zeron_update::InstallKind::MacApp { bundle } = zeron_update::detect_install() else {
         return false;
@@ -1267,6 +1449,10 @@ impl CompanyHomePage {
             .flex()
             .flex_col()
             .gap(px(28.0))
+            .child(operational_health_panel(
+                &theme,
+                self.operational_health.as_ref(),
+            ))
             .child(
                 div()
                     .flex()

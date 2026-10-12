@@ -84,6 +84,7 @@ pub mod methods {
     pub const REPORT_COMPANY_EXTENSION_CRASH: &str = "ReportCompanyExtensionCrash";
     /// Read the Company OS ledger projection used by the native home.
     pub const READ_COMPANY_HOME: &str = "ReadCompanyHome";
+    pub const READ_OPERATIONAL_HEALTH: &str = "ReadOperationalHealth";
     /// Read the secret-free, server-evidenced guided first-run projection.
     /// The engine resolves the protected active-company binding on every call
     /// so browser onboarding completed after app launch is visible immediately.

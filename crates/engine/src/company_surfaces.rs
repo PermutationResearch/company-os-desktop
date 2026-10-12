@@ -1884,6 +1884,18 @@ impl CompanySurfacesClient {
         })
     }
 
+    async fn operational_health(&self) -> Result<Value, String> {
+        let value = self.get("operational-health?window=24h").await?;
+        if value.get("schema").and_then(Value::as_str)
+            != Some("hsm.company_os.operational_health.v1")
+            || value.get("company_id").and_then(Value::as_str)
+                != Some(self.config.company_id.as_str())
+        {
+            return Err("Company OS operational health response is invalid".to_owned());
+        }
+        Ok(value)
+    }
+
     async fn pulse(&self, params: &PulseParams) -> Result<CompanyPulseProjection, String> {
         let limit = params.limit.unwrap_or(6).clamp(1, 12);
         let value = self
@@ -4038,6 +4050,7 @@ impl CompanySurfacesRpc {
         matches!(
             method,
             methods::READ_COMPANY_HOME
+                | methods::READ_OPERATIONAL_HEALTH
                 | methods::READ_COMPANY_FIRST_RUN
                 | methods::READ_REPOSITORY_BEADS
                 | methods::READ_COMPANY_IDENTITY
@@ -4220,6 +4233,19 @@ impl RpcService for CompanySurfacesRpc {
                 let params: HomeParams = serde_json::from_value(params)
                     .map_err(|error| RpcError::BadParams(error.to_string()))?;
                 RpcReply::value(&client.home(&params).await.map_err(RpcError::Failed)?)
+            }
+            methods::READ_OPERATIONAL_HEALTH => {
+                if !params.as_object().is_some_and(|object| object.is_empty()) {
+                    return Err(RpcError::BadParams(
+                        "Operational health accepts no company override".into(),
+                    ));
+                }
+                RpcReply::value(
+                    &client
+                        .operational_health()
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
             }
             methods::READ_COMPANY_PULSE => {
                 let params: PulseParams = serde_json::from_value(params)

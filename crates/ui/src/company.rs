@@ -368,6 +368,7 @@ pub struct CompanyHomePage {
     task_detail_event: Option<Subscription>,
     pulse: Option<CompanyPulseProjection>,
     memory: Option<MemoryHealthProjection>,
+    operational_health: Option<serde_json::Value>,
     error: Option<SharedString>,
     status: Option<SharedString>,
     path_input: Entity<ComposerInput>,
@@ -596,6 +597,7 @@ impl CompanyHomePage {
             task_detail_event: None,
             pulse: None,
             memory: None,
+            operational_health: None,
             error: None,
             status: None,
             path_input,
@@ -661,7 +663,7 @@ impl CompanyHomePage {
         self.loading = true;
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let client = engine.client();
-            let (first_run, home, memory, pulse, roster, identity, workflows) = futures::join!(
+            let (first_run, home, memory, pulse, roster, identity, workflows, operational_health) = futures::join!(
                 client.call(methods::READ_COMPANY_FIRST_RUN, serde_json::json!({})),
                 client.call(methods::READ_COMPANY_HOME, serde_json::json!({})),
                 client.call(methods::READ_MEMORY_HEALTH, serde_json::json!({})),
@@ -669,6 +671,7 @@ impl CompanyHomePage {
                 client.call(methods::READ_COMPANY_AGENTS, serde_json::json!({})),
                 client.call(methods::READ_COMPANY_IDENTITY, serde_json::json!({})),
                 client.call(methods::READ_COMPANY_WORKFLOWS, serde_json::json!({})),
+                client.call(methods::READ_OPERATIONAL_HEALTH, serde_json::json!({})),
             );
             this.update(cx, |page, cx| {
                 page.loading = false;
@@ -714,6 +717,14 @@ impl CompanyHomePage {
                 }
                 page.memory = memory.ok().and_then(|v| serde_json::from_value(v).ok());
                 page.pulse = pulse.ok().and_then(|v| serde_json::from_value(v).ok());
+                match operational_health {
+                    Ok(value) if value.get("schema").and_then(serde_json::Value::as_str)
+                        == Some("hsm.company_os.operational_health.v1") => page.operational_health = Some(value),
+                    _ => {
+                        page.operational_health = None;
+                        unavailable.push("operational health");
+                    }
+                }
                 page.error = (!unavailable.is_empty()).then(|| format!(
                     "Could not refresh {}. Previously loaded records may be out of date. Refresh to retry.",
                     unavailable.join(", ")
