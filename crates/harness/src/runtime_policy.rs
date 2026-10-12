@@ -438,7 +438,8 @@ pub fn canonical_governed_model(harness: HarnessId, model: Option<&str>) -> Resu
         .ok_or_else(|| {
             "Company OS governed execution requires an exact selected model".to_owned()
         })?;
-    let canonical = if harness == HarnessId::Omp {
+    // Company OS runs on the governed OMP runtime, so it shares OMP's ids.
+    let canonical = if matches!(harness, HarnessId::Omp | HarnessId::CompanyOs) {
         canonical_omp_model(selected)
     } else {
         selected.to_owned()
@@ -464,8 +465,10 @@ pub fn validate_model_selection(harness: HarnessId, model: Option<&str>) -> Resu
     let provider = model
         .split_once('/')
         .map(|(provider, _)| provider.trim().to_ascii_lowercase());
-    if !matches!(harness, HarnessId::Pi | HarnessId::Omp)
-        && provider.as_deref() == Some(OMP_CODEX_PROVIDER)
+    if !matches!(
+        harness,
+        HarnessId::Pi | HarnessId::Omp | HarnessId::CompanyOs
+    ) && provider.as_deref() == Some(OMP_CODEX_PROVIDER)
     {
         return Err(format!(
             "{OMP_CODEX_PROVIDER} model selection is supported inside the Pi or OMP harness; select one of those harnesses instead of nesting a provider model in {harness:?}"

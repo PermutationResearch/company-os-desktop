@@ -7985,7 +7985,11 @@ mod tests {
         let offered = offered_harnesses_impl(&catalog(None, None, None, None), false);
         assert_eq!(
             offered.iter().map(|d| d.id).collect::<Vec<_>>(),
-            vec![HarnessId::CompanyOs, HarnessId::ClaudeCode, HarnessId::Codex]
+            vec![
+                HarnessId::CompanyOs,
+                HarnessId::ClaudeCode,
+                HarnessId::Codex
+            ]
         );
         // Enabled alone cannot admit a harness without a brokered adapter.
         let offered = offered_harnesses_impl(

@@ -36,8 +36,7 @@ pub mod signing;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use futures::StreamExt as _;
@@ -252,20 +251,16 @@ async fn load_manifest_at(
     client: &reqwest::Client,
     url: &str,
 ) -> anyhow::Result<Option<VerifiedManifest>> {
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .with_context(|| format!("fetching {url}"))?;
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+    let response = fetch_release_metadata(client, url).await?;
+    if response.status == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    let bytes = resp
-        .error_for_status()
-        .with_context(|| format!("fetching {url}"))?
-        .bytes()
-        .await
-        .with_context(|| format!("reading {url}"))?;
+    anyhow::ensure!(
+        response.status.is_success(),
+        "fetching {url}: HTTP {}",
+        response.status
+    );
+    let bytes = response.body;
     let manifest: Manifest =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {url}"))?;
     if manifest.version.trim().is_empty() {
@@ -273,18 +268,16 @@ async fn load_manifest_at(
     }
     if manifest.is_v2() {
         let sig_url = format!("{url}.sig");
-        let sig = client
-            .get(&sig_url)
-            .send()
-            .await
-            .with_context(|| format!("fetching {sig_url}"))?
-            .error_for_status()
-            .with_context(|| format!("fetching {sig_url}: a v2 manifest must be signed"))?
-            .text()
-            .await
-            .with_context(|| format!("reading {sig_url}"))?;
+        let signature = fetch_release_metadata(client, &sig_url).await?;
+        anyhow::ensure!(
+            signature.status.is_success(),
+            "fetching {sig_url}: a v2 manifest must be signed (HTTP {})",
+            signature.status
+        );
+        let signature = String::from_utf8(signature.body)
+            .with_context(|| format!("reading {sig_url}: signature is not UTF-8"))?;
         let verified =
-            verify_manifest(&bytes, &sig).map_err(|err| anyhow::anyhow!("verify: {err}"))?;
+            verify_manifest(&bytes, &signature).map_err(|err| anyhow::anyhow!("verify: {err}"))?;
         return Ok(Some(verified));
     }
     if !ACCEPT_UNSIGNED_V1_MANIFEST {
@@ -964,7 +957,12 @@ pub fn restart_service() -> anyhow::Result<()> {
     } else {
         run(
             "systemctl",
-            &["--user", "--no-block", "restart", "company-os-desktop.service"],
+            &[
+                "--user",
+                "--no-block",
+                "restart",
+                "company-os-desktop.service",
+            ],
         )
     }
 }

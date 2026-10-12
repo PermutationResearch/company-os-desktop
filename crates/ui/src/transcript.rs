@@ -38,8 +38,8 @@ use gpui::{
     AnyElement, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Entity, Image,
     ImageFormat, ListAlignment, ListOffset, ListScrollEvent, ListState, MouseButton,
     MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels, Point, SharedString,
-    StyledImage as _, StyledText, Subscription, Task, TextAlign, TextRun, Window, canvas, div,
-    img, list, point, prelude::*, px, quad, size,
+    StyledImage as _, StyledText, Subscription, Task, TextAlign, TextRun, Window, canvas, div, img,
+    list, point, prelude::*, px, quad, size,
 };
 
 use zeron_doc::{MessagePart, MessageRole, MessageStatus, SessionMessageEntry, SubagentStatus};
@@ -49,6 +49,7 @@ use crate::company::{
     CompanyEvidenceEvent, is_external_url, native_file_url, resolve_workspace_link,
     workspace_file_activity,
 };
+use crate::markdown::mermaid_cache::{self, MermaidCache};
 use crate::markdown::parser::{
     Block, BlockTree, IncrementalParser, InlineRun, InlineStyle, parse_full,
 };
@@ -2256,7 +2257,11 @@ pub fn live_subagent_activity(rows: &[Row]) -> zeron_proto::view::SubagentActivi
                 RowKind::ToolGroup { tools, .. } => Some(tools),
                 _ => None,
             })
-            .flat_map(|tools| tools.iter().map(|tool| (&tool.call, tool.resolved, tool.is_error))),
+            .flat_map(|tools| {
+                tools
+                    .iter()
+                    .map(|tool| (&tool.call, tool.resolved, tool.is_error))
+            }),
     )
 }
 
@@ -3495,6 +3500,12 @@ pub struct Transcript {
     /// Focused while the lightbox is open so Escape reaches it.
     attachment_preview_focus: gpui::FocusHandle,
     attachment_preview_return_focus: Option<gpui::FocusHandle>,
+    /// Mermaid fences drawn as diagrams in settled Markdown blocks. Each
+    /// row's media handler requests its fences while laying out, so only
+    /// painted diagrams are rendered (see [`MermaidCache`]).
+    diagrams: Rc<RefCell<MermaidCache>>,
+    /// The media handler over `diagrams`, built once and shared by every row.
+    diagram_media: Option<render::MediaUi>,
     /// Sandboxed WebViews keyed by transcript row and fence index. The
     /// virtualized list retains only elements belonging to recently visible
     /// rows, so native pages are released when their rows leave the viewport.
@@ -3510,6 +3521,11 @@ pub struct Transcript {
     html_subscriptions: HashMap<String, Subscription>,
     /// The HTML fence currently shown in the transcript's full-view overlay.
     html_expanded: Rc<RefCell<Option<String>>>,
+    /// The single serialized diagram render loop, while requests remain.
+    diagram_worker: Option<Task<()>>,
+    /// Prepared diagram shown in the lightbox: its natural size frames the
+    /// enlarged raster, which is released when the lightbox closes.
+    diagram_zoom: Option<crate::image_media::MediaImage>,
     /// In-flight ReadAttachmentChunk loads, keyed by device, path and validation
     /// policy; results land in the global attachment cache.
     attachment_loads: HashMap<crate::attachments::AttachmentKey, Task<()>>,
@@ -3761,6 +3777,11 @@ impl Transcript {
             .ok();
         });
         let observe = cx.observe(&state, |this: &mut Self, _, cx| this.sync(cx));
+        cx.on_release(|this: &mut Self, cx| {
+            this.close_diagram_zoom(cx);
+            crate::image_media::release_media(this.diagrams.borrow_mut().drain(), cx);
+        })
+        .detach();
         let text_changes = cx.subscribe(
             &state,
             |this: &mut Self, state, event: &crate::state::TranscriptTextChanged, cx| {
@@ -3865,12 +3886,16 @@ impl Transcript {
             attachment_preview: None,
             attachment_preview_focus: cx.focus_handle(),
             attachment_preview_return_focus: None,
+            diagrams: Rc::default(),
+            diagram_media: None,
             html_surfaces: Rc::default(),
             openui_surfaces: Rc::default(),
             html_documents: HashMap::new(),
             html_errors: Rc::default(),
             html_subscriptions: HashMap::new(),
             html_expanded: Rc::default(),
+            diagram_worker: None,
+            diagram_zoom: None,
             attachment_loads: HashMap::new(),
             attachment_retries: HashMap::new(),
             follow_ups: Vec::new(),
@@ -4997,7 +5022,9 @@ impl Transcript {
         for row in rows {
             match &row.kind {
                 RowKind::LiveMarkdown { .. } => return false,
-                RowKind::ToolGroup { auto_open: true, .. } => return false,
+                RowKind::ToolGroup {
+                    auto_open: true, ..
+                } => return false,
                 RowKind::InputChip { resolved, .. } if !*resolved => return false,
                 RowKind::Markdown { .. }
                 | RowKind::ToolGroup { .. }
@@ -5651,6 +5678,11 @@ impl Transcript {
             .collect();
         self.code_fences
             .retain(|key, _| active_code_fences.contains(key));
+        // Diagram source toggles follow the same stable row identity.
+        if self.diagrams.borrow().has_source_toggles() {
+            let row_ids: HashSet<&str> = new_rows.iter().map(|row| row.id.as_ref()).collect();
+            self.diagrams.borrow_mut().retain_rows(&row_ids);
+        }
 
         // Text already streamed before this (re)attach is the veil BASELINE:
         // its rows' veils seed instead of fading (render creates them from
@@ -6554,7 +6586,7 @@ impl Transcript {
             .into_any_element()
     }
 
-    /// Prepare complete HTML/OpenUI fences and incremental SVG previews.
+    /// Prepare compiled OpenUI hosts while streaming, and HTML views once settled.
     /// The frame itself remains owned by the virtualized transcript.
     fn prepare_html_surfaces(
         &mut self,
@@ -6581,6 +6613,9 @@ impl Transcript {
             }
             retained.insert(key.clone());
             if kind == render::HtmlFenceKind::OpenUi {
+                surfaces.remove(&key);
+                self.html_documents.remove(&key);
+                errors.remove(&key);
                 let top = if self.doc_override.is_some() {
                     px(0.0)
                 } else {
@@ -6590,14 +6625,14 @@ impl Transcript {
                 if let Some(host) = openui_surfaces.get(&key).cloned() {
                     host.update(cx, |host, cx| {
                         host.set_vertical_occlusion(top, bottom, cx);
-                        host.update_source(source.clone(), false, cx);
+                        host.update_source(source.clone(), is_streaming, cx);
                     });
                 } else {
                     let state = self.state.clone();
                     let host = cx.new(|cx| {
                         let mut host = crate::openui_host::OpenUIHost::new_preview(
                             source.clone(),
-                            false,
+                            is_streaming,
                             state,
                             window,
                             cx,
@@ -6739,14 +6774,18 @@ impl Transcript {
             .retain(|key, _| surfaces.contains_key(key) || openui_surfaces.contains_key(key));
     }
 
-    fn html_media(&self) -> render::MediaUi {
+    /// Media wiring for settled Markdown: Mermaid, chart and HTML fences only
+    /// render after their source block is complete. Inline images keep their
+    /// ordinary chat rendering.
+    fn diagram_media(&mut self, cx: &Context<Self>) -> render::MediaUi {
+        let cache = self.diagrams.clone();
+        let owner = cx.weak_entity();
         let html_surfaces = self.html_surfaces.clone();
         let openui_surfaces = self.openui_surfaces.clone();
         let html_errors = self.html_errors.clone();
         let html_expanded = self.html_expanded.clone();
-        render::MediaUi {
+        let media = self.diagram_media.get_or_insert_with(|| render::MediaUi {
             image: None,
-            diagram: None,
             html: Some(Rc::new(move |id| {
                 // Native views draw above GPUI content, so while any fence is
                 // in full view every row fence yields to a placeholder.
@@ -6781,7 +6820,102 @@ impl Transcript {
                         .into_any_element(),
                 )
             })),
+            diagram: Some(Rc::new(move |code, id, _theme| {
+                let lookup = cache.borrow_mut().request(code, &id);
+                match lookup {
+                    mermaid_cache::Lookup::Pending => render::DiagramView::Source,
+                    mermaid_cache::Lookup::Failed(reason) => render::DiagramView::Failed(reason),
+                    mermaid_cache::Lookup::Ready(media) => {
+                        let show_source = cache.borrow().source_visible(&id);
+                        let body = if show_source {
+                            gpui::Empty.into_any_element()
+                        } else {
+                            let open = owner.clone();
+                            let source = media.clone();
+                            crate::image_media::preview_element(
+                                &media,
+                                format!("{id}-image").into(),
+                                move |window, cx| {
+                                    let _ = open.update(cx, |this, cx| {
+                                        this.open_diagram_preview(source.clone(), window, cx)
+                                    });
+                                },
+                            )
+                        };
+                        let toggle = owner.clone();
+                        render::DiagramView::Diagram(render::DiagramUi {
+                            body,
+                            show_source,
+                            toggle_source: Rc::new(move |_, cx| {
+                                let _ = toggle.update(cx, |this, cx| {
+                                    this.diagrams.borrow_mut().toggle_source(&id);
+                                    let row = mermaid_cache::frame_row(&id).to_owned();
+                                    this.diagram_layout_changed(&[row.into()], cx);
+                                });
+                            }),
+                        })
+                    }
+                }
+            })),
+        });
+        media.clone()
+    }
+
+    /// Render requested diagrams one at a time off the UI thread. The loop
+    /// picks its next source between renders, so rows that scrolled away in
+    /// the meantime are skipped rather than queued.
+    fn ensure_diagram_worker(&mut self, cx: &mut Context<Self>) {
+        if self.diagram_worker.is_some() || !self.diagrams.borrow_mut().take_new_requests() {
+            return;
         }
+        self.diagram_worker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let job = this.update(cx, |this, cx| {
+                    let job = this.diagrams.borrow_mut().next_job();
+                    if job.is_none() {
+                        this.diagram_worker = None;
+                    }
+                    job.map(|code| {
+                        (
+                            code,
+                            crate::markdown::mermaid::Palette::from_theme(Theme::of(cx)),
+                            crate::theme::style_generation(),
+                        )
+                    })
+                });
+                let Ok(Some((code, palette, style))) = job else {
+                    return;
+                };
+                let source = code.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let svg = crate::markdown::mermaid::render(&source, &palette)?;
+                        crate::image_media::decode_image("image/svg+xml", svg.into_bytes())
+                    })
+                    .await;
+                if this
+                    .update(cx, |this, cx| this.finish_diagram(code, style, result, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }));
+    }
+
+    fn finish_diagram(
+        &mut self,
+        code: String,
+        style: u32,
+        result: Result<crate::image_media::MediaImage, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((rows, released)) = self.diagrams.borrow_mut().finish(code, style, result) else {
+            return;
+        };
+        crate::image_media::release_media(released, cx);
+        self.diagram_layout_changed(&rows, cx);
     }
 
     /// A diagram replaced its source (or the reverse): remeasure the rows
@@ -6806,6 +6940,50 @@ impl Transcript {
             self.own_turn_kick = true;
         }
         cx.notify();
+    }
+
+    /// Open a diagram in the shared lightbox, rasterized for the window
+    /// within the memory the retained diagrams leave available.
+    fn open_diagram_preview(
+        &mut self,
+        source: crate::image_media::MediaImage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_diagram_zoom(cx);
+        let viewport = window.viewport_size();
+        let available = mermaid_cache::MAX_RETAINED_BYTES
+            .saturating_sub(self.diagrams.borrow().retained_bytes());
+        let enlarged = source.enlarged(
+            (
+                f32::from(viewport.width) * 0.9,
+                f32::from(viewport.height) * 0.85,
+            ),
+            window.scale_factor(),
+            available,
+            None,
+        );
+        self.attachment_preview_return_focus = window.focused(cx);
+        self.attachment_preview = Some(
+            crate::attachments::PreviewImage::new("Mermaid diagram", enlarged.image)
+                .with_plate(crate::markdown::mermaid::Palette::plate(Theme::of(cx))),
+        );
+        self.diagram_zoom = Some(source);
+        window.focus(&self.attachment_preview_focus, cx);
+        cx.notify();
+    }
+
+    /// Release a diagram lightbox's dedicated raster. The row's own preview
+    /// stays with the diagram cache.
+    fn close_diagram_zoom(&mut self, cx: &mut gpui::App) {
+        let Some(source) = self.diagram_zoom.take() else {
+            return;
+        };
+        if let Some(preview) = self.attachment_preview.take()
+            && !Arc::ptr_eq(&preview.image, &source.image)
+        {
+            cx.defer(move |cx| gpui::ImageSource::Image(preview.image).evict(None, cx));
+        }
     }
 
     fn render_generated_image(
@@ -7566,7 +7744,7 @@ impl Transcript {
                 let code = self.code_uis_for(&row.id, &top.block, *block_ix, cx);
                 let opts = RenderOptions {
                     tasks: None,
-                    media: Some(self.html_media()),
+                    media: Some(self.diagram_media(cx)),
                     row_key: row.id.clone(),
                     veil: None,
                     cache: (!render_cache_disabled()).then(|| self.render_cache.clone()),
@@ -7641,7 +7819,7 @@ impl Transcript {
                     .is_some_and(|next| next.entry_id == row.entry_id);
                 let has_streaming_visual = render::html_fences(&top.block, *block_ix)
                     .iter()
-                    .any(|(_, _, kind)| *kind == render::HtmlFenceKind::Svg);
+                    .any(|(_, _, kind)| *kind != render::HtmlFenceKind::Html);
                 if settled || has_streaming_visual {
                     self.prepare_html_surfaces(
                         &row.id,
@@ -7655,7 +7833,7 @@ impl Transcript {
                 }
                 let opts = RenderOptions {
                     tasks: None,
-                    media: (settled || has_streaming_visual).then(|| self.html_media()),
+                    media: (settled || has_streaming_visual).then(|| self.diagram_media(cx)),
                     row_key: row.id.clone(),
                     veil: veil.clone(),
                     cache: (!render_cache_disabled()).then(|| self.render_cache.clone()),
@@ -7679,6 +7857,7 @@ impl Transcript {
                         let seed_opts = RenderOptions {
                             cache: None,
                             link: None,
+                            // Seed fences as source text, never request diagrams.
                             media: None,
                             ..opts.clone()
                         };
@@ -7747,6 +7926,8 @@ impl Transcript {
             RowKind::ErrorChip { message } => error_chip(message.clone(), &theme),
             RowKind::ForkMarker { source_title, .. } => fork_marker(source_title.clone(), &theme),
         };
+        // Diagram fences this row just requested start rendering after layout.
+        self.ensure_diagram_worker(cx);
 
         // Hover-revealed metadata strip: a RESERVED 32px lane under the
         // entry's last row. Timestamp and reply actions only flip
@@ -9098,7 +9279,6 @@ fn fork_marker(source_title: SharedString, theme: &Theme) -> AnyElement {
         .gap(px(6.0))
         .child(
             div()
-
                 .w_full()
                 .min_w_0()
                 .flex()
@@ -9445,7 +9625,9 @@ fn chip_header_row(
         ToolCall::ReadFile { path }
         | ToolCall::WriteFile { path, .. }
         | ToolCall::EditFile { path, .. }
-        | ToolCall::ApplyPatch { path: Some(path), .. } => Some(path.as_str()),
+        | ToolCall::ApplyPatch {
+            path: Some(path), ..
+        } => Some(path.as_str()),
         _ => None,
     };
     let running = tool.subagent_ref.is_some()
@@ -10189,7 +10371,6 @@ impl Render for Transcript {
                 *expanded = None;
             }
         }
-
         self.rendered_rows.clear();
         let compact_mode = crate::settings::transcript_compact_mode(cx);
         if self.compact_mode != compact_mode {
@@ -10245,6 +10426,23 @@ impl Render for Transcript {
         // Release gpui-side decoded copies of any images the attachment LRU
         // evicted since the last frame (no-op when nothing was evicted).
         crate::attachments::flush_evicted(Some(window), cx);
+        // Diagram requests are scoped to paint passes; rasters follow the
+        // reading column and display density (a no-op while both hold).
+        let released_diagrams = {
+            let mut diagrams = self.diagrams.borrow_mut();
+            let mut released = diagrams.begin_frame(crate::theme::style_generation());
+            let list_width = f32::from(self.list.viewport_bounds().size.width);
+            let column = if list_width > 0.0 {
+                self.content_width.min(list_width)
+            } else {
+                self.content_width
+            };
+            released.extend(diagrams.set_view((column.max(1.0), 480.0), window.scale_factor()));
+            released
+        };
+        if !released_diagrams.is_empty() {
+            crate::image_media::release_media(released_diagrams, cx);
+        }
         // Own-turn driver: measurements are only authoritative after layout,
         // so reservation sizing, the send glide, and the outgrown-handoff
         // each advance at most once per requested frame. Scheduled on every
@@ -10366,6 +10564,10 @@ impl Render for Transcript {
         } else {
             list_el.into_any_element()
         };
+        // TODO(follow-up icon): the avatar still uses the Chief Keef placeholder
+        // (chief_keef_image); replace with a real follow-up icon before shipping.
+        let bottom_clearance = self.bottom_clearance;
+        let follow_ups = self.render_follow_up_chips(cx);
         let root = div()
             .relative()
             .size_full()
@@ -10382,7 +10584,14 @@ impl Render for Transcript {
             // (document paint order = selection order; see markdown/render.rs).
             .child(crate::markdown::render::selection_frame_reset())
             .child(content)
-            .child(rail);
+            .child(rail)
+            .children(follow_ups.map(|chips| {
+                div()
+                    .absolute()
+                    .right(px(12.0))
+                    .bottom(px(bottom_clearance + 12.0))
+                    .child(chips)
+            }));
         // Full view for an inline HTML visualization: the same surface entity
         // moves from its row (which shows a placeholder) into this overlay.
         let expanded_surface = self
@@ -10419,12 +10628,19 @@ impl Render for Transcript {
         // (AttachmentPreviewDialog: bare lightbox, click closes).
         if let Some(preview) = self.attachment_preview.clone() {
             let weak = cx.weak_entity();
-            return root.child(crate::attachments::lightbox(
+            // A diagram's enlarged raster is framed by its natural size.
+            let natural_size = self
+                .diagram_zoom
+                .as_ref()
+                .map(|source| size(px(source.width), px(source.height)));
+            return root.child(crate::attachments::lightbox_with_size(
                 window,
                 &preview,
                 &self.attachment_preview_focus,
+                natural_size,
                 move |window, cx| {
                     if let Ok(focus) = weak.update(cx, |this, cx| {
+                        this.close_diagram_zoom(cx);
                         this.attachment_preview = None;
                         cx.notify();
                         this.attachment_preview_return_focus.take()
@@ -14678,6 +14894,366 @@ mod tests {
                     overflow_height,
                     "retiring the minimum must be height-neutral"
                 );
+            });
+        }
+
+        /// Run the next queued diagram synchronously, as the worker would.
+        fn render_next_diagram(transcript: &Entity<Transcript>, cx: &mut gpui::App) -> bool {
+            transcript.update(cx, |this, cx| {
+                let Some(code) = this.diagrams.borrow_mut().next_job() else {
+                    return false;
+                };
+                let palette = crate::markdown::mermaid::Palette::from_theme(Theme::of(cx));
+                let result = crate::markdown::mermaid::render(&code, &palette).and_then(|svg| {
+                    crate::image_media::decode_image("image/svg+xml", svg.into_bytes())
+                });
+                assert!(result.is_ok(), "fixture diagram must render");
+                this.finish_diagram(code, crate::theme::style_generation(), result, cx);
+                true
+            })
+        }
+
+        const MERMAID_FENCE: &str =
+            "```mermaid\nflowchart TD\n    A[Request] --> B[Plan]\n    B --> C[Done]\n```\n";
+
+        /// Height of the reply's fence row after rendering `text` with
+        /// `status`, read with the viewport anchored on that row.
+        fn fence_row_height(
+            transcript: &Entity<Transcript>,
+            status: MessageStatus,
+            text: &str,
+            window: gpui::WindowHandle<CachedTranscript>,
+            cx: &mut gpui::App,
+        ) -> Pixels {
+            transcript.update(cx, |this, cx| {
+                this.rail_enabled = false;
+                feed(
+                    this,
+                    vec![
+                        prompt("prompt"),
+                        assistant("reply", status, vec![text_part("text", text)]),
+                    ],
+                    cx,
+                );
+                this.pinned = false;
+                let ix = this
+                    .rows
+                    .iter()
+                    .position(|row| row.id.as_ref() == "reply#text.1")
+                    .unwrap();
+                this.list.scroll_to(ListOffset {
+                    item_ix: ix,
+                    offset_in_item: px(0.0),
+                });
+                this.list.remeasure();
+                cx.notify();
+            });
+            draw(window, cx);
+            let this = transcript.read(cx);
+            let ix = this
+                .rows
+                .iter()
+                .position(|row| row.id.as_ref() == "reply#text.1")
+                .unwrap();
+            this.list.bounds_for_item(ix).unwrap().size.height
+        }
+
+        #[test]
+        fn chart_fence_keeps_source_while_streaming_and_draws_once_complete() {
+            with_window(|transcript, window, cx| {
+                let body = r#"{"type":"bar","title":"Turns","categories":["Claude Code","Codex"],"series":[{"name":"low","values":[2,11]},{"name":"high","values":[55,39]}]}"#;
+                let fence = |lang: &str| format!("Intro.\n\n```{lang}\n{body}\n```\n");
+                let source = fence_row_height(
+                    &transcript,
+                    MessageStatus::Complete,
+                    &fence("json"),
+                    window,
+                    cx,
+                );
+                let streaming = fence_row_height(
+                    &transcript,
+                    MessageStatus::Streaming,
+                    &fence("chart"),
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    streaming, source,
+                    "a streaming tail chart fence must stay source"
+                );
+                let drawn = fence_row_height(
+                    &transcript,
+                    MessageStatus::Complete,
+                    &fence("chart"),
+                    window,
+                    cx,
+                );
+                assert_ne!(drawn, source, "a completed chart fence draws the chart");
+                let broken = fence_row_height(
+                    &transcript,
+                    MessageStatus::Complete,
+                    "Intro.\n\n```chart\n{\"type\":\"bar\"}\n```\n",
+                    window,
+                    cx,
+                );
+                let broken_source = fence_row_height(
+                    &transcript,
+                    MessageStatus::Complete,
+                    "Intro.\n\n```json\n{\"type\":\"bar\"}\n```\n",
+                    window,
+                    cx,
+                );
+                assert_eq!(broken, broken_source, "invalid charts keep their source");
+            });
+        }
+
+        #[test]
+        fn mermaid_streaming_tail_keeps_source_until_the_reply_moves_past_it() {
+            with_window(|transcript, window, cx| {
+                let reply = |status, text: String| {
+                    vec![
+                        prompt("prompt"),
+                        assistant("reply", status, vec![text_part("text", &text)]),
+                    ]
+                };
+                let mut text = String::from("Intro.\n\n");
+                // Token-sized commits through the open fence, then the closed
+                // fence while it is still the reply's tail.
+                for token in MERMAID_FENCE.split_inclusive([' ', '\n']) {
+                    text.push_str(token);
+                    transcript.update(cx, |this, cx| {
+                        this.rail_enabled = false;
+                        feed(this, reply(MessageStatus::Streaming, text.clone()), cx)
+                    });
+                    tick(&transcript, window, cx);
+                    let this = transcript.read(cx);
+                    assert!(
+                        this.diagram_worker.is_none(),
+                        "a streaming tail fence must not start a render"
+                    );
+                    assert!(this.diagrams.borrow_mut().next_job().is_none());
+                }
+                // Enough reply after the fence that the viewport can anchor on
+                // it without clamping back to the end.
+                text.push_str(&format!(
+                    "\nAfter the diagram. {}",
+                    "More detail. ".repeat(300)
+                ));
+                transcript.update(cx, |this, cx| {
+                    feed(this, reply(MessageStatus::Streaming, text.clone()), cx)
+                });
+                draw(window, cx);
+                assert!(
+                    transcript.read(cx).diagram_worker.is_some(),
+                    "a fence followed by more reply renders"
+                );
+                // A pinned end is glued, where rows report no bounds; read
+                // them with the viewport anchored at the diagram row instead.
+                transcript.update(cx, |this, cx| {
+                    this.pinned = false;
+                    let ix = this
+                        .rows
+                        .iter()
+                        .position(|row| row.id.as_ref() == "reply#text.1")
+                        .unwrap();
+                    this.list.scroll_to(ListOffset {
+                        item_ix: ix,
+                        offset_in_item: px(0.0),
+                    });
+                    cx.notify();
+                });
+                draw(window, cx);
+                let fence_height = |cx: &gpui::App| {
+                    let this = transcript.read(cx);
+                    let ix = this
+                        .rows
+                        .iter()
+                        .position(|row| row.id.as_ref() == "reply#text.1")
+                        .unwrap();
+                    this.list.bounds_for_item(ix).unwrap().size.height
+                };
+                let source_height = fence_height(cx);
+                assert!(render_next_diagram(&transcript, cx));
+                assert!(
+                    !render_next_diagram(&transcript, cx),
+                    "one request per source"
+                );
+                draw(window, cx);
+                assert_ne!(
+                    fence_height(cx),
+                    source_height,
+                    "the diagram replaced its source"
+                );
+                let frame: SharedString = "reply#text.1-mermaid-1".into();
+                transcript.update(cx, |this, cx| {
+                    assert_eq!(this.diagrams.borrow().ready_count(), 1);
+                    this.diagrams.borrow_mut().toggle_source(&frame);
+                    this.diagram_layout_changed(&["reply#text.1".into()], cx);
+                });
+                draw(window, cx);
+                assert_eq!(
+                    fence_height(cx),
+                    source_height,
+                    "the toggle restores the source"
+                );
+                // Completion keeps row identity, the rendered diagram and
+                // the reader's source toggle; nothing renders again.
+                transcript.update(cx, |this, cx| {
+                    feed(this, reply(MessageStatus::Complete, text.clone()), cx)
+                });
+                draw(window, cx);
+                let this = transcript.read(cx);
+                assert!(this.diagrams.borrow().source_visible(&frame));
+                assert!(this.diagrams.borrow_mut().next_job().is_none());
+            });
+        }
+
+        #[test]
+        fn mermaid_diagram_swap_keeps_a_pinned_stream_at_the_bottom() {
+            with_window(|transcript, window, cx| {
+                let intro = "A paragraph that explains the result in detail. ".repeat(12);
+                let reply = |status, tail: &str| {
+                    let mut text = String::new();
+                    for section in 0..8 {
+                        text.push_str(&format!("Section {section}. {intro}\n\n"));
+                    }
+                    text.push_str(MERMAID_FENCE);
+                    text.push_str(tail);
+                    vec![
+                        prompt("prompt"),
+                        assistant("reply", status, vec![text_part("text", &text)]),
+                    ]
+                };
+                transcript.update(cx, |this, cx| {
+                    this.rail_enabled = false;
+                    feed(
+                        this,
+                        reply(MessageStatus::Streaming, "\nAfter the diagram."),
+                        cx,
+                    )
+                });
+                for _ in 0..50 {
+                    tick(&transcript, window, cx);
+                }
+                let this = transcript.read(cx);
+                assert!(this.pinned);
+                assert!(
+                    this.list.max_offset_for_scrollbar().y > px(100.0),
+                    "must overflow"
+                );
+                assert!(this.distance_from_bottom() <= 1.0);
+                assert!(render_next_diagram(&transcript, cx));
+                for _ in 0..50 {
+                    tick(&transcript, window, cx);
+                }
+                let this = transcript.read(cx);
+                assert!(this.pinned, "a diagram swap is not user input");
+                assert!(this.distance_from_bottom() <= 1.0, "pin follows the swap");
+                // More streaming after the swap keeps following.
+                transcript.update(cx, |this, cx| {
+                    feed(
+                        this,
+                        reply(
+                            MessageStatus::Streaming,
+                            &format!("\nAfter the diagram.\n\n{intro}\n\n{intro}"),
+                        ),
+                        cx,
+                    )
+                });
+                for _ in 0..50 {
+                    tick(&transcript, window, cx);
+                }
+                let this = transcript.read(cx);
+                assert!(this.pinned);
+                assert!(this.distance_from_bottom() <= 1.0);
+                assert!(this.diagrams.borrow_mut().next_job().is_none());
+            });
+        }
+
+        #[test]
+        fn mermaid_completion_renders_the_tail_without_moving_the_runway_prompt() {
+            with_window(|transcript, window, cx| {
+                transcript.update(cx, |this, cx| {
+                    feed(this, vec![prompt("prompt")], cx);
+                    this.rail_enabled = false;
+                });
+                draw(window, cx);
+                transcript.update(cx, |this, cx| {
+                    this.on_own_send("chat".into(), "prompt".into(), cx)
+                });
+                draw(window, cx);
+                for _ in 0..80 {
+                    tick(&transcript, window, cx);
+                }
+                let reply = |status| {
+                    vec![
+                        prompt("prompt"),
+                        assistant(
+                            "reply",
+                            status,
+                            vec![text_part(
+                                "text",
+                                &format!("Here it is:\n\n{MERMAID_FENCE}"),
+                            )],
+                        ),
+                    ]
+                };
+                transcript.update(cx, |this, cx| {
+                    feed(this, reply(MessageStatus::Streaming), cx)
+                });
+                for _ in 0..50 {
+                    tick(&transcript, window, cx);
+                }
+                assert!(transcript.read(cx).diagram_worker.is_none());
+                transcript.update(cx, |this, cx| {
+                    feed(this, reply(MessageStatus::Complete), cx)
+                });
+                for _ in 0..50 {
+                    tick(&transcript, window, cx);
+                }
+                let prompt_top = |cx: &gpui::App| {
+                    let this = transcript.read(cx);
+                    assert!(this.own_turn.is_some(), "a short reply keeps its runway");
+                    this.list.bounds_for_item(0).unwrap().top()
+                };
+                let before = prompt_top(cx);
+                assert!(render_next_diagram(&transcript, cx));
+                // No controller tick between the swap and this paint.
+                draw(window, cx);
+                assert_eq!(prompt_top(cx), before, "the diagram swap moved the prompt");
+                let this = transcript.read(cx);
+                assert!(
+                    this.list.max_offset_for_scrollbar().y <= px(2.5),
+                    "the swap opened blank space below the runway"
+                );
+                for _ in 0..50 {
+                    tick(&transcript, window, cx);
+                }
+                assert_eq!(prompt_top(cx), before);
+
+                // The lightbox frames an enlarged raster by the diagram's
+                // natural size and releases it on close.
+                let media = transcript
+                    .read(cx)
+                    .diagrams
+                    .borrow()
+                    .ready_media()
+                    .expect("rendered diagram");
+                cx.update_window(window.into(), |_, window, cx| {
+                    transcript.update(cx, |this, cx| {
+                        this.open_diagram_preview(media.clone(), window, cx)
+                    });
+                })
+                .unwrap();
+                draw(window, cx);
+                transcript.update(cx, |this, cx| {
+                    assert!(this.attachment_preview.is_some());
+                    assert!(this.diagram_zoom.is_some());
+                    this.close_diagram_zoom(cx);
+                    assert!(this.attachment_preview.is_none());
+                    assert!(this.diagram_zoom.is_none());
+                });
+                draw(window, cx);
             });
         }
 

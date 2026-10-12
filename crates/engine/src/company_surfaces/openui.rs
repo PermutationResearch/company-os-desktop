@@ -100,7 +100,7 @@ fn validate_result(operation: &str, value: &Value, company_id: &str) -> Result<(
     }
     if matches!(operation, "compile" | "read") {
         let document = value.get("document").ok_or("Missing compiled visual")?;
-        if document.get("version").and_then(Value::as_str) != Some("company-os-openui.v2")
+        if document.get("version").and_then(Value::as_str) != Some("company-os-openui.v3")
             || !document.get("bindings").is_some_and(Value::is_object)
             || !document
                 .get("root")
@@ -298,7 +298,7 @@ mod tests {
 
     #[tokio::test]
     async fn compile_uses_authenticated_selected_company_and_returns_document() {
-        let document = json!({"version":"company-os-openui.v2","root":null,"bindings":{}});
+        let document = json!({"version":"company-os-openui.v3","root":null,"bindings":{}});
         let result = invoke(
             json!({"operation":"compile","source":"","isStreaming":true}),
             200,

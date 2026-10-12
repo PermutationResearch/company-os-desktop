@@ -39,6 +39,9 @@ use crate::registry::{HarnessDescriptor, HarnessRegistry};
 use crate::run_journal::RunJournal;
 use crate::{EngineError, new_id, now_ms};
 
+#[path = "interactive_intent.rs"]
+mod interactive_intent;
+
 /// One journaled event: the durable seq plus the event, as broadcast to subscribers.
 #[derive(Debug, Clone)]
 pub struct JournaledEvent {
@@ -1927,6 +1930,69 @@ fn cursor_unstarted_history(
     ))
 }
 
+const VISUALIZATION_PROMPT: &str = "\
+This message may ask for a visualization. If it does, render it inline in your reply; do not merely describe it or save it as a separate file. Use a `chart` fenced block containing one valid JSON object for focused data charts (`area`, `line`, `bar`, `heatmap`, `treemap`, or `codebase`), and a `mermaid` fenced block for flow or architecture diagrams. For a custom static vector figure, use an `svg` fenced block with a self-contained `<svg>` root, explicit `viewBox`, and no scripts, external resources, or remote fonts; the desktop previews complete elements while the block streams. For interactive mockups, custom visual layouts, or visualizations that need behavior beyond those native chart types, use a `t3-html` fenced block with a complete self-contained HTML document. Keep its CSS and JavaScript inline and do not depend on network resources, external libraries, storage, or access to the host app; the preview runs in an opaque-origin sandbox with no network. Images may be data URLs or `src` paths relative to the chat's working directory, which are embedded when small. Match the app theme with the CSS variables `--zeron-bg`, `--zeron-surface`, `--zeron-text`, `--zeron-muted`, `--zeron-border`, and `--zeron-accent`. The preview sizes itself to the content height. Use an ordinary Markdown table for tabular comparisons. Keep explanatory prose outside the visual fence. Use only supplied or measured data, and label illustrative data clearly. Keep the visualization focused and within the format limits.\
+";
+
+fn asks_for_visualization(prompt: &str) -> bool {
+    let prompt = prompt.to_lowercase();
+    // Whole words only: identifiers such as `html_visualization.rs` stay one
+    // token, and "stable", "paragraph", or "charter" never match a kind.
+    let words: Vec<&str> = prompt
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let has = |set: &[&str]| words.iter().any(|word| set.contains(word));
+    if has(&["visualize", "visualise", "visualizing", "visualising"])
+        || [
+            "show it visually",
+            "show me visually",
+            "show this visually",
+            "illustrate this",
+            "illustrate it",
+        ]
+        .iter()
+        .any(|phrase| prompt.contains(phrase))
+    {
+        return true;
+    }
+    const KINDS: &[&str] = &[
+        "chart",
+        "charts",
+        "graph",
+        "graphs",
+        "plot",
+        "plots",
+        "diagram",
+        "diagrams",
+        "flowchart",
+        "flowcharts",
+        "heatmap",
+        "heatmaps",
+        "treemap",
+        "treemaps",
+        "svg",
+        "figure",
+        "figures",
+        "illustration",
+        "illustrations",
+        "isometric",
+        "visualization",
+        "visualizations",
+        "visualisation",
+        "visualisations",
+        "mockup",
+        "mockups",
+        "dashboard",
+        "infographic",
+    ];
+    const VERBS: &[&str] = &[
+        "show", "see", "draw", "make", "create", "build", "render", "plot", "turn", "convert",
+        "display", "generate", "sketch", "chart", "graph",
+    ];
+    has(KINDS) && has(VERBS)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive_run(
     inner: Arc<Inner>,
@@ -1944,6 +2010,8 @@ async fn drive_run(
     // Captured for post-run auto-titling (the request moves into the harness).
     let harness_id = harness.id();
     let user_prompt = request.prompt.clone();
+    let visualize = asks_for_visualization(&user_prompt);
+    let interactive = interactive_intent::benefits_from_openui(&user_prompt);
     let run_cwd = request.cwd.clone();
     if request.resume.is_none() {
         let _ = doc.clear_context_usage();
@@ -2018,9 +2086,15 @@ async fn drive_run(
                     wire_request.prompt =
                         zeron_proto::invocation::harness_prompt(&wire_request.prompt, harness_id);
                 }
-                if std::env::var("HSM_COMPANY_OPENUI").as_deref() != Ok("0") {
+                if visualize || interactive {
                     wire_request.prompt.push_str("\n\n");
-                    wire_request.prompt.push_str(include_str!("../assets/openui/prompt.txt"));
+                    wire_request.prompt.push_str(VISUALIZATION_PROMPT);
+                    if std::env::var("HSM_COMPANY_OPENUI").as_deref() != Ok("0") {
+                        wire_request.prompt.push_str("\n\n");
+                        wire_request
+                            .prompt
+                            .push_str(include_str!("../assets/openui/prompt.txt"));
+                    }
                 }
                 harness.run(wire_request, controls).await
             } else {
@@ -3121,6 +3195,31 @@ async fn drive_run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn visualization_guidance_needs_a_visual_request() {
+        for prompt in [
+            "visualize the weekly signups",
+            "Can you make a bar chart of these numbers?",
+            "show me a diagram of the auth flow",
+            "draw a flowchart for onboarding",
+            "build an interactive mockup of the settings page",
+            "Plot latency over time",
+        ] {
+            assert!(asks_for_visualization(prompt), "{prompt}");
+        }
+        for prompt in [
+            "make the build stable again",
+            "create a table in postgres for invoices",
+            "fix the paragraph spacing in the README",
+            "show me the GraphQL schema",
+            "review html_visualization.rs for bugs",
+            "update the company charter",
+            "make it portable",
+        ] {
+            assert!(!asks_for_visualization(prompt), "{prompt}");
+        }
+    }
+
     use super::*;
 
     #[test]

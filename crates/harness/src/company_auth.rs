@@ -499,7 +499,8 @@ impl CompanyOsBinding {
                     match device_refresh::renew(&self).await {
                         Ok(refreshed) => Ok(refreshed),
                         Err(error)
-                            if error == "The selected Company OS binding changed during renewal" =>
+                            if error
+                                == "The selected Company OS binding changed during renewal" =>
                         {
                             // Another desktop request renewed the same short-lived
                             // principal while this one was checking it. Reuse that
@@ -516,7 +517,9 @@ impl CompanyOsBinding {
                     }
                 }
                 #[cfg(not(target_os = "macos"))]
-                { Err(error) }
+                {
+                    Err(error)
+                }
             }
             Err(error) => Err(error),
         }
@@ -2084,7 +2087,6 @@ mod tests {
         server.await.unwrap();
     }
 
-
     #[tokio::test]
     async fn principal_verification_waits_for_the_managed_local_api_to_start() {
         let reservation =
@@ -2115,7 +2117,9 @@ mod tests {
                     break stream;
                 }
                 let _ = stream
-                    .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
                     .await;
             };
             let body = serde_json::to_vec(&serde_json::json!({

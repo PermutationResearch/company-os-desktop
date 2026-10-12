@@ -4,6 +4,7 @@ use super::*;
 use company_os_viewport::TaskSessionProjection;
 use gpui::Focusable;
 
+use super::agent_groups::{BOTS_DOCK_CLEARANCE, BotsSection, bots_nav_button};
 use super::queue::{
     QueueGroup, action_label, needs_attention, next_step, ordered_tasks, queue_group, unfinished,
 };
@@ -983,10 +984,18 @@ impl CompanyHomePage {
                             .cursor_pointer()
                             .text_size(px(13.0))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.work_details_open = false;
-                                cx.notify();
+                                if this.bots_section.is_some() {
+                                    this.select_bots_section(BotsSection::Bots, cx);
+                                } else {
+                                    this.work_details_open = false;
+                                    cx.notify();
+                                }
                             }))
-                            .child("← Company overview"),
+                            .child(if self.bots_section.is_some() {
+                                "← Bots"
+                            } else {
+                                "← Company overview"
+                            }),
                     )
                     .child(section(
                         &theme,
@@ -1059,6 +1068,7 @@ impl CompanyHomePage {
         const WORKSPACE_START: &str = "http://127.0.0.1:3050/workspace/start";
         const DOCKER_DESKTOP: &str = "https://www.docker.com/products/docker-desktop/";
         let theme = Theme::of(cx).clone();
+        let control = self.render_control(cx);
         let stage = evidence.stage();
         let recovery = evidence
             .issue_code
@@ -1211,6 +1221,7 @@ impl CompanyHomePage {
                     .flex()
                     .flex_col()
                     .gap(px(24.0))
+                    .child(control)
                     .child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.accent).child("GUIDED FIRST RUN"))
                     .child(div().text_size(px(30.0)).line_height(px(38.0)).font_weight(gpui::FontWeight::MEDIUM).child("Choose work that matters. See what it achieves."))
                     .child(div().text_size(px(14.0)).line_height(px(21.0)).text_color(theme.text_muted).child("The guided setup opens in your browser while this desktop watches protected Company OS records. Return here at any time; progress refreshes automatically."))
@@ -1249,37 +1260,8 @@ impl CompanyHomePage {
             return self.render_first_run(first_run, cx);
         }
         let theme = Theme::of(cx).clone();
-        if self.bots_open {
-            return div()
-                .id("company-os-bots-surface")
-                .size_full()
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .bg(theme.bg)
-                .text_color(theme.text)
-                .child(
-                    div()
-                        .size_full()
-                        .min_w_0()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .when_some(self.bots_panel.clone(), |el, panel| el.child(panel)),
-                )
-                .into_any_element();
-        }
-        if self.agent_chat_open {
-            return div()
-                .id("company-os-agent-chat-room")
-                .size_full()
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .bg(theme.bg)
-                .text_color(theme.text)
-                .when_some(self.agent_chat_panel.clone(), |el, panel| el.child(panel))
-                .into_any_element();
+        if let Some(section) = self.bots_section {
+            return self.render_bots_surface(section, cx);
         }
         if let Some(detail) = &self.task_detail {
             return detail.clone().into_any_element();
@@ -1672,19 +1654,20 @@ impl CompanyHomePage {
                     .child(div().id("company-refresh").role(gpui::Role::Button).aria_label("Refresh company").tab_index(0)
                         .size(px(28.0)).rounded(px(6.0)).flex().items_center().justify_center().cursor_pointer().text_color(theme.text_muted)
                         .hover(|style| style.bg(theme.element_hover))
-                        .on_click(cx.listener(|this, _, _, cx| this.load(cx)))
+                        .on_click(cx.listener(|this, _, _, cx| this.invoke_control_action("cockpit.refresh", cx)))
                         .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") { cx.stop_propagation(); this.load(cx); }
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") { cx.stop_propagation(); this.invoke_control_action("cockpit.refresh", cx); }
                         })).child(if self.loading { "…" } else { "↻" })))
+                .child(self.render_control(cx))
                 .when_some(self.error.clone(), |el, error| el.child(div().mt(px(20.0)).text_size(px(13.0)).text_color(theme.danger).child(error)))
                 .child(div().pt(px(28.0)).pb(px(20.0)).flex().flex_col().gap(px(8.0))
                     .child(div().text_size(px(28.0)).line_height(px(36.0)).font_weight(gpui::FontWeight::MEDIUM).child("What needs you today?"))
                     .child(div().text_size(px(14.0)).text_color(theme.text_muted).child("Review decisions, follow progress, and keep work moving.")))
                 .child(div().mt(px(16.0)).flex().gap(px(24.0)).border_b_1().border_color(theme.border)
-                    .child(tab("home-recent-tab", "Today", !self.overview_open && !self.beads_open && !self.traces_open && !self.agent_chat_open && !self.bots_open, cx))
-                    .child(tab("home-bots-tab", "Bots", self.bots_open, cx))
+                    .child(tab("home-recent-tab", "Today", !self.overview_open && !self.beads_open && !self.traces_open, cx))
+                    .child(tab("home-bots-tab", "Bots", false, cx))
                     .child(tab("home-overview-tab", "Company overview", self.overview_open, cx))
-                    .child(tab("home-agent-chat-tab", "Company AgentChat", self.agent_chat_open, cx))
+                    .child(tab("home-agent-chat-tab", "Company AgentChat", false, cx))
                     .child(div().id("home-model-chat").role(gpui::Role::Button).aria_label("Open chat and choose an OMP, Codex, or Claude model").tab_index(0)
                         .py(px(12.0)).text_size(px(13.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(theme.accent).cursor_pointer()
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(CompanyHomeEvent::OpenModelChat)))
@@ -1694,11 +1677,7 @@ impl CompanyHomePage {
                     .child(tab("home-beads-tab", "Beads", self.beads_open, cx))
                     .child(tab("home-traces-tab", "Traces", self.traces_open, cx)))
                 .child(div().pt(px(24.0)).flex().flex_col().gap(px(28.0))
-                    .child(if self.bots_open {
-                        div().when_some(self.bots_panel.clone(), |el, panel| el.child(panel)).into_any_element()
-                    } else if self.agent_chat_open {
-                        div().when_some(self.agent_chat_panel.clone(), |el, panel| el.child(panel)).into_any_element()
-                    } else if self.traces_open {
+                    .child(if self.traces_open {
                         div().when_some(self.traces_panel.clone(), |el, panel| el.child(panel)).into_any_element()
                     } else if self.beads_open {
                         div().when_some(self.beads_panel.clone(), |el, panel| el.child(panel)).into_any_element()
@@ -1715,7 +1694,7 @@ impl CompanyHomePage {
                                 .child(self.render_work_composer(cx)))
                             .when_some(recent, |el, recent| el.child(recent)).into_any_element()
                     })
-                    .when(!self.beads_open && !self.traces_open && !self.agent_chat_open && !self.bots_open, |el| el.when_some(opportunity, |el, opportunity| el.child(opportunity))))
+                    .when(!self.beads_open && !self.traces_open, |el| el.when_some(opportunity, |el, opportunity| el.child(opportunity))))
                 .when_some(self.status.clone(), |el, status| el.child(div().mt(px(16.0)).text_size(px(13.0)).child(status)))
                 .when(self.overview_open && !self.traces_open, |el| el.child(div().mt(px(28.0)).border_t_1().border_color(theme.border).pt(px(20.0))
                     .flex().flex_col().gap(px(20.0))
@@ -1729,7 +1708,155 @@ impl CompanyHomePage {
             .into_any_element()
     }
 
-    pub(crate) fn showing_bots_surface(&self) -> bool {
-        self.bots_open || self.agent_chat_open
+    pub(crate) fn bots_section(&self) -> Option<BotsSection> {
+        self.bots_section
+    }
+
+    /// Bots keeps the shell's sidebar and titlebar; its bottom bar switches
+    /// the page underneath in place.
+    fn render_bots_surface(&mut self, section: BotsSection, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::of(cx).clone();
+        // A group room has its own composer at the bottom; the bar would
+        // cover it, and the room's back button returns to the roster.
+        let in_room = matches!(section, BotsSection::Bots | BotsSection::Sessions)
+            && self
+                .bots_panel
+                .as_ref()
+                .is_some_and(|panel| panel.read(cx).showing_group());
+        let content: AnyElement = match section {
+            BotsSection::Bots | BotsSection::Sessions => div()
+                .size_full()
+                .min_h_0()
+                .pt(px(Theme::TITLEBAR_HEIGHT))
+                .flex()
+                .flex_col()
+                .when_some(self.bots_panel.clone(), |el, panel| el.child(panel))
+                .into_any_element(),
+            BotsSection::AgentChat => div()
+                .size_full()
+                .min_h_0()
+                .pt(px(Theme::TITLEBAR_HEIGHT))
+                .pb(px(BOTS_DOCK_CLEARANCE))
+                .flex()
+                .flex_col()
+                .when_some(self.agent_chat_panel.clone(), |el, panel| el.child(panel))
+                .into_any_element(),
+            BotsSection::Tasks => {
+                let page = match &self.task_detail {
+                    Some(detail) => detail.clone().into_any_element(),
+                    None => self.render_work_detail(cx),
+                };
+                div()
+                    .size_full()
+                    .min_h_0()
+                    .pb(px(BOTS_DOCK_CLEARANCE))
+                    .flex()
+                    .flex_col()
+                    .child(page)
+                    .into_any_element()
+            }
+        };
+        div()
+            .id("company-os-bots-surface")
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(theme.bg)
+            .text_color(theme.text)
+            .child(content)
+            .when(!in_room, |el| {
+                el.child(self.render_bots_dock(section, &theme, cx))
+            })
+            .into_any_element()
+    }
+
+    fn render_bots_dock(
+        &self,
+        active: BotsSection,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let item = |id: &'static str,
+                    label: &'static str,
+                    icon: &'static str,
+                    section: BotsSection,
+                    cx: &mut Context<Self>| {
+            bots_nav_button(id, label, icon, active == section, theme)
+                .on_click(cx.listener(move |this, _, _, cx| this.select_bots_section(section, cx)))
+                .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                        cx.stop_propagation();
+                        this.select_bots_section(section, cx);
+                    }
+                }))
+        };
+        let sections = div()
+            .flex()
+            .items_center()
+            .gap(px(3.0))
+            .p(px(5.0))
+            .rounded_full()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.surface_card.opacity(0.88))
+            .child(item(
+                "bots-home-nav-bots",
+                "Bots",
+                crate::icons::BOT,
+                BotsSection::Bots,
+                cx,
+            ))
+            .child(item(
+                "bots-home-nav-agentchat",
+                "AgentChat",
+                crate::icons::CHAT_ROUND_LINE,
+                BotsSection::AgentChat,
+                cx,
+            ))
+            .child(item(
+                "bots-home-nav-sessions",
+                "Sessions",
+                crate::icons::CLOCK_CIRCLE,
+                BotsSection::Sessions,
+                cx,
+            ))
+            .child(item(
+                "bots-home-nav-tasks",
+                "Tasks",
+                crate::icons::LIST,
+                BotsSection::Tasks,
+                cx,
+            ));
+        let compose = bots_nav_button(
+            "bots-home-nav-compose",
+            "Start a new session",
+            crate::icons::PEN_NEW_SQUARE,
+            false,
+            theme,
+        )
+        .size(px(58.0))
+        .bg(theme.surface_card.opacity(0.88))
+        .border_1()
+        .border_color(theme.border)
+        .on_click(cx.listener(|_, _, _, cx| cx.emit(CompanyHomeEvent::OpenModelChat)));
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .pb(px(12.0))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(sections)
+                    .child(compose),
+            )
+            .into_any_element()
     }
 }

@@ -15,8 +15,8 @@ use zeron_harness::{
     SteerMessage,
 };
 use zeron_proto::{
-    AgentEvent, DoneStatus, HarnessId, ProviderErrorClass, ReasoningLevel, RunRequest, SandboxLevel, SteeringMode,
-    TodoItem, ToolCall, UserInputAnswer,
+    AgentEvent, DoneStatus, HarnessId, ProviderErrorClass, ReasoningLevel, RunRequest,
+    SandboxLevel, SteeringMode, TodoItem, ToolCall, UserInputAnswer,
 };
 
 fn fixture_path() -> PathBuf {

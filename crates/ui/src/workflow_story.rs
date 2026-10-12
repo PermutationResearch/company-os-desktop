@@ -2,6 +2,7 @@
 //! human-decision surface. The view renders projections and server-supplied
 //! legal actions only; it never infers execution or approval authority.
 
+use serde_json::Value;
 use std::time::Duration;
 
 use company_os_viewport::{
@@ -17,16 +18,22 @@ use crate::state::AppState;
 use crate::theme::Theme;
 
 mod presentation;
+mod surfaces;
 use presentation::{
     check_label, display_provider, inspector_empty_message, needs_recovery, render_review_context,
     render_run_fallback, render_run_result, runtime_label, workflow_decision_failure_message,
     workflow_load_failure_message, workflow_reconnecting_message,
 };
 pub(crate) use presentation::{display_time, readable_label, run_title};
+use surfaces::render_surfaces;
 
 pub struct WorkflowStoryPage {
     state: Entity<AppState>,
     dashboard: Option<CompanyWorkflowDashboardProjection>,
+    surfaces: Vec<Value>,
+    interactive_surfaces: std::collections::HashMap<String, Entity<crate::openui_host::OpenUIHost>>,
+    surface_task: Option<Task<()>>,
+    surface_workspace_task: Option<Task<()>>,
     selected_run_id: Option<String>,
     selected_frame_id: Option<String>,
     replay_event_seq: Option<i64>,
@@ -77,6 +84,10 @@ impl WorkflowStoryPage {
         let mut page = Self {
             state,
             dashboard: None,
+            surfaces: Vec::new(),
+            interactive_surfaces: Default::default(),
+            surface_task: None,
+            surface_workspace_task: None,
             selected_run_id,
             selected_frame_id: None,
             replay_event_seq: None,
@@ -129,6 +140,82 @@ impl WorkflowStoryPage {
         }));
         self.task_detail = Some(detail);
         self.task_detail_split = split;
+        cx.notify();
+    }
+
+    pub(super) fn activate_surface_workspace_request(
+        &mut self,
+        surface_id: String,
+        node_key: String,
+        idempotency_key: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.surface_workspace_task.is_some() {
+            return;
+        }
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.error =
+                Some("Company OS is not connected. The workspace request was not opened.".into());
+            cx.notify();
+            return;
+        };
+        self.error = None;
+        self.status = Some("Verifying the linked workspace request…".into());
+        self.surface_workspace_task = Some(cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(
+                    methods::ACTIVATE_COMPANY_SURFACE_WORKSPACE_REQUEST,
+                    serde_json::json!({
+                        "surfaceId": surface_id,
+                        "nodeKey": node_key,
+                        "idempotencyKey": idempotency_key,
+                    }),
+                )
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                page.surface_workspace_task = None;
+                match result {
+                    Ok(value) => {
+                        let operation = value.get("operation").and_then(Value::as_str);
+                        let resource_kind = value.get("resourceKind").and_then(Value::as_str);
+                        let resource_id = value
+                            .get("resourceId")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        match (operation, resource_kind, resource_id) {
+                            (Some("open"), Some("task"), Some(task_id)) => {
+                                page.status =
+                                    Some("Opened the linked task from its Surface request.".into());
+                                page.open_task(task_id, cx);
+                            }
+                            (Some("split"), Some("task"), Some(task_id)) => {
+                                page.status =
+                                    Some("Opened the linked task beside the run review.".into());
+                                page.split_task(task_id, cx);
+                            }
+                            (Some("open"), Some("run"), Some(run_id)) => {
+                                page.status =
+                                    Some("Opened the linked run from its Surface request.".into());
+                                page.select_run(run_id, cx);
+                            }
+                            _ => {
+                                page.error = Some(
+                                    "Company OS returned an invalid workspace operation.".into(),
+                                );
+                                page.status = None;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        page.error =
+                            Some(format!("Workspace request was not opened: {error}").into());
+                        page.status = None;
+                    }
+                }
+                cx.notify();
+            });
+        }));
         cx.notify();
     }
 
@@ -293,6 +380,7 @@ impl WorkflowStoryPage {
                     Ok(dashboard) => {
                         let previous_selection = page.selected_run_id.clone();
                         page.apply_dashboard(dashboard);
+                        page.load_surfaces(cx);
                         if previous_selection != page.selected_run_id {
                             page.start_stream(cx);
                         }
@@ -311,6 +399,47 @@ impl WorkflowStoryPage {
         cx.notify();
     }
 
+    fn load_surfaces(&mut self, cx: &mut Context<Self>) {
+        if std::env::var("HSM_COMPANY_SURFACES").as_deref() != Ok("1") {
+            return;
+        }
+        let Some(run_id) = self.selected_run_id.clone() else {
+            return;
+        };
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        self.surface_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let result = engine
+                    .client()
+                    .call(
+                        methods::READ_COMPANY_RUN_SURFACES,
+                        serde_json::json!({"runId":run_id}),
+                    )
+                    .await;
+                let keep = this
+                    .update(cx, |page, cx| {
+                        if page.selected_run_id.as_deref() != Some(run_id.as_str()) {
+                            return false;
+                        }
+                        if let Ok(Value::Array(items)) = result {
+                            page.surfaces = items;
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_secs(10))
+                    .await;
+            }
+        }));
+    }
+
     fn select_run(&mut self, run_id: String, cx: &mut Context<Self>) {
         if self.selected_run_id.as_deref() == Some(run_id.as_str()) {
             return;
@@ -320,6 +449,8 @@ impl WorkflowStoryPage {
         self.task_detail = None;
         self.task_detail_event = None;
         self.task_detail_split = false;
+        self.surfaces.clear();
+        self.surface_task = None;
         self.selected_frame_id = None;
         self.replay_event_seq = None;
         self.armed_decision = None;
@@ -604,6 +735,33 @@ impl Render for WorkflowStoryPage {
         let wide = width >= 1500.0;
         let compact = width < 1020.0;
         let dashboard = self.dashboard.clone();
+        let ids: Vec<String> = self
+            .surfaces
+            .iter()
+            .take(20)
+            .filter(|item| {
+                item.pointer("/content/kind").and_then(Value::as_str) == Some("openui_interactive")
+            })
+            .filter_map(|item| item["id"].as_str().map(str::to_owned))
+            .collect();
+        self.interactive_surfaces.retain(|id, _| ids.contains(id));
+        for id in ids {
+            if !self.interactive_surfaces.contains_key(&id) {
+                let state = self.state.clone();
+                let host = cx.new(|cx| {
+                    crate::openui_host::OpenUIHost::new_surface(id.clone(), state, window, cx)
+                });
+                self.interactive_surfaces.insert(id, host);
+            }
+        }
+        for item in &self.surfaces {
+            if let (Some(id), Some(revision)) = (item["id"].as_str(), item["revision"].as_u64()) {
+                if let Some(host) = self.interactive_surfaces.get(id) {
+                    host.update(cx, |host, cx| host.observe_surface_revision(revision, cx));
+                }
+            }
+        }
+        let surfaces = self.surfaces.clone();
         let story = self.story().cloned();
         let replay_seq = self.replay_event_seq;
         let has_events = story.as_ref().is_some_and(|story| !story.events.is_empty());
@@ -802,6 +960,9 @@ impl Render for WorkflowStoryPage {
                     el.child(render_run_result(story, ink, muted, red))
                         .child(render_review_context(story, ink, muted, wash, cx))
                 }))
+                .when(replay_seq.is_none() && !surfaces.is_empty(), |el| {
+                    el.child(render_surfaces(&surfaces, &self.interactive_surfaces, surface, wash, ink, muted, border, cx))
+                })
                 .child(div().mt(px(14.0)).flex().flex_wrap().items_center().gap(px(8.0))
                     .child(div().px(px(10.0)).py(px(7.0)).rounded(px(7.0))
                         .bg(if stale || replay_seq.is_some() { amber.opacity(0.09) } else { blue.opacity(0.08) })

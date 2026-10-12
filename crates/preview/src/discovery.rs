@@ -2,7 +2,7 @@
 //! ownership has been established from the process's actual working directory.
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -277,9 +277,9 @@ fn proc_address(value: &str, ipv6: bool) -> Option<SocketAddr> {
                     .to_le_bytes(),
             );
         }
-        IpAddr::V6(Ipv6Addr::from(bytes))
+        std::net::IpAddr::V6(Ipv6Addr::from(bytes))
     } else {
-        IpAddr::V4(Ipv4Addr::from(
+        std::net::IpAddr::V4(Ipv4Addr::from(
             u32::from_str_radix(host, 16).ok()?.to_le_bytes(),
         ))
     };

@@ -198,7 +198,10 @@ fn file_change_call(changes: &[(String, String)]) -> ToolCall {
             path: Some(path.clone()),
             paths: Vec::new(),
         },
-        _ => ToolCall::ApplyPatch { path: None, paths: Vec::new() },
+        _ => ToolCall::ApplyPatch {
+            path: None,
+            paths: Vec::new(),
+        },
     }
 }
 
@@ -838,7 +841,10 @@ mod tests {
             multi,
             vec![AgentEvent::ToolCall {
                 id: "f3".into(),
-                call: ToolCall::ApplyPatch { path: None, paths: Vec::new() },
+                call: ToolCall::ApplyPatch {
+                    path: None,
+                    paths: Vec::new()
+                },
             }]
         );
     }

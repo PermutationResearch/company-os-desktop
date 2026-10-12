@@ -51,6 +51,10 @@ pub use telemetry::*;
 /// RPC method names — single source of truth for both ends.
 /// Full surface: docs/research/feature-inventory.md §2.
 pub mod methods {
+    /// Await the local shared cockpit.refresh action and return its evidenced readiness.
+    pub const READ_COMPANY_CONTROL: &str = "ReadCompanyControl";
+    /// Invoke one fixed shared desktop action. Host paths and command arguments are forbidden.
+    pub const INVOKE_COMPANY_CONTROL_ACTION: &str = "InvokeCompanyControlAction";
     /// Read-only, secret-free projection of the canonical Company OS extension
     /// registry for the configured company.
     pub const LIST_COMPANY_EXTENSIONS: &str = "ListCompanyExtensions";
@@ -221,6 +225,10 @@ pub mod methods {
     pub const AUTHENTICATE_COMPANY_MCP_CONNECTOR: &str = "AuthenticateCompanyMcpConnector";
     /// Establish and retain a live MCP session after trust and authentication.
     pub const CONNECT_COMPANY_MCP_CONNECTOR: &str = "ConnectCompanyMcpConnector";
+    /// Read human world governance: current definitions, grants, approvals and public history.
+    pub const READ_COMPANY_WORLD: &str = "ReadCompanyWorld";
+    /// Submit a constrained human world decision; preserve structured refusal receipts.
+    pub const MUTATE_COMPANY_WORLD: &str = "MutateCompanyWorld";
     /// Read the bounded provider-neutral workflow catalog and one selected
     /// server-authoritative run story for the native graph/replay surface.
     pub const READ_COMPANY_WORKFLOWS: &str = "ReadCompanyWorkflows";

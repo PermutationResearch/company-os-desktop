@@ -41,6 +41,9 @@ enum Entry {
     NewChat,
     NewProject,
     Settings,
+    RefreshCompanyCockpit,
+    StartCompanyWorkspace,
+    CompanyAttention,
     Theme(AppearanceMode),
     Chat(String),
 }
@@ -51,6 +54,9 @@ impl Entry {
             Self::NewChat => Some(("New chat", icons::PEN_NEW_SQUARE)),
             Self::NewProject => Some(("New project", icons::FOLDER)),
             Self::Settings => Some(("Open settings", icons::SETTINGS)),
+            Self::RefreshCompanyCockpit => Some(("Refresh Company OS cockpit", icons::SETTINGS)),
+            Self::StartCompanyWorkspace => Some(("Start Company OS workspace", icons::FOLDER)),
+            Self::CompanyAttention => Some(("Open Company OS attention inbox", icons::FOLDER)),
             Self::Theme(mode) => Some((
                 match mode {
                     AppearanceMode::System => "Switch to system theme",
@@ -74,6 +80,9 @@ fn actions_for(query: &str, is_dark: bool) -> Vec<Entry> {
         Entry::NewChat,
         Entry::NewProject,
         Entry::Settings,
+        Entry::RefreshCompanyCockpit,
+        Entry::StartCompanyWorkspace,
+        Entry::CompanyAttention,
         Entry::Theme(if is_dark {
             AppearanceMode::Light
         } else {
@@ -208,6 +217,9 @@ impl Shell {
             Entry::NewChat => self.open_new_session(cx),
             Entry::NewProject => self.open_add_space(cx),
             Entry::Settings => self.open_last_settings(cx),
+            Entry::RefreshCompanyCockpit => self.invoke_company_control("cockpit.refresh", cx),
+            Entry::StartCompanyWorkspace => self.invoke_company_control("workspace.start", cx),
+            Entry::CompanyAttention => self.open_company_home(cx),
             Entry::Theme(_) => unreachable!(),
             Entry::Chat(id) => self.open_chat(id, cx),
         }
@@ -725,6 +737,9 @@ mod tests {
                 Entry::NewChat,
                 Entry::NewProject,
                 Entry::Settings,
+                Entry::RefreshCompanyCockpit,
+                Entry::StartCompanyWorkspace,
+                Entry::CompanyAttention,
                 Entry::Theme(AppearanceMode::Light)
             ]
         );
@@ -738,6 +753,18 @@ mod tests {
             vec![Entry::Theme(AppearanceMode::Light)]
         );
         assert!(actions_for("deployment", true).is_empty());
+        assert_eq!(
+            actions_for("cockpit", true),
+            vec![Entry::RefreshCompanyCockpit]
+        );
+        assert_eq!(
+            actions_for("start workspace", true),
+            vec![Entry::StartCompanyWorkspace]
+        );
+        assert_eq!(
+            actions_for("attention", true),
+            vec![Entry::CompanyAttention]
+        );
     }
 
     #[test]

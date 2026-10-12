@@ -294,7 +294,10 @@ fn code_spans<'a>(block: &'a Block, out: &mut Vec<&'a str>) {
             .iter()
             .flat_map(|item| &item.content)
             .for_each(|child| code_spans(child, out)),
-        Block::CodeBlock { .. } | Block::Rule | Block::DataTable { .. } | Block::WebSearch { .. } => {}
+        Block::CodeBlock { .. }
+        | Block::Rule
+        | Block::DataTable { .. }
+        | Block::WebSearch { .. } => {}
     }
 }
 

@@ -53,10 +53,12 @@ use tokio::io::AsyncBufReadExt;
 use tokio::sync::mpsc;
 
 use company_os_viewport::{events_from_acp_update, sanitize_agent_events};
+#[cfg(test)]
+use zeron_proto::TodoItem;
 use zeron_proto::{
     AgentEvent, DoneStatus, HarnessId, Model, ModelOption, ModelOptionChoice, ModelReadiness,
-    ProviderErrorClass, ReasoningLevel, RunRequest, SlashCommand, SteeringMode, TodoItem,
-    ToolCall, UserInputAnswer, UserInputQuestion,
+    ProviderErrorClass, ReasoningLevel, RunRequest, SlashCommand, SteeringMode, ToolCall,
+    UserInputAnswer, UserInputQuestion,
 };
 
 use crate::company_auth::{
@@ -1590,6 +1592,12 @@ fn governed_catalog(harness: HarnessId, discovered: Vec<Model>) -> Vec<Model> {
         HarnessId::OpenRouter => crate::governed_catalog::GovernedHarness::OpenRouter,
         HarnessId::Pi => crate::governed_catalog::GovernedHarness::Pi,
         HarnessId::Omp => crate::governed_catalog::GovernedHarness::Omp,
+        HarnessId::CompanyOs => {
+            return crate::governed_catalog::company_os_catalog(
+                (company_os_spec().models)(),
+                discovered,
+            );
+        }
         _ => return Vec::new(),
     };
     crate::governed_catalog::catalog_for_harness(harness, discovered)
@@ -2323,7 +2331,11 @@ impl AcpHarness {
     pub fn launch_command(&self) -> Result<(PathBuf, Vec<String>), HarnessError> {
         match self.resolve_launch()? {
             Launch::Program(program, args) => Ok((program, args)),
-            Launch::Managed { pin, bin_name, args } => {
+            Launch::Managed {
+                pin,
+                bin_name,
+                args,
+            } => {
                 let entry = crate::adapter_install::installed_entry(&pin, bin_name)
                     .or_else(crate::adapter_install::find_npm)
                     .ok_or_else(|| HarnessError::NotInstalled(self.spec.install_hint.into()))?;
@@ -2840,8 +2852,7 @@ impl AcpHarness {
             Launch::Archive { entry, args } => (entry, args),
             Launch::Managed { .. } => {
                 return Err(HarnessError::Protocol(
-                    "governed providers must launch through the Company OS provider broker"
-                        .into(),
+                    "governed providers must launch through the Company OS provider broker".into(),
                 ));
             }
         };
@@ -3452,8 +3463,7 @@ impl Harness for AcpHarness {
             Launch::Program(program, _) | Launch::Archive { entry: program, .. } => program,
             Launch::Managed { .. } => {
                 return Err(HarnessError::Protocol(
-                    "governed providers must launch through the Company OS provider broker"
-                        .into(),
+                    "governed providers must launch through the Company OS provider broker".into(),
                 ));
             }
         };
@@ -3463,7 +3473,7 @@ impl Harness for AcpHarness {
         if let Some(provider) = self.governed_provider {
             let models = if !matches!(
                 self.spec.id,
-                HarnessId::OpenRouter | HarnessId::Pi | HarnessId::Omp
+                HarnessId::OpenRouter | HarnessId::Pi | HarnessId::Omp | HarnessId::CompanyOs
             ) {
                 crate::governed_catalog::governed_static_catalog((self.spec.models)())
             } else {
@@ -4061,6 +4071,7 @@ fn is_model_config_option(session_response: &Value, config_id: &str) -> bool {
 /// Matched against advertised values and skipped when already current. Pure
 /// so it's testable; the returned value is the request's flattened `value`
 /// payload (select: `{"value": id}`, boolean: `{"type":"boolean","value": b}`).
+#[cfg(test)]
 fn config_option_sets(
     session_response: &Value,
     model: Option<&str>,
@@ -4191,6 +4202,7 @@ fn config_option_sets_for(
     sets
 }
 
+#[cfg(test)]
 fn governed_permission_mode_set(
     session_response: &Value,
     provider: &str,
@@ -4264,6 +4276,7 @@ fn governed_permission_mode_set(
     }
 }
 
+#[cfg(test)]
 fn verified_governed_native_contract(
     session_response: &Value,
     provider: &str,
@@ -4294,39 +4307,11 @@ fn verified_governed_native_contract(
     }
 }
 
-/// Every model value the session's config options advertise, for refusal
-/// messages — so a warrant failure names what WAS available instead of
-/// leaving the operator to guess.
-fn advertised_model_values(session_response: &Value) -> String {
-    let values: Vec<&str> = session_response
-        .get("configOptions")
-        .and_then(Value::as_array)
-        .map(|options| {
-            options
-                .iter()
-                .filter(|option| option.get("category").and_then(Value::as_str) == Some("model"))
-                .flat_map(|option| {
-                    option
-                        .get("options")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|choice| choice.get("value").and_then(Value::as_str))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if values.is_empty() {
-        "none — the session listed no selectable model options".to_owned()
-    } else {
-        values.join(", ")
-    }
-}
-
 /// Return the exact model-setting warrant advertised by an ACP session.
 /// Governed Codex/Claude runs use this stricter seam instead of the family
 /// fallback intended for older direct adapters: Company OS may receipt only
 /// the model it can prove the provider accepted.
+#[cfg(test)]
 fn exact_model_config_warrant(
     session_response: &Value,
     requested: &str,
@@ -4672,6 +4657,7 @@ async fn governed_turn_outcome(
     }
 }
 
+#[cfg(test)]
 fn company_os_authorization_required(harness: HarnessId, error: &HarnessError) -> bool {
     harness == HarnessId::CompanyOs
         && error.to_string().contains(
@@ -4679,27 +4665,9 @@ fn company_os_authorization_required(harness: HarnessId, error: &HarnessError) -
         )
 }
 
-fn company_os_review_url() -> String {
-    let base = [
-        "COMPANY_OS_DESKTOP_COMPANY_CONSOLE_URL",
-        "HSM_COMPANY_CONSOLE_URL",
-        "HSM_CONSOLE_URL",
-    ]
-    .into_iter()
-    .find_map(env_non_empty)
-    .unwrap_or_else(|| "http://127.0.0.1:3050".to_owned());
-    company_os_review_url_for_base(&base)
-}
-
+#[cfg(test)]
 fn company_os_review_url_for_base(base: &str) -> String {
     format!("{}/workspace/governance", base.trim_end_matches('/'))
-}
-
-fn env_non_empty(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
 }
 
 /// One turn: `session/prompt` whose response (the `stopReason`) ends it.
@@ -6293,10 +6261,11 @@ fn track_open_tools(ev: &AgentEvent, open_tools: &mut std::collections::HashSet<
 /// Cursor's ACP extension methods (`https://cursor.com/docs/cli/acp`).
 /// `ask_question` and `create_plan` BLOCK the agent until answered, so every
 /// one of these gets a response even when zeron has nothing to do with it.
-const CURSOR_ASK_QUESTION: &str = "cursor/ask_question";
 const CURSOR_CREATE_PLAN: &str = "cursor/create_plan";
 const CURSOR_UPDATE_TODOS: &str = "cursor/update_todos";
+#[cfg(test)]
 const CURSOR_TASK: &str = "cursor/task";
+#[cfg(test)]
 const CURSOR_GENERATE_IMAGE: &str = "cursor/generate_image";
 
 /// Stable chip ids so repeated todo/plan updates refresh in place, matching
@@ -6319,12 +6288,14 @@ fn cursor_notification_events(method: &str, params: &Value) -> Vec<AgentEvent> {
 /// One `cursor/ask_question` entry: the zeron-side question plus what is
 /// needed to answer it — the wire id, and the label→optionId table (zeron's
 /// input bridge speaks labels, cursor expects option ids).
+#[cfg(test)]
 struct CursorQuestion {
     wire_id: String,
     question: UserInputQuestion,
     choices: Vec<(String, String)>,
 }
 
+#[cfg(test)]
 fn cursor_questions(params: &Value) -> Vec<CursorQuestion> {
     let header = params
         .get("title")
@@ -6382,6 +6353,7 @@ fn cursor_questions(params: &Value) -> Vec<CursorQuestion> {
 /// Chosen labels → the `answered` outcome. Nothing recognisable coming back
 /// (dropped resolver, unknown labels) degrades to `cancelled` so the agent
 /// unblocks without zeron inventing a pick.
+#[cfg(test)]
 fn cursor_answer_outcome(asked: &[CursorQuestion], answers: &[UserInputAnswer]) -> Value {
     let picked: Vec<Value> = asked
         .iter()
@@ -6409,18 +6381,6 @@ fn cursor_answer_outcome(asked: &[CursorQuestion], answers: &[UserInputAnswer]) 
     } else {
         json!({ "outcome": { "outcome": "answered", "answers": picked } })
     }
-}
-
-/// True for the session's terminal accounting frame: a `usage_update`
-/// carrying `cost`, which claude-agent-acp derives once per turn from the
-/// CLI's result message — the turn-is-over tell that survives even when the
-/// prompt response itself is dropped (the starved-turn bug).
-fn is_turn_end_cost_update(params: &Value, session_id: &str) -> bool {
-    params.get("sessionId").and_then(Value::as_str) == Some(session_id)
-        && params.get("update").is_some_and(|u| {
-            u.get("sessionUpdate").and_then(Value::as_str) == Some("usage_update")
-                && u.get("cost").is_some()
-        })
 }
 
 /// Bounded, provider-neutral evidence attached to the nonterminal Company OS
@@ -6911,7 +6871,7 @@ async fn run_session_inner(
             session_commands
         };
         let mut options_snapshot = session_response;
-        let mut native_action_contract = NativeActionContract::PermissionMediated;
+        let native_action_contract = NativeActionContract::PermissionMediated;
         let mut sets = config_option_sets_for(
             &options_snapshot,
             requested_model.as_deref(),
@@ -7178,19 +7138,6 @@ async fn run_session_inner(
     // the queued steer is promoted to a fresh turn.
     const STARVE_GRACE: Duration = Duration::from_secs(2);
     let mut starve_deadline: Option<tokio::time::Instant> = None;
-    // Deterministic turn-end hint (claude-agent-acp, verified against
-    // 0.66.0): the adapter derives exactly one cost-bearing `usage_update`
-    // per turn from the CLI's terminal result — INCLUDING turns whose
-    // prompt response it then drops (the starve above; the cost frame and
-    // the response share a timestamp in every healthy trace). While our
-    // prompt is outstanding, that update means the turn is already over:
-    // give the real response a short head start (it lands within
-    // milliseconds when it lands at all), then settle via the recovery arm.
-    // This is what keeps a dropped reply's stuck-Working window near zero
-    // instead of watchdog-length. Gated to Claude — the one adapter whose
-    // cost semantics are verified end-of-turn-only.
-    const COST_HINT_GRACE: Duration = Duration::from_secs(1);
-    let cost_hint_enabled = false;
     // BLANKET dropped-reply settle, adapter-agnostic: any ACP agent whose
     // prompt response goes missing must not strand the turn. Signals that
     // exist in core ACP stand in for the adapter-specific cost frame: once
@@ -7216,7 +7163,6 @@ async fn run_session_inner(
     // Silence is not a turn boundary. The retired env knob is intentionally
     // ignored: a slow model may pause after text, tools, or usage and still
     // own the outstanding ACP prompt.
-    let quiet_settle: Option<Duration> = None;
     let mut last_update_at = tokio::time::Instant::now();
     let mut open_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut turn_receipt = TurnReceiptEvidence::default();
@@ -9234,8 +9180,10 @@ mod tests {
                 "acp".to_owned(),
             ]
         );
-        let models = harness.models().await.expect("governed catalog is static");
-        assert_eq!(models.len(), 2);
+        let models = harness
+            .models()
+            .await
+            .expect("governed catalog never errors");
         assert_eq!(models[0].id, "openrouter/openrouter/free");
         assert_eq!(models[0].label, "Company OS policy");
         assert_eq!(models[1].id, "openrouter/openai/gpt-4.1-mini");

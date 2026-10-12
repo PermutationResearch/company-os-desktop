@@ -1998,6 +1998,7 @@ pub struct Shell {
     /// Native Company OS home projection; constructed lazily so local-only
     /// chat use pays no HTTP/RPC cost until the home is opened.
     company_home: Option<Entity<CompanyHomePage>>,
+    pending_company_control_action: Option<String>,
     /// Read-only recurring-choice view. Recreated on each visit so it
     /// refetches the current governed decision projection.
     company_lessons: Option<Entity<LessonsPage>>,
@@ -2500,6 +2501,7 @@ impl Shell {
             right_tab_scroll: gpui::ScrollHandle::new(),
             route,
             company_home: None,
+            pending_company_control_action: None,
             company_lessons: None,
             company_home_sub: None,
             company_workflows: None,
@@ -5049,6 +5051,17 @@ impl Shell {
         self.close_user_menu(cx);
         self.close_chat_menu(cx);
         cx.notify();
+    }
+
+    fn invoke_company_control(&mut self, action: &str, cx: &mut Context<Self>) {
+        self.open_company_home(cx);
+        if let Some(home) = &self.company_home {
+            home.update(cx, |home, cx| home.invoke_control_action(action, cx));
+        } else {
+            // The page is created in the next Home render. Keep the intent until
+            // it exists, then await its owned RPC operation once.
+            self.pending_company_control_action = Some(action.to_owned());
+        }
     }
 
     fn company_return_destination(&self) -> Option<(usize, NavEntry)> {
@@ -11134,14 +11147,21 @@ impl Shell {
                                 .update(cx, |composer, cx| composer.prepare_model_chat(cx));
                         }
                         CompanyHomeEvent::ChatWithBot(seed) => {
-                            this.open_new_session(cx);
-                            let seed = seed.clone();
-                            this.composer
-                                .update(cx, |composer, cx| composer.prepare_bot_chat(seed, cx));
+                            if let Some(home) = &this.company_home {
+                                home.update(cx, |home, cx| home.open_bot_chat(seed.clone(), cx));
+                            }
                         }
                     },
                 ));
                 self.company_home = Some(page);
+            }
+            if let Some(action) = self.pending_company_control_action.take() {
+                self.company_home
+                    .as_ref()
+                    .expect("home page created")
+                    .update(cx, |home, cx| {
+                        home.invoke_control_action(&action, cx);
+                    });
             }
             return div()
                 .size_full()
@@ -13740,18 +13760,10 @@ impl Render for Shell {
             self.update_jump_hints(&window.modifiers(), cx);
         }
 
-        let bots_surface_open = matches!(self.route, Route::Home)
-            && self
-                .company_home
-                .as_ref()
-                .is_some_and(|page| page.read(cx).showing_bots_surface());
-        let unfocused_focus = self.unfocused.clone();
         let root = div()
             .id("shell-root")
             .track_focus(&self.shortcut_focus)
-            .when(!bots_surface_open, move |root| {
-                root.child(div().track_focus(&unfocused_focus))
-            })
+            .child(div().track_focus(&self.unfocused))
             .relative()
             .flex()
             .flex_row()
@@ -14078,7 +14090,7 @@ impl Render for Shell {
                 // flush and unbordered, the transcript directly on the frost
                 // glass; the changes pane is a flush left-bordered glass panel
                 // (built inside `render_right_pane`).
-                let main = if !bots_surface_open && main_transition.is_some() {
+                let main = if main_transition.is_some() {
                     div()
                         .h_full()
                         .w(px(main_content_width))
@@ -14089,24 +14101,14 @@ impl Render for Shell {
                 } else {
                     main
                 };
-                let card: AnyElement = if bots_surface_open {
-                    div()
-                        .size_full()
-                        .min_w_0()
-                        .flex()
-                        .overflow_hidden()
-                        .child(main)
-                        .into_any_element()
-                } else {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .overflow_hidden()
-                        .child(main)
-                        .into_any_element()
-                };
+                let card: AnyElement = div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(main)
+                    .into_any_element();
                 // The whole app page is one keyed `animate-in` entrance (zeron
                 // App.tsx `<div key={phase} className="animate-in h-full">`):
                 // arriving from the splash or any gate fades the page in; the
@@ -14139,37 +14141,6 @@ impl Render for Shell {
                 } else {
                     Empty.into_any_element()
                 };
-                if bots_surface_open {
-                    // The full-window Bots surface drops the session titlebar,
-                    // but the native traffic lights still sit at (14,14).
-                    // Reserve the titlebar row so the surface's back buttons
-                    // clear them, and keep that row a window drag strip.
-                    let drag_strip = self.titlebar_drag_region(
-                        "bots-surface-titlebar-drag",
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .right_0()
-                            .h(px(Theme::TITLEBAR_HEIGHT)),
-                        cx,
-                    );
-                    let body = div()
-                        .absolute()
-                        .top(px(Theme::TITLEBAR_HEIGHT))
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .flex()
-                        .child(card);
-                    let page = div()
-                        .size_full()
-                        .relative()
-                        .child(body)
-                        .child(drag_strip)
-                        .children(overlays);
-                    break 'ready root.child(motion::fade_in("phase-app", page));
-                }
                 let title_bar = self.render_title_bar(window.viewport_size().height, cx);
                 let titlebar_cluster = self.render_titlebar_cluster(cx);
                 // Sidebar tone: a slightly lighter column behind the sidebar.

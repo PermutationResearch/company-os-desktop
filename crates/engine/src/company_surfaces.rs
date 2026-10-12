@@ -38,6 +38,7 @@ mod desktop_control;
 mod openui;
 mod records;
 mod recurring_overrides;
+mod world;
 
 #[cfg(test)]
 mod connector_sign_in_tests;
@@ -142,6 +143,37 @@ fn env_value(name: &str) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+fn surface_workspace_granted(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
+fn find_surface_node<'a>(tree: &'a Value, key: &str) -> Option<&'a Value> {
+    let mut pending = vec![(tree, 1_usize)];
+    let mut remaining = 128_usize;
+    while let Some((node, depth)) = pending.pop() {
+        if depth > 8 || remaining == 0 {
+            return None;
+        }
+        remaining -= 1;
+        if node.get("key").and_then(Value::as_str) == Some(key) {
+            return Some(node);
+        }
+        if matches!(
+            node.get("type").and_then(Value::as_str),
+            Some("stack" | "row" | "section")
+        ) {
+            pending.extend(
+                node.get("children")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|child| (child, depth + 1)),
+            );
+        }
+    }
+    None
 }
 
 fn first_run_issue_code(error: &str) -> &'static str {
@@ -490,6 +522,14 @@ struct TraceQueryParams {
 #[serde(rename_all = "camelCase")]
 struct RunEvidenceParams {
     run_id: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SurfaceWorkspaceRequestParams {
+    surface_id: String,
+    node_key: String,
+    idempotency_key: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -939,6 +979,157 @@ impl CompanySurfacesClient {
             "run_story",
             "hsm.company_os.run_story.v1",
         )
+    }
+
+    async fn read_run_surfaces(&self, params: &RunEvidenceParams) -> Result<Value, String> {
+        let run_id = parse_debug_uuid(&params.run_id, "run id")?;
+        let run_id_text = run_id.to_string();
+        let value = self
+            .get(&format!("surfaces?runId={run_id}&limit=20"))
+            .await?;
+        let items = value
+            .as_array()
+            .ok_or("Company OS returned an invalid Surface list")?;
+        if items.len() > 20 || value.to_string().len() > 2_800_000 {
+            return Err("Company OS Surface list exceeds desktop bounds".into());
+        }
+        for item in items {
+            if item.get("companyId").and_then(Value::as_str)
+                != Some(self.config.company_id.as_str())
+                || item.pointer("/content/runId").and_then(Value::as_str)
+                    != Some(run_id_text.as_str())
+                || item.pointer("/content/schema").and_then(Value::as_str)
+                    != Some("hsm.company_os.surface.v0")
+                || item
+                    .pointer("/content/tree")
+                    .and_then(Value::as_object)
+                    .is_none()
+            {
+                return Err(
+                    "Company OS Surface has an invalid company, run, or schema binding".into(),
+                );
+            }
+        }
+        Ok(value)
+    }
+
+    async fn activate_surface_workspace_request(
+        &self,
+        params: &SurfaceWorkspaceRequestParams,
+    ) -> Result<Value, String> {
+        let surface_id = uuid::Uuid::parse_str(&params.surface_id)
+            .map_err(|_| "surfaceId must be a UUID".to_owned())?;
+        if params.node_key.is_empty()
+            || params.node_key.len() > 64
+            || !params
+                .node_key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            return Err("nodeKey must be a bounded Surface identity".into());
+        }
+        if params.idempotency_key.trim().is_empty()
+            || params.idempotency_key.len() > 128
+            || params.idempotency_key.chars().any(char::is_control)
+        {
+            return Err("idempotencyKey must be 1–128 printable characters".into());
+        }
+
+        // The rendered list is only a hint. Re-read the tenant-scoped document
+        // at activation time so stale or client-edited node data cannot choose
+        // the operation or its destination.
+        let document = self.get(&format!("surfaces/{surface_id}")).await?;
+        if document.get("id").and_then(Value::as_str) != Some(surface_id.to_string().as_str())
+            || document.get("companyId").and_then(Value::as_str)
+                != Some(self.config.company_id.as_str())
+            || document.get("lifecycle").and_then(Value::as_str) == Some("archived")
+        {
+            return Err("Company OS returned an invalid or unavailable Surface".into());
+        }
+        let revision = document
+            .get("revision")
+            .and_then(Value::as_i64)
+            .filter(|revision| *revision > 0)
+            .ok_or_else(|| "Company OS returned an invalid Surface revision".to_owned())?;
+        let content = document
+            .get("content")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "Company OS returned an invalid Surface document".to_owned())?;
+        if content.get("schema").and_then(Value::as_str) != Some("hsm.company_os.surface.v0") {
+            return Err("Company OS returned an unsupported Surface schema".into());
+        }
+        let tree = content
+            .get("tree")
+            .ok_or_else(|| "Company OS returned a Surface without a tree".to_owned())?;
+        let node = find_surface_node(tree, &params.node_key)
+            .ok_or_else(|| "Surface workspace request node no longer exists".to_owned())?;
+        if node.get("type").and_then(Value::as_str) != Some("workspaceRequest") {
+            return Err("Surface node is not a workspace request".into());
+        }
+        let operation = node
+            .get("operation")
+            .and_then(Value::as_str)
+            .filter(|operation| matches!(*operation, "open" | "split"))
+            .ok_or_else(|| "Surface workspace operation is invalid".to_owned())?;
+        let resource_kind = node
+            .get("resourceKind")
+            .and_then(Value::as_str)
+            .filter(|kind| matches!(*kind, "task" | "run"))
+            .ok_or_else(|| "Surface workspace resource kind is invalid".to_owned())?;
+        let resource_id = node
+            .get("resourceId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Surface workspace resource identity is invalid".to_owned())?;
+        let parsed_resource_id = uuid::Uuid::parse_str(resource_id)
+            .map_err(|_| "Surface workspace resource identity is invalid".to_owned())?;
+        if parsed_resource_id.to_string() != resource_id {
+            return Err("Surface workspace resource identity is not canonical".into());
+        }
+        let linked_resource = match resource_kind {
+            "task" => content.get("taskId").and_then(Value::as_str),
+            "run" => content.get("runId").and_then(Value::as_str),
+            _ => None,
+        };
+        if linked_resource != Some(resource_id) || (operation == "split" && resource_kind != "task")
+        {
+            return Err("Surface workspace request does not match its linked resource".into());
+        }
+        let grant = match operation {
+            "open" => "HSM_COMPANY_SURFACE_WORKSPACE_OPEN",
+            "split" => "HSM_COMPANY_SURFACE_WORKSPACE_SPLIT",
+            _ => return Err("Surface workspace operation is invalid".into()),
+        };
+        if !surface_workspace_granted(env_value(grant).as_deref()) {
+            return Err(format!(
+                "Desktop workspace operation is disabled; set {grant}=1 to grant it locally"
+            ));
+        }
+
+        // The server checks the current revision and records a governed
+        // surface.action before the UI changes workspace layout.
+        let event = self
+            .post_company_json(
+                &format!("surfaces/{surface_id}/events"),
+                serde_json::json!({
+                    "idempotencyKey": params.idempotency_key,
+                    "expectedRevision": revision,
+                    "eventType": "surface.action",
+                    "nodeKey": params.node_key,
+                }),
+            )
+            .await?;
+        if event.get("surfaceId").and_then(Value::as_str) != Some(surface_id.to_string().as_str())
+            || event.get("eventType").and_then(Value::as_str) != Some("surface.action")
+        {
+            return Err("Company OS did not confirm the Surface action".into());
+        }
+        Ok(serde_json::json!({
+            "operation": operation,
+            "resourceKind": resource_kind,
+            "resourceId": resource_id,
+            "surfaceId": surface_id,
+            "revision": event.get("revision").and_then(Value::as_i64),
+        }))
     }
 
     async fn read_run_timeline(&self, params: &RunEvidenceParams) -> Result<Value, String> {
@@ -4051,6 +4242,8 @@ impl CompanySurfacesRpc {
             method,
             methods::READ_COMPANY_HOME
                 | methods::READ_OPERATIONAL_HEALTH
+                | methods::READ_COMPANY_WORLD
+                | methods::MUTATE_COMPANY_WORLD
                 | methods::READ_COMPANY_FIRST_RUN
                 | methods::READ_REPOSITORY_BEADS
                 | methods::READ_COMPANY_IDENTITY
@@ -4061,7 +4254,9 @@ impl CompanySurfacesRpc {
                 | methods::QUERY_COMPANY_TRACES
                 | methods::WATCH_COMPANY_TRACES
                 | methods::READ_COMPANY_RUN_STORY
+                | methods::READ_COMPANY_RUN_SURFACES
                 | methods::COMPANY_OPENUI
+                | methods::ACTIVATE_COMPANY_SURFACE_WORKSPACE_REQUEST
                 | methods::READ_COMPANY_RUN_TIMELINE
                 | methods::READ_COMPANY_RUN_DIFF
                 | methods::PREVIEW_COMPANY_RUN_OPERATION
@@ -4178,6 +4373,29 @@ impl RpcService for CompanySurfacesRpc {
             methods::COMPANY_OPENUI => {
                 RpcReply::value(&client.openui(params).await.map_err(RpcError::Failed)?)
             }
+            methods::READ_COMPANY_WORLD => {
+                if params != serde_json::json!({}) {
+                    return Err(RpcError::BadParams(
+                        "World read accepts no target override".into(),
+                    ));
+                }
+                RpcReply::value(
+                    &client
+                        .read_world_controls()
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::MUTATE_COMPANY_WORLD => {
+                let action = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .mutate_world_controls(action)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
             methods::READ_COMPANY_IDENTITY => {
                 if !params.as_object().is_some_and(|object| object.is_empty()) {
                     return Err(RpcError::BadParams(
@@ -4278,6 +4496,26 @@ impl RpcService for CompanySurfacesRpc {
                 RpcReply::value(
                     &client
                         .read_run_story(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::READ_COMPANY_RUN_SURFACES => {
+                let params: RunEvidenceParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .read_run_surfaces(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::ACTIVATE_COMPANY_SURFACE_WORKSPACE_REQUEST => {
+                let params: SurfaceWorkspaceRequestParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .activate_surface_workspace_request(&params)
                         .await
                         .map_err(RpcError::Failed)?,
                 )
@@ -4726,6 +4964,33 @@ impl RpcService for CompanySurfacesRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surface_workspace_actions_require_an_exact_local_opt_in() {
+        assert!(!surface_workspace_granted(None));
+        assert!(!surface_workspace_granted(Some("true")));
+        assert!(!surface_workspace_granted(Some("1,open")));
+        assert!(surface_workspace_granted(Some("1")));
+        assert!(surface_workspace_granted(Some(" 1 ")));
+    }
+
+    #[test]
+    fn surface_workspace_lookup_is_limited_to_the_closed_tree() {
+        let tree = serde_json::json!({
+            "type":"stack","key":"root","children":[
+                {"type":"section","key":"details","title":"Details","children":[
+                    {"type":"workspaceRequest","key":"open-task","operation":"open"}
+                ]}
+            ]
+        });
+        assert_eq!(
+            find_surface_node(&tree, "open-task")
+                .and_then(|node| node.get("type"))
+                .and_then(Value::as_str),
+            Some("workspaceRequest")
+        );
+        assert!(find_surface_node(&tree, "missing").is_none());
+    }
 
     #[test]
     fn group_summary_lists_roster_agents_and_the_newest_message_time() {

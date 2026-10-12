@@ -68,9 +68,10 @@ use zeron_rpc::{LinkCache, RpcError, RpcReply, RpcService, methods, parse_params
 
 use crate::agent_accounts::AgentAccounts;
 use crate::auth::Auth;
+use crate::change_requests::CheckoutChangeRequests;
+use crate::company_control::CompanyControlRpc;
 use crate::company_extensions::CompanyExtensionsRpc;
 use crate::company_surfaces::CompanySurfacesRpc;
-use crate::change_requests::CheckoutChangeRequests;
 use crate::diff_sync::CheckoutDiffSync;
 use crate::doc_host::DocHost;
 use crate::project_actions::ProjectActionsStore;
@@ -611,6 +612,7 @@ enum MutateParams {
 }
 
 pub struct EngineRpc {
+    company_control: CompanyControlRpc,
     company_extensions: CompanyExtensionsRpc,
     company_surfaces: CompanySurfacesRpc,
     sessions: SessionsEngine,
@@ -658,6 +660,7 @@ impl EngineRpc {
             capabilities: zeron_proto::capabilities::current(),
         };
         Self {
+            company_control: CompanyControlRpc::from_env(workspace_scope),
             company_extensions: CompanyExtensionsRpc::from_env(),
             company_surfaces: CompanySurfacesRpc::from_env(),
             sessions,
@@ -1706,6 +1709,9 @@ impl RpcService for AuthRpc {
 #[async_trait]
 impl RpcService for EngineRpc {
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        if CompanyControlRpc::handles(method) {
+            return self.company_control.handle(method, params).await;
+        }
         if CompanyExtensionsRpc::handles(method) {
             return self.company_extensions.handle(method, params).await;
         }

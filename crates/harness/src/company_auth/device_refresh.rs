@@ -32,8 +32,12 @@ struct Exchange {
 fn device_identity() -> Result<DeviceIdentity, String> {
     let output = Command::new("/usr/bin/security")
         .args([
-            "find-generic-password", "-s", "com.hsmii.company-os.device-identity",
-            "-a", "primary", "-w",
+            "find-generic-password",
+            "-s",
+            "com.hsmii.company-os.device-identity",
+            "-a",
+            "primary",
+            "-w",
         ])
         .output()
         .map_err(|_| "Company OS device key is unavailable".to_owned())?;
@@ -65,7 +69,9 @@ fn binding_path(binding: &CompanyOsBinding) -> Result<std::path::PathBuf, String
 fn replace_private_binding(path: &Path, company_id: &str, credential: &str) -> Result<(), String> {
     if !credential.starts_with("hsmp_")
         || credential.len() > 512
-        || credential.chars().any(|c| c.is_whitespace() || c.is_control())
+        || credential
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
     {
         return Err("Company OS returned an invalid principal credential".into());
     }
@@ -73,11 +79,16 @@ fn replace_private_binding(path: &Path, company_id: &str, credential: &str) -> R
     let temporary = parent.join(format!(".company-binding-{}.tmp", Uuid::new_v4()));
     let result = (|| {
         let mut file = std::fs::OpenOptions::new()
-            .write(true).create_new(true).mode(0o600)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
             .open(&temporary)
             .map_err(|_| "Company OS could not save renewed access".to_owned())?;
-        write!(file, "HSM_COMPANY_ID={company_id}\nHSM_PRINCIPAL_TOKEN={credential}\n")
-            .map_err(|_| "Company OS could not save renewed access".to_owned())?;
+        write!(
+            file,
+            "HSM_COMPANY_ID={company_id}\nHSM_PRINCIPAL_TOKEN={credential}\n"
+        )
+        .map_err(|_| "Company OS could not save renewed access".to_owned())?;
         file.sync_all()
             .map_err(|_| "Company OS could not save renewed access".to_owned())?;
         std::fs::rename(&temporary, path)
@@ -92,7 +103,8 @@ fn replace_private_binding(path: &Path, company_id: &str, credential: &str) -> R
 pub(super) async fn renew(binding: &CompanyOsBinding) -> Result<CompanyOsBinding, String> {
     let path = binding_path(binding)?;
     let identity = device_identity()?;
-    let key_der = STANDARD.decode(identity.private_key_pkcs8_base64.as_bytes())
+    let key_der = STANDARD
+        .decode(identity.private_key_pkcs8_base64.as_bytes())
         .map_err(|_| "Company OS device key has an invalid format".to_owned())?;
     let key = SigningKey::from_pkcs8_der(&key_der)
         .map_err(|_| "Company OS device key has an invalid format".to_owned())?;
@@ -100,8 +112,10 @@ pub(super) async fn renew(binding: &CompanyOsBinding) -> Result<CompanyOsBinding
         "/api/company/companies/{}/human-access/principal-exchange",
         binding.company_id
     );
-    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)
-        .map_err(|_| "Company OS device clock is unavailable".to_owned())?.as_secs();
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "Company OS device clock is unavailable".to_owned())?
+        .as_secs();
     let nonce = Uuid::new_v4();
     let empty_digest = format!("{:x}", Sha256::digest(b""));
     let proof = format!(
@@ -119,12 +133,15 @@ pub(super) async fn renew(binding: &CompanyOsBinding) -> Result<CompanyOsBinding
         .header("x-hsm-device-timestamp", timestamp.to_string())
         .header("x-hsm-device-nonce", nonce.to_string())
         .header("x-hsm-device-signature", signature)
-        .send().await
+        .send()
+        .await
         .map_err(|_| "Company OS access renewal is unavailable".to_owned())?;
     if !response.status().is_success() {
         return Err("This device is no longer authorized for the selected company".into());
     }
-    let exchange: Exchange = response.json().await
+    let exchange: Exchange = response
+        .json()
+        .await
         .map_err(|_| "Company OS returned an invalid access renewal".to_owned())?;
     if exchange.company_id != binding.company_id {
         return Err("Company OS returned access for a different company".into());

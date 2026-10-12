@@ -1532,6 +1532,7 @@ mod tests {
         assert_eq!(split_task_title("Task"), Some((None, None)));
     }
 
+    #[test]
     fn opencode_task_keeps_agent_naming_across_frames() {
         // The rawInput frame (in_progress) names the chip off the spawn args.
         let update = json!({

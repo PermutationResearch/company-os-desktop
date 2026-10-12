@@ -174,9 +174,7 @@ pub fn card(usage: Option<ContextUsage>, theme: &Theme) -> gpui::Div {
         ),
         _ => details(usage).replace('\n', "  ·  "),
     };
-    let used_label = used
-        .map(with_separators)
-        .unwrap_or_else(|| "—".into());
+    let used_label = used.map(with_separators).unwrap_or_else(|| "—".into());
     let free_label = capacity
         .zip(used)
         .map(|(capacity, used)| with_separators(capacity.saturating_sub(used)))
