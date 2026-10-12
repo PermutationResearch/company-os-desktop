@@ -121,6 +121,7 @@ pub(crate) struct InlineVisualization {
     pub source: String,
     pub host_height: Option<f32>,
     pub compiled_host: bool,
+    pub is_svg: bool,
     document: String,
     data_dir: Option<PathBuf>,
     pub expanded: bool,
@@ -242,6 +243,7 @@ impl BrowserSurface {
             source,
             host_height: None,
             compiled_host: false,
+            is_svg: false,
             document,
             data_dir,
             expanded: false,
@@ -266,11 +268,12 @@ impl BrowserSurface {
             return;
         }
         inline.source = source;
+        let document_changed = inline.document != document;
         inline.document = document.clone();
         inline.saved = None;
         inline.save_error = None;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if let Some(native) = &self.native {
+        if document_changed && let Some(native) = &self.native {
             if let Err(error) = native.load_html(&document) {
                 inline.save_error = Some(format!("Could not refresh preview: {error}"));
             }

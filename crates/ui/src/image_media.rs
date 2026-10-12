@@ -61,6 +61,11 @@ fn raster_size(
 }
 
 impl MediaImage {
+    /// Sanitized SVG retained for safe reuse in an image-only browser preview.
+    pub(crate) fn svg_source(&self) -> Option<&str> {
+        self.svg.as_deref()
+    }
+
     /// Preserve the sanitized vector source; only the outer raster viewport changes.
     pub(crate) fn for_view(&self, viewport: (f32, f32), dpi: f32, pixels: usize) -> Self {
         let Some(svg) = &self.svg else {

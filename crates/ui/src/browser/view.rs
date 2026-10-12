@@ -671,6 +671,8 @@ impl Render for BrowserSurface {
                 "Saving…"
             } else if inline.saved.is_some() {
                 "Reveal saved file"
+            } else if inline.is_svg {
+                "Save preview"
             } else {
                 "Save HTML"
             };
@@ -693,6 +695,8 @@ impl Render for BrowserSurface {
                         .text_color(theme.text_faint)
                         .child(if inline.compiled_host {
                             "Agent visual"
+                        } else if inline.is_svg {
+                            "Sandboxed SVG"
                         } else {
                             "Sandboxed HTML"
                         }),

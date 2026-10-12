@@ -6554,7 +6554,7 @@ impl Transcript {
             .into_any_element()
     }
 
-    /// Prepare one native WebView per settled HTML fence in this visible row.
+    /// Prepare complete HTML/OpenUI fences and incremental SVG previews.
     /// The frame itself remains owned by the virtualized transcript.
     fn prepare_html_surfaces(
         &mut self,
@@ -6562,6 +6562,7 @@ impl Transcript {
         block_ix: usize,
         block: &Block,
         workspace_root: Option<&str>,
+        is_streaming: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -6573,10 +6574,13 @@ impl Transcript {
         let mut openui_surfaces = self.openui_surfaces.borrow_mut();
         let mut errors = self.html_errors.borrow_mut();
         let mut retained = HashSet::new();
-        for (ix, source, openui) in fences {
+        for (ix, source, kind) in fences {
             let key = format!("{row_id}-html-{ix}");
+            if is_streaming && kind == render::HtmlFenceKind::Html {
+                continue;
+            }
             retained.insert(key.clone());
-            if openui {
+            if kind == render::HtmlFenceKind::OpenUi {
                 let top = if self.doc_override.is_some() {
                     px(0.0)
                 } else {
@@ -6610,24 +6614,26 @@ impl Transcript {
                 }
                 continue;
             }
+            openui_surfaces.remove(&key);
             let cached = self.html_documents.get(&key).filter(|cached| {
                 cached.source == source
-                    && cached.openui == openui
+                    && cached.kind == kind
                     && cached.theme_key == theme_key
                     && cached.workspace_root.as_deref() == workspace_root
             });
             let document = match cached {
                 Some(cached) => cached.document.clone(),
                 None => {
-                    let document = if openui {
-                        crate::openui_visualization::themed_document(&source, &theme)
+                    let document = if kind == render::HtmlFenceKind::Svg {
+                        crate::svg_fence::document(&source, &theme)
+                            .map(|preview| preview.unwrap_or_default())
                     } else {
                         crate::html_visualization::themed_document(&source, &theme, workspace_root)
                     };
                     self.html_documents.insert(
                         key.clone(),
                         HtmlDocument {
-                            openui,
+                            kind,
                             source: source.clone(),
                             theme_key: theme_key.clone(),
                             workspace_root: workspace_root.map(str::to_owned),
@@ -6638,15 +6644,27 @@ impl Transcript {
                 }
             };
             let document = match document {
-                Ok(document) => {
+                Ok(document) if !document.is_empty() => {
                     errors.remove(&key);
                     document
                 }
-                Err(error) => {
+                Ok(_) if kind == render::HtmlFenceKind::Svg => {
                     surfaces.remove(&key);
-                    errors.insert(key, error);
+                    errors.remove(&key);
                     continue;
                 }
+                Err(error) => {
+                    surfaces.remove(&key);
+                    if kind == render::HtmlFenceKind::Svg {
+                        // The source fence stays available when the SVG is
+                        // incomplete, malformed, or over the preview limit.
+                        errors.remove(&key);
+                    } else {
+                        errors.insert(key, error);
+                    }
+                    continue;
+                }
+                Ok(_) => continue,
             };
             // The transcript scrolls under the titlebar and the composer stack;
             // keep the native view out of both bands.
@@ -6658,6 +6676,9 @@ impl Transcript {
             let bottom_occlusion = px(self.bottom_clearance + Theme::TRANSCRIPT_FADE_BAND);
             if let Some(surface) = surfaces.get(&key).cloned() {
                 surface.update(cx, |surface, cx| {
+                    if let Some(inline) = &mut surface.inline_visualization {
+                        inline.is_svg = kind == render::HtmlFenceKind::Svg;
+                    }
                     surface.set_vertical_occlusion(top_occlusion, bottom_occlusion, cx);
                     surface.update_inline_content(source.clone(), document.clone(), cx);
                 });
@@ -6670,6 +6691,9 @@ impl Transcript {
                         window,
                         cx,
                     );
+                    if let Some(inline) = &mut surface.inline_visualization {
+                        inline.is_svg = kind == render::HtmlFenceKind::Svg;
+                    }
                     surface.set_vertical_occlusion(top_occlusion, bottom_occlusion, cx);
                     surface
                 });
@@ -7535,6 +7559,7 @@ impl Transcript {
                     *block_ix,
                     &top.block,
                     workspace_root.as_deref(),
+                    false,
                     window,
                     cx,
                 );
@@ -7614,19 +7639,23 @@ impl Transcript {
                     .rows
                     .get(ix + 1)
                     .is_some_and(|next| next.entry_id == row.entry_id);
-                if settled {
+                let has_streaming_visual = render::html_fences(&top.block, *block_ix)
+                    .iter()
+                    .any(|(_, _, kind)| *kind == render::HtmlFenceKind::Svg);
+                if settled || has_streaming_visual {
                     self.prepare_html_surfaces(
                         &row.id,
                         *block_ix,
                         &top.block,
                         workspace_root.as_deref(),
+                        !settled,
                         window,
                         cx,
                     );
                 }
                 let opts = RenderOptions {
                     tasks: None,
-                    media: settled.then(|| self.html_media()),
+                    media: (settled || has_streaming_visual).then(|| self.html_media()),
                     row_key: row.id.clone(),
                     veil: veil.clone(),
                     cache: (!render_cache_disabled()).then(|| self.render_cache.clone()),
@@ -10104,9 +10133,9 @@ fn entry_fingerprint(entry: &SessionMessageEntry, pending: bool) -> u64 {
     fnv1a(&acc)
 }
 
-/// A built host document for one HTML or OpenUI fence and its input format.
+/// A built host document for one browser-backed fence and its input format.
 struct HtmlDocument {
-    openui: bool,
+    kind: render::HtmlFenceKind,
     source: String,
     theme_key: String,
     workspace_root: Option<String>,

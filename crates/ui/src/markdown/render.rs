@@ -577,20 +577,35 @@ pub(crate) fn code_block_indices(block: &Block, ix: usize) -> Vec<usize> {
     indices
 }
 
-/// The settled `t3-html` and `openui` fences below a transcript row, paired with the same
-/// stable element discriminator used by `render_block`.
-pub(crate) fn html_fences(block: &Block, ix: usize) -> Vec<(usize, String, bool)> {
-    fn collect(block: &Block, ix: usize, out: &mut Vec<(usize, String, bool)>) {
+/// Browser-backed fences below a transcript row, paired with the stable
+/// element discriminator used by `render_block`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HtmlFenceKind {
+    Html,
+    OpenUi,
+    Svg,
+}
+
+pub(crate) fn html_fences(block: &Block, ix: usize) -> Vec<(usize, String, HtmlFenceKind)> {
+    fn collect(block: &Block, ix: usize, out: &mut Vec<(usize, String, HtmlFenceKind)>) {
         match block {
             Block::CodeBlock {
                 language: Some(language),
                 code,
                 ..
             } if language.eq_ignore_ascii_case("t3-html")
+                || language.eq_ignore_ascii_case("svg")
                 || (language.eq_ignore_ascii_case("openui")
                     && crate::openui_visualization::enabled()) =>
             {
-                out.push((ix, code.clone(), language.eq_ignore_ascii_case("openui")));
+                let kind = if language.eq_ignore_ascii_case("openui") {
+                    HtmlFenceKind::OpenUi
+                } else if language.eq_ignore_ascii_case("svg") {
+                    HtmlFenceKind::Svg
+                } else {
+                    HtmlFenceKind::Html
+                };
+                out.push((ix, code.clone(), kind));
             }
             Block::BlockQuote { children } => {
                 for (child_ix, child) in children.iter().enumerate() {
@@ -2932,6 +2947,7 @@ fn render_code_block(
 ) -> AnyElement {
     if language.is_some_and(|l| {
         l.eq_ignore_ascii_case("t3-html")
+            || l.eq_ignore_ascii_case("svg")
             || (l.eq_ignore_ascii_case("openui") && crate::openui_visualization::enabled())
     }) && let Some(render_html) = opts.media.as_ref().and_then(|media| media.html.as_ref())
         && let Some(body) = render_html(format!("{}-html-{ix}", opts.row_key).into())
