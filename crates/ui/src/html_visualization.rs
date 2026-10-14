@@ -32,10 +32,32 @@ pub(crate) struct Palette {
     pub dark: bool,
 }
 
+/// The fill a visual's code-block frame paints over the panel. The web page
+/// sits inside that frame, so its background must be this color, not the
+/// bare panel's.
+pub(crate) fn frame_fill(theme: &crate::theme::Theme) -> gpui::Hsla {
+    over(theme.ink(0.035), theme.bg)
+}
+
+/// `color` composited onto opaque `base`. Theme hairlines and inks are
+/// translucent; CSS hex drops alpha, so an 8% white border became solid white.
+fn over(color: gpui::Hsla, base: gpui::Hsla) -> gpui::Hsla {
+    let (top, under) = (color.to_rgb(), base.to_rgb());
+    let mix = |a: f32, b: f32| a * top.a + b * (1.0 - top.a);
+    gpui::Rgba {
+        r: mix(top.r, under.r),
+        g: mix(top.g, under.g),
+        b: mix(top.b, under.b),
+        a: 1.0,
+    }
+    .into()
+}
+
 impl Palette {
     pub(crate) fn from_theme(theme: &crate::theme::Theme) -> Self {
+        let bg = frame_fill(theme);
         let color = |value: gpui::Hsla| {
-            let value = value.to_rgb();
+            let value = over(value, bg).to_rgb();
             format!(
                 "#{:02x}{:02x}{:02x}",
                 (value.r * 255.0).round() as u8,
@@ -44,7 +66,7 @@ impl Palette {
             )
         };
         Self {
-            bg: color(theme.bg),
+            bg: color(bg),
             surface: color(theme.surface),
             text: color(theme.text),
             muted: color(theme.text_muted),
@@ -281,6 +303,21 @@ mod tests {
         assert!(child.contains("<meta name=\"color-scheme\" content=\"dark\">"));
         let host = document("<p>hi</p>", &palette()).unwrap();
         assert!(host.contains("color-scheme: dark;"));
+    }
+
+    #[test]
+    fn translucent_theme_colors_composite_onto_the_frame_fill() {
+        let channel = |hex: &str, at: usize| u8::from_str_radix(&hex[1 + at * 2..3 + at * 2], 16);
+        let theme = crate::theme::Theme::dark();
+        let palette = Palette::from_theme(&theme);
+        // Dark borders are white at 8%: a hairline, never solid white.
+        let border = channel(&palette.border, 0).unwrap();
+        assert!(border < 0x40, "border {} is not a hairline", palette.border);
+        // The page shares the code frame's fill, not the bare panel's black.
+        let frame = frame_fill(&theme).to_rgb();
+        let bg = channel(&palette.bg, 0).unwrap();
+        assert_eq!(bg, (frame.r * 255.0).round() as u8, "{}", palette.bg);
+        assert_ne!(palette.bg, "#060606");
     }
 
     #[test]

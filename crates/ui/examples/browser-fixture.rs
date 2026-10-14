@@ -3,6 +3,8 @@
 mod linux;
 #[path = "browser-fixture/transcript_links.rs"]
 mod transcript_links;
+#[path = "browser-fixture/charts.rs"]
+mod charts;
 // Real shell + native WebKit smoke test and screenshot fixture. Synthetic
 // chat data, isolated temp storage, loopback-only website, no engine services.
 use gpui::{AppContext, AsyncApp, Bounds, WindowBounds, WindowOptions, px, size};
@@ -223,6 +225,9 @@ fn main() -> anyhow::Result<()> {
         cx.spawn(async move |cx| {
             let run: anyhow::Result<()> = async {
                 pause(cx, 1200).await;
+                if std::env::var_os("ZERON_CHART_FIXTURE_ONLY").is_some() {
+                    return charts::exercise(window, state.clone(), &output, cx).await;
+                }
                 if std::env::var_os("ZERON_TRANSCRIPT_LINK_FIXTURE_ONLY").is_some() {
                     return transcript_links::exercise(window, state.clone(), &_origin, &output, cx).await;
                 }

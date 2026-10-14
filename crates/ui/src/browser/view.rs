@@ -649,6 +649,11 @@ impl Render for BrowserSurface {
                 INLINE_TOOLBAR + content.clamp(120.0, 520.0)
             })
         });
+        let backing = if self.inline_visualization.is_some() {
+            crate::html_visualization::frame_fill(&theme)
+        } else {
+            theme.bg
+        };
         let body = div()
             .id("browser-page")
             .relative()
@@ -656,8 +661,11 @@ impl Render for BrowserSurface {
             .min_h_0()
             .overflow_hidden()
             // Empty tabs share the shell's glass, like the sidebar tab picker.
-            // Keep an opaque backing while native web content is loading.
-            .when(has_page, |body| body.bg(theme.bg));
+            // Keep an opaque backing while native web content is loading. An
+            // inline visual sits in a code-block frame: back it with that
+            // frame's fill so bands the native view leaves (loading, or cut
+            // under the titlebar/composer) never read as black holes.
+            .when(has_page, |body| body.bg(backing));
         #[cfg(target_os = "macos")]
         let body = if let Some(native) = &self.native {
             if self.page.error.is_some() {
@@ -666,14 +674,21 @@ impl Render for BrowserSurface {
                 let native = native.handle();
                 let resize_inset = self.resize_inset;
                 let right_occlusion = self.right_occlusion;
-                let (top_occlusion, bottom_occlusion) = if self
+                let collapsed_inline = self
                     .inline_visualization
                     .as_ref()
-                    .is_some_and(|inline| !inline.expanded)
-                {
+                    .is_some_and(|inline| !inline.expanded);
+                let (top_occlusion, bottom_occlusion) = if collapsed_inline {
                     self.vertical_occlusion
                 } else {
                     (px(0.0), px(0.0))
+                };
+                // Where chrome cuts an inline visual, fade it out over the
+                // same band the transcript's text fades in, not a hard edge.
+                let edge_fade = if collapsed_inline {
+                    px(crate::theme::Theme::TRANSCRIPT_FADE_BAND)
+                } else {
+                    px(0.0)
                 };
                 body.child(
                     gpui::canvas(
@@ -691,9 +706,13 @@ impl Render for BrowserSurface {
                             let dragging = cx.has_active_drag();
                             window.on_present(move || {
                                 if let Some(native) = native.upgrade() {
-                                    native
-                                        .borrow_mut()
-                                        .sync(bounds, mask, dragging, resize_inset);
+                                    native.borrow_mut().sync(
+                                        bounds,
+                                        mask,
+                                        dragging,
+                                        resize_inset,
+                                        edge_fade,
+                                    );
                                 }
                             });
                         },

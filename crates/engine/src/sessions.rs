@@ -2318,8 +2318,60 @@ fn cursor_unstarted_history(
 }
 
 const VISUALIZATION_PROMPT: &str = "\
-This message may ask for a visualization. If it does, render it inline in your reply; do not merely describe it or save it as a separate file. Use a `chart` fenced block containing one valid JSON object for focused data charts (`area`, `line`, `bar`, `heatmap`, `treemap`, or `codebase`), and a `mermaid` fenced block for flow or architecture diagrams. For a custom static vector figure, use an `svg` fenced block with a self-contained `<svg>` root, explicit `viewBox`, and no scripts, external resources, or remote fonts; the desktop previews complete elements while the block streams. For interactive mockups, custom visual layouts, or visualizations that need behavior beyond those native chart types, use a `t3-html` fenced block with a complete self-contained HTML document. Keep its CSS and JavaScript inline and do not depend on network resources, external libraries, storage, or access to the host app; the preview runs in an opaque-origin sandbox with no network. Images may be data URLs or `src` paths relative to the chat's working directory, which are embedded when small. Match the app theme with the CSS variables `--zeron-bg`, `--zeron-surface`, `--zeron-text`, `--zeron-muted`, `--zeron-border`, and `--zeron-accent`. The preview sizes itself to the content height. Use an ordinary Markdown table for tabular comparisons. Keep explanatory prose outside the visual fence. Use only supplied or measured data, and label illustrative data clearly. Keep the visualization focused and within the format limits.\
+This message may ask for a visualization. If it does, render it inline in your reply; do not merely describe it or save it as a separate file. \
+Draw only data you measured or were given in this conversation: run the command, read the file, or count first, then chart the result. Never chart sample, placeholder, example, or illustrative values, and never answer with a catalog or demo of what the renderer can draw; if there is no real data yet, say what you would measure and offer to measure it. \
+Lead with the finding: give each chart a `title` that states what the data shows as a sentence (\"A Codex turn runs about twice as long as a Claude turn\"), put units and scope in `subtitle`, and the data source in `note`. \
+For data, use a `chart` fenced block containing one valid JSON object. Types: `bar` (one measure across categories), `grouped` (two to four same-unit measures side by side; same shape as `bar`), `diverging` (one signed series around zero), `line` or `area` (values over time, runs, versions), `heatmap` (a same-unit matrix), `scatter` (two continuous measures: `points` of `{label,x,y}`), `change` (metrics in different units against a baseline: `baseLabel`, `valueLabel`, `rows` of `{label,base,value,baseText,valueText}`), `progress` (scores: `items` of `{label,value,total}`), `multiples` (one small chart per measure in its own unit: `panels` of `{title,categories,values,labels,valueFormat}`), `treemap`, or `codebase` (this checkout's files sized by lines, colored by churn). Series accept `labels` to show values as written (\"7m 48s\", \"$0.30\"). A Markdown table of measured numbers is charted automatically under the table, so either write the table or a `chart` fence for the same data, not both. \
+Use a `mermaid` fenced block for flow or architecture diagrams. For a custom static vector figure, use an `svg` fenced block with a self-contained `<svg>` root, explicit `viewBox`, and no scripts, external resources, or remote fonts; the desktop previews complete elements while the block streams. For interactive mockups or behavior the native charts cannot express, use a `t3-html` fenced block with a complete self-contained HTML document. Keep its CSS and JavaScript inline and do not depend on network resources, external libraries, storage, or access to the host app; the preview runs in an opaque-origin sandbox with no network. Images may be data URLs or `src` paths relative to the chat's working directory, which are embedded when small. Match the app theme with the CSS variables `--zeron-bg`, `--zeron-surface`, `--zeron-text`, `--zeron-muted`, `--zeron-border`, and `--zeron-accent`. The preview sizes itself to the content height. \
+Keep explanatory prose outside the visual fence and keep each visualization focused and within the format limits.\
 ";
+
+/// Fence languages the transcript draws as a visual instead of source.
+const VISUAL_FENCES: &[&str] = &["chart", "svg", "t3-html", "openui", "mermaid"];
+
+/// Whether this message gets [`VISUALIZATION_PROMPT`]: it asks for a visual,
+/// or it follows a reply that drew one. History is read only when the
+/// message itself does not decide.
+fn wants_visual_guidance(
+    prompt: &str,
+    history: impl FnOnce() -> Vec<SessionMessageEntry>,
+    current_user_id: &str,
+) -> bool {
+    asks_for_visualization(prompt) || follows_visual_reply(&history(), current_user_id)
+}
+
+/// Whether the reply to the previous user message drew a visual. A follow-up
+/// such as "make the bars horizontal" names no visual kind, yet it needs the
+/// same format rules as the turn that drew the chart.
+fn follows_visual_reply(entries: &[SessionMessageEntry], current_user_id: &str) -> bool {
+    let end = entries
+        .iter()
+        .position(|entry| entry.id == current_user_id)
+        .unwrap_or(entries.len());
+    entries[..end]
+        .iter()
+        .rev()
+        .take_while(|entry| entry.role != MessageRole::User)
+        .filter(|entry| entry.role == MessageRole::Assistant)
+        .flat_map(|entry| &entry.parts)
+        .any(|part| matches!(part, MessagePart::Text { text, .. } if has_visual_fence(text)))
+}
+
+fn has_visual_fence(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        let Some(fence) = line.chars().next().filter(|c| *c == '`' || *c == '~') else {
+            return false;
+        };
+        let info = line.trim_start_matches(fence);
+        line.len() - info.len() >= 3
+            && info.split_whitespace().next().is_some_and(|language| {
+                VISUAL_FENCES
+                    .iter()
+                    .any(|visual| language.eq_ignore_ascii_case(visual))
+            })
+    })
+}
 
 fn asks_for_visualization(prompt: &str) -> bool {
     let prompt = prompt.to_lowercase();
@@ -2398,7 +2450,11 @@ async fn drive_run(
     // Captured for post-run auto-titling (the request moves into the harness).
     let harness_id = harness.id();
     let user_prompt = request.prompt.clone();
-    let visualize = asks_for_visualization(&user_prompt);
+    let visualize = wants_visual_guidance(
+        &user_prompt,
+        || doc.read_entries().unwrap_or_default(),
+        &resume_state.user_message_id,
+    );
     let interactive = interactive_intent::benefits_from_openui(&user_prompt);
     let run_cwd = request.cwd.clone();
     if request.resume.is_none() {
@@ -3700,6 +3756,127 @@ mod tests {
             "make it portable",
         ] {
             assert!(!asks_for_visualization(prompt), "{prompt}");
+        }
+    }
+
+    fn entry(id: &str, role: MessageRole, text: &str) -> SessionMessageEntry {
+        SessionMessageEntry {
+            id: id.into(),
+            role,
+            parts: vec![MessagePart::Text {
+                id: format!("{id}-t0"),
+                text: text.into(),
+            }],
+            created_at: 0,
+            device_id: "device".into(),
+            status: Some(MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        }
+    }
+
+    const CHART_REPLY: &str =
+        "Codex runs longer.\n\n```chart\n{\"type\":\"bar\",\"categories\":[\"a\"]}\n```\n";
+
+    #[test]
+    fn a_follow_up_to_a_visual_reply_keeps_the_guidance() {
+        let entries = [
+            entry("u1", MessageRole::User, "chart turn length by harness"),
+            entry("a1", MessageRole::Assistant, CHART_REPLY),
+            entry("u2", MessageRole::User, "make the bars horizontal"),
+        ];
+        assert!(!asks_for_visualization("make the bars horizontal"));
+        assert!(follows_visual_reply(&entries, "u2"));
+        // The current message may not be in the doc yet.
+        assert!(follows_visual_reply(&entries[..2], "u2"));
+    }
+
+    #[test]
+    fn only_the_previous_reply_counts() {
+        let entries = [
+            entry("u1", MessageRole::User, "chart it"),
+            entry("a1", MessageRole::Assistant, CHART_REPLY),
+            entry("u2", MessageRole::User, "thanks, now fix the README"),
+            entry(
+                "a2",
+                MessageRole::Assistant,
+                "Fixed.\n\n```rust\nfn main() {}\n```",
+            ),
+            entry("u3", MessageRole::User, "redo it by week"),
+        ];
+        assert!(!follows_visual_reply(&entries, "u3"));
+        assert!(follows_visual_reply(&entries, "u2"));
+        assert!(!follows_visual_reply(&entries[..1], "u1"), "no reply yet");
+    }
+
+    #[test]
+    fn visual_fences_are_recognized_by_language() {
+        for text in [
+            "```chart\n{}\n```",
+            "  ```SVG\n<svg/>\n```",
+            "````t3-html\n<p>\n````",
+            "~~~mermaid\ngraph TD\n~~~",
+            "```openui title\nroot = Stack()\n```",
+        ] {
+            assert!(has_visual_fence(text), "{text}");
+        }
+        for text in [
+            "```rust\nlet chart = 1;\n```",
+            "``chart``",
+            "use a chart fence next time",
+            "```\nchart\n```",
+            "```charts\n{}\n```",
+        ] {
+            assert!(!has_visual_fence(text), "{text}");
+        }
+    }
+
+    /// Which guidance a message gets: `visual` appends the format rules,
+    /// `interactive` marks an OpenUI-shaped request. A model then picks the
+    /// fence; this table pins only the engine's half of that decision.
+    #[test]
+    fn visual_routing_table() {
+        // (message, previous reply drew a visual, expect visual, expect interactive)
+        const ROUTES: &[(&str, bool, bool, bool)] = &[
+            ("chart turn length by harness", false, true, false),
+            ("plot p95 latency per release", false, true, false),
+            ("visualize the queue backlog", false, true, false),
+            ("draw an svg of the request path", false, true, false),
+            ("show me a diagram of the auth flow", false, true, false),
+            ("build a dashboard of open invoices", false, true, false),
+            ("explain the queue backlog", false, false, false),
+            ("why is the backlog growing?", false, false, false),
+            (
+                "create a table in postgres for invoices",
+                false,
+                false,
+                false,
+            ),
+            ("review html_visualization.rs for bugs", false, false, false),
+            ("make the bars horizontal", true, true, false),
+            ("redo it by week", true, true, false),
+            ("use dollars instead", true, true, false),
+            ("make the bars horizontal", false, false, false),
+            ("compare Codex vs Claude turn length", false, false, true),
+            ("calculate the cost for 12 seats", false, false, true),
+            ("plan a weekend trip to Quebec City", false, false, true),
+            ("chart Codex vs Claude turn length", false, true, true),
+            ("thanks!", true, true, false),
+            ("thanks!", false, false, false),
+        ];
+        for &(message, after_visual, visual, interactive) in ROUTES {
+            let previous = if after_visual { CHART_REPLY } else { "Done." };
+            let entries = [
+                entry("u1", MessageRole::User, "earlier"),
+                entry("a1", MessageRole::Assistant, previous),
+            ];
+            let got_visual = wants_visual_guidance(message, || entries.to_vec(), "u2");
+            let got_interactive = interactive_intent::benefits_from_openui(message);
+            assert_eq!(
+                (got_visual, got_interactive),
+                (visual, interactive),
+                "{message:?} after_visual={after_visual}"
+            );
         }
     }
 

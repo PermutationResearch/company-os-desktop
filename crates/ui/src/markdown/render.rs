@@ -46,6 +46,8 @@ pub const CODE_PADDING_Y: f32 = 10.0;
 const CODE_HEADER_HEIGHT: f32 = 28.0;
 const CODE_ACTION_SIZE: f32 = 22.0;
 const CODE_SCROLLBAR_HIT_HEIGHT: f32 = 10.0;
+/// Body height of a visual fence's placeholder while its source streams.
+const PENDING_VISUAL_HEIGHT: f32 = 72.0;
 
 // Table metrics — a port of mugen-markdown 0.6.2's `TableBlock` under zeron's
 // resolved md theme. The design is frameless ("flat hairline"): 1px horizontal
@@ -121,6 +123,10 @@ pub struct RenderOptions {
     pub table_width: Option<f32>,
     /// Reduced-motion preference for width-responsive record tables.
     pub reduced_motion: bool,
+    /// The live reply's last block, which may still be growing. Visual fences
+    /// that draw only once complete hold a placeholder instead of their
+    /// half-written source (see [`pending_visual`]).
+    pub growing_tail: bool,
 }
 
 #[derive(Clone)]
@@ -443,6 +449,7 @@ impl RenderOptions {
             code: None,
             table_width: None,
             reduced_motion: true,
+            growing_tail: false,
         }
     }
 }
@@ -861,8 +868,28 @@ pub fn render_block(
             header,
             rows,
             align,
-        } => render_table(header, rows, align, top_ix, ix, opts, theme, window),
-        Block::DataTable { table } => render_data_table(table, top_ix, ix, opts, theme, window),
+        } => with_table_chart(
+            render_table(header, rows, align, top_ix, ix, opts, theme, window),
+            || {
+                let text = |runs: &Vec<InlineRun>| -> String {
+                    runs.iter().map(|run| run.text.as_str()).collect()
+                };
+                (
+                    header.iter().map(text).collect(),
+                    rows.iter()
+                        .map(|row| row.iter().map(text).collect())
+                        .collect(),
+                )
+            },
+            ix,
+            opts,
+        ),
+        Block::DataTable { table } => with_table_chart(
+            render_data_table(table, top_ix, ix, opts, theme, window),
+            || (table.columns.clone(), table.rows.clone()),
+            ix,
+            opts,
+        ),
         Block::InlineCitations { body, sources } => {
             render_inline_citations(body, sources, top_ix, ix, opts, theme, window)
         }
@@ -1024,6 +1051,39 @@ fn plain_run(text: &str) -> Vec<InlineRun> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// A settled table worth charting gets its chart drawn under it (see
+/// [`crate::charts::table_chart`]). Streaming rows and previews outside the
+/// transcript (no media owner) keep the bare table.
+fn with_table_chart(
+    table: AnyElement,
+    cells: impl FnOnce() -> (Vec<String>, Vec<Vec<String>>),
+    ix: usize,
+    opts: &RenderOptions,
+) -> AnyElement {
+    if opts.media.is_none() {
+        return table;
+    }
+    let (columns, rows) = cells();
+    let Some(spec) = crate::charts::for_table(&columns, &rows) else {
+        return table;
+    };
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(table)
+        .child(
+            crate::charts::Chart::new(
+                SharedString::from(format!("{}-table-chart-{ix}", opts.row_key)),
+                spec,
+                None,
+            )
+            .flush(),
+        )
+        .into_any_element()
+}
+
 fn render_data_table(
     table: &StructuredTable,
     top_ix: usize,
@@ -2948,6 +3008,26 @@ fn sole_file_reference(runs: &[InlineRun], workspace_root: &str) -> Option<Strin
         .or_else(|| sole_plain_file_reference(runs, workspace_root))
 }
 
+/// What a growing visual fence shows until it can draw ("Drawing chart…
+/// 3.2 KB"), or `None` for fences that render as source or draw while they
+/// stream (`svg`, `openui`).
+fn pending_visual(language: &str, code: &str) -> Option<String> {
+    let label = if language.eq_ignore_ascii_case("chart") {
+        "Drawing chart"
+    } else if language.eq_ignore_ascii_case("mermaid") {
+        "Drawing diagram"
+    } else if language.eq_ignore_ascii_case("t3-html") {
+        "Building preview"
+    } else {
+        return None;
+    };
+    let size = crate::charts::layout::format_value(
+        code.len() as f64,
+        crate::charts::spec::ValueFormat::Bytes,
+    );
+    Some(format!("{label}… {size}"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_code_block(
     language: Option<&str>,
@@ -2959,6 +3039,30 @@ fn render_code_block(
     theme: &Theme,
     highlight: CodeHighlight,
 ) -> AnyElement {
+    if opts.growing_tail
+        && let Some(status) = language.and_then(|language| pending_visual(language, code))
+    {
+        let body = div()
+            .h(px(PENDING_VISUAL_HEIGHT))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.0))
+            .text_color(theme.text_faint)
+            .child(SharedString::from(status))
+            .into_any_element();
+        let actions = code_copy_button(code, ix, opts, theme)
+            .into_iter()
+            .collect();
+        return code_block_frame(
+            format!("{}-pending-{ix}", opts.row_key).into(),
+            language,
+            actions,
+            body,
+            theme,
+        )
+        .into_any_element();
+    }
     if language.is_some_and(|l| {
         l.eq_ignore_ascii_case("t3-html")
             || l.eq_ignore_ascii_case("svg")
@@ -3593,6 +3697,26 @@ mod tests {
     use super::*;
     use crate::markdown::parser::{InlineStyle, parse_full};
     use gpui::TestAppContext;
+
+    #[test]
+    fn growing_visual_fences_hold_a_sized_placeholder() {
+        assert_eq!(
+            pending_visual("chart", &"x".repeat(3_200)).as_deref(),
+            Some("Drawing chart… 3.2 KB")
+        );
+        assert_eq!(
+            pending_visual("T3-HTML", "<p>").as_deref(),
+            Some("Building preview… 3 B")
+        );
+        assert_eq!(
+            pending_visual("mermaid", "graph TD").as_deref(),
+            Some("Drawing diagram… 8 B")
+        );
+        // These draw while they stream, or are plain code.
+        for language in ["svg", "openui", "rust", "json"] {
+            assert_eq!(pending_visual(language, "{}"), None, "{language}");
+        }
+    }
 
     #[derive(Default)]
     struct CodeSelectionHarness {

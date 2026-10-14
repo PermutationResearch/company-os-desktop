@@ -1,17 +1,24 @@
 //! Native charts for ```chart fences in assistant replies and Markdown files.
 //!
 //! The fence body is one JSON object (see [`spec`]): stacked area and line
-//! charts, horizontal bars, heatmaps, treemaps, and a `codebase` treemap that
-//! Zeron measures from the chat's own checkout. Everything draws with gpui;
-//! no web view or script runs.
+//! charts, horizontal, grouped and diverging bars, heatmaps, scatter plots,
+//! change factors, progress, small multiples, treemaps, and a `codebase`
+//! treemap that Zeron measures from the chat's own checkout. A Markdown table
+//! worth charting gets one too, chosen by [`table_chart`]. Everything draws
+//! with gpui; no web view or script runs.
 
 mod codebase;
+mod compare_view;
 mod grid_view;
 pub(crate) mod layout;
+mod scatter_view;
 mod series_view;
 pub mod spec;
+pub mod table_chart;
 mod treemap_view;
 
+#[cfg(test)]
+mod table_tests;
 #[cfg(test)]
 mod tests;
 
@@ -37,6 +44,40 @@ const PARSE_CACHE: usize = 24;
 thread_local! {
     static PARSED: RefCell<Vec<(u64, Rc<Result<ChartSpec, String>>)>> =
         const { RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    static TABLES: RefCell<Vec<(u64, Option<Rc<Result<ChartSpec, String>>>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// The chart a table gets, if any, cached by its cells: settled replies
+/// re-render every frame while on screen.
+pub fn for_table(
+    columns: &[String],
+    rows: &[Vec<String>],
+) -> Option<Rc<Result<ChartSpec, String>>> {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    columns.hash(&mut hasher);
+    rows.hash(&mut hasher);
+    let key = hasher.finish();
+    TABLES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
+            let entry = cache.remove(pos);
+            let chart = entry.1.clone();
+            cache.push(entry);
+            return chart;
+        }
+        let chart = table_chart::choose(columns, rows)
+            .1
+            .map(|spec| Rc::new(Ok(spec)));
+        if cache.len() >= PARSE_CACHE {
+            cache.remove(0);
+        }
+        cache.push((key, chart.clone()));
+        chart
+    })
 }
 
 pub fn parse_cached(source: &str) -> Rc<Result<ChartSpec, String>> {
@@ -113,6 +154,7 @@ pub struct Chart {
     id: ElementId,
     spec: Rc<Result<ChartSpec, String>>,
     workspace_root: Option<SharedString>,
+    flush: bool,
 }
 
 impl Chart {
@@ -126,7 +168,14 @@ impl Chart {
             id: id.into(),
             spec,
             workspace_root,
+            flush: false,
         }
+    }
+
+    /// No side padding: the chart lines up with the table it was drawn from.
+    pub fn flush(mut self) -> Self {
+        self.flush = true;
+        self
     }
 }
 
@@ -158,6 +207,15 @@ impl RenderOnce for Chart {
             .value_label(tree.value_label.clone())
             .heat_label(tree.heat_label.clone())
             .into_any_element(),
+            ChartKind::Grouped(bar) => compare_view::grouped(&self.id, bar, &theme),
+            ChartKind::Diverging(bar) => compare_view::diverging(&self.id, bar, &theme),
+            ChartKind::Change(change) => compare_view::change(&self.id, change, &theme),
+            ChartKind::Progress(progress) => compare_view::progress(&self.id, progress, &theme),
+            ChartKind::Multiples(multiples) => compare_view::multiples(&self.id, multiples, &theme),
+            ChartKind::Scatter(scatter) => {
+                scatter_view::Scatter::new(child_id(&self.id, "scatter"), scatter.clone())
+                    .into_any_element()
+            }
             ChartKind::Codebase(codebase) => {
                 return chart_frame(
                     spec,
@@ -168,7 +226,12 @@ impl RenderOnce for Chart {
                 .into_any_element();
             }
         };
-        chart_frame(spec, body, spec.stats.clone(), &theme).into_any_element()
+        let frame = chart_frame(spec, body, spec.stats.clone(), &theme);
+        if self.flush {
+            frame.px_0().pb_0().into_any_element()
+        } else {
+            frame.into_any_element()
+        }
     }
 }
 

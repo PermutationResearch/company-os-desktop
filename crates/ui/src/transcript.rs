@@ -6621,7 +6621,8 @@ impl Transcript {
                 } else {
                     px(Theme::TITLEBAR_HEIGHT)
                 };
-                let bottom = px(self.bottom_clearance + Theme::TRANSCRIPT_FADE_BAND);
+                // The fade band stays native: the surface fades across it.
+                let bottom = px(self.bottom_clearance);
                 if let Some(host) = openui_surfaces.get(&key).cloned() {
                     host.update(cx, |host, cx| {
                         host.set_vertical_occlusion(top, bottom, cx);
@@ -6708,7 +6709,8 @@ impl Transcript {
             } else {
                 px(Theme::TITLEBAR_HEIGHT)
             };
-            let bottom_occlusion = px(self.bottom_clearance + Theme::TRANSCRIPT_FADE_BAND);
+            // The fade band stays native: the surface fades across it.
+            let bottom_occlusion = px(self.bottom_clearance);
             if let Some(surface) = surfaces.get(&key).cloned() {
                 surface.update(cx, |surface, cx| {
                     if let Some(inline) = &mut surface.inline_visualization {
@@ -7757,6 +7759,7 @@ impl Transcript {
                     code,
                     table_width: Some(self.table_width),
                     reduced_motion: motion::reduced_motion(cx),
+                    growing_tail: false,
                 };
                 let highlight = self.code_highlight_for(&row.id, &tree, Some(*block_ix), cx);
                 render::render_block(
@@ -7846,6 +7849,7 @@ impl Transcript {
                     code,
                     table_width: Some(self.table_width),
                     reduced_motion,
+                    growing_tail: !settled,
                 };
                 if seed_history && let Some(veil) = &veil {
                     let historical = &self.historical_markdown[&row.id];

@@ -168,9 +168,55 @@ pub fn presentation(active: bool, dragging: bool) -> Presentation {
     }
 }
 
+/// Fade lengths for a clipped native surface, as fractions of its visible
+/// height, `(top, bottom)`. Only an edge the clip actually cut fades; an edge
+/// the surface's own bounds end on stays crisp. `fade` is in points.
+pub fn edge_fade_fractions(bounds: (f32, f32), visible: (f32, f32), fade: f32) -> (f64, f64) {
+    let (top, bottom) = visible;
+    let height = bottom - top;
+    if fade <= 0.0 || height <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let cut = |inside: bool| {
+        if inside {
+            fade.min(height / 2.0) / height
+        } else {
+            0.0
+        }
+    };
+    (
+        f64::from(cut(top > bounds.0 + 0.5)),
+        f64::from(cut(bottom < bounds.1 - 0.5)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_edges_the_clip_cut_fade() {
+        // Fully visible: crisp on both edges.
+        assert_eq!(
+            edge_fade_fractions((0.0, 400.0), (0.0, 400.0), 24.0),
+            (0.0, 0.0)
+        );
+        // Cut by the composer at 300: the bottom fades over 24 of 300 points.
+        let (top, bottom) = edge_fade_fractions((0.0, 400.0), (0.0, 300.0), 24.0);
+        assert_eq!(top, 0.0);
+        assert!((bottom - 0.08).abs() < 1e-6, "{bottom}");
+        // Cut under the titlebar at 100: the top fades.
+        let (top, bottom) = edge_fade_fractions((0.0, 400.0), (100.0, 400.0), 24.0);
+        assert!((top - 0.08).abs() < 1e-6, "{top}");
+        assert_eq!(bottom, 0.0);
+        // A sliver never fades past its middle, and tabs (no fade) stay crisp.
+        let (top, bottom) = edge_fade_fractions((0.0, 400.0), (190.0, 210.0), 24.0);
+        assert!(top + bottom <= 1.0 + 1e-6);
+        assert_eq!(
+            edge_fade_fractions((0.0, 400.0), (0.0, 300.0), 0.0),
+            (0.0, 0.0)
+        );
+    }
+
     #[test]
     fn normalizes_web_addresses_and_loopback_ports() {
         for (input, expected) in [

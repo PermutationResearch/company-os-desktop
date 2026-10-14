@@ -252,6 +252,7 @@ pub fn format_value(value: f64, format: ValueFormat) -> String {
         }
         ValueFormat::Compact => compact(value),
         ValueFormat::Duration => duration(value),
+        ValueFormat::Bytes => bytes(value),
         ValueFormat::Number => {
             if value.fract().abs() < 1e-9 {
                 group_thousands(value as i64)
@@ -285,6 +286,63 @@ pub fn compact(value: f64) -> String {
     } else {
         format!("{scaled:.2}{suffix}")
     }
+}
+
+fn bytes(value: f64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut scaled = value;
+    let mut unit = 0;
+    while scaled.abs() >= 1000.0 && unit + 1 < UNITS.len() {
+        scaled /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 || scaled.abs() >= 100.0 {
+        format!("{scaled:.0} {}", UNITS[unit])
+    } else {
+        format!("{scaled:.1} {}", UNITS[unit])
+    }
+}
+
+/// A rounded axis range covering `lo..=hi` (either may be negative), with
+/// its tick step: `(min, max, step)`.
+pub fn nice_range(lo: f64, hi: f64, ticks: usize) -> (f64, f64, f64) {
+    if !lo.is_finite() || !hi.is_finite() {
+        return (0.0, 1.0, 0.25);
+    }
+    let (lo, hi) = (lo.min(0.0), hi.max(0.0));
+    let span = (hi - lo).max(f64::EPSILON);
+    let (_, step) = nice_axis(span, ticks);
+    ((lo / step).floor() * step, (hi / step).ceil() * step, step)
+}
+
+/// How `value` compares with `base`, as the reader would say it: "-33%",
+/// "+50%", "23× less", "4.2× more", "same". `None` when either is not
+/// positive (a factor needs both).
+pub fn change_label(base: f64, value: f64) -> Option<String> {
+    if !(base > 0.0 && value > 0.0) || !base.is_finite() || !value.is_finite() {
+        return None;
+    }
+    let factor = value / base;
+    let times = |x: f64| {
+        if x >= 10.0 {
+            format!("{x:.0}")
+        } else {
+            format!("{x:.1}")
+        }
+    };
+    Some(if (factor - 1.0).abs() < 0.005 {
+        "same".into()
+    } else if factor < 1.0 {
+        if factor >= 0.5 {
+            format!("-{:.0}%", (1.0 - factor) * 100.0)
+        } else {
+            format!("{}× less", times(1.0 / factor))
+        }
+    } else if factor < 2.0 {
+        format!("+{:.0}%", (factor - 1.0) * 100.0)
+    } else {
+        format!("{}× more", times(factor))
+    })
 }
 
 fn duration(seconds: f64) -> String {

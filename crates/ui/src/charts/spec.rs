@@ -44,6 +44,19 @@ pub enum ChartKind {
     /// A treemap of the chat's own checkout, measured by the client: line
     /// counts from tracked files and churn from `git log`.
     Codebase(CodebaseSpec),
+    /// Side-by-side bars per category: two series compare a pair (before and
+    /// after, A vs B), three or four compare a group.
+    Grouped(BarSpec),
+    /// One signed series drawn left and right of zero.
+    Diverging(BarSpec),
+    /// Two continuous measures per item, one point each.
+    Scatter(ScatterSpec),
+    /// Each row's value against its baseline, as a factor on a log scale.
+    Change(ChangeSpec),
+    /// Scores out of a total.
+    Progress(ProgressSpec),
+    /// One small ranked chart per measure, for measures in different units.
+    Multiples(MultiplesSpec),
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -57,6 +70,8 @@ pub enum ValueFormat {
     Compact,
     /// Seconds rendered as 41 s, 1.5 min, 2.1 h.
     Duration,
+    /// Bytes rendered as 812 B, 8.9 GB.
+    Bytes,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -64,6 +79,24 @@ pub struct Series {
     pub name: String,
     /// One value per x label; `null` leaves a gap.
     pub values: Vec<Option<f64>>,
+    /// Optional display text per value ("$0.30", "7m 48s"); an empty or
+    /// missing entry falls back to the formatted number.
+    #[serde(default)]
+    pub labels: Vec<String>,
+}
+
+impl Series {
+    /// The text a value is shown as.
+    pub fn label(&self, ix: usize, format: ValueFormat) -> Option<String> {
+        if let Some(label) = self.labels.get(ix).filter(|label| !label.is_empty()) {
+            return Some(label.clone());
+        }
+        self.values
+            .get(ix)
+            .copied()
+            .flatten()
+            .map(|value| super::layout::format_value(value, format))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -109,6 +142,82 @@ pub struct BarSpec {
     #[serde(default)]
     pub value_format: ValueFormat,
 }
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScatterSpec {
+    pub points: Vec<ScatterPoint>,
+    #[serde(default)]
+    pub x_label: Option<String>,
+    #[serde(default)]
+    pub y_label: Option<String>,
+    #[serde(default)]
+    pub x_format: ValueFormat,
+    #[serde(default)]
+    pub y_format: ValueFormat,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct ScatterPoint {
+    pub label: String,
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeSpec {
+    /// What the baseline column is ("0.7.0 cold").
+    pub base_label: String,
+    /// What the compared column is ("0.7.1 warm").
+    pub value_label: String,
+    pub rows: Vec<ChangeRow>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRow {
+    pub label: String,
+    pub base: f64,
+    pub value: f64,
+    /// The baseline and value as written, with their own units.
+    #[serde(default)]
+    pub base_text: Option<String>,
+    #[serde(default)]
+    pub value_text: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct ProgressSpec {
+    pub items: Vec<ProgressItem>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct ProgressItem {
+    pub label: String,
+    pub value: f64,
+    pub total: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct MultiplesSpec {
+    pub panels: Vec<Panel>,
+}
+
+/// One small ranked chart: one measure across the shared categories.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Panel {
+    pub title: String,
+    pub categories: Vec<String>,
+    pub values: Vec<Option<f64>>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub value_format: ValueFormat,
+}
+
+pub const MAX_PANELS: usize = 12;
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -238,7 +347,7 @@ pub fn parse(source: &str) -> Result<ChartSpec, String> {
     Ok(spec)
 }
 
-fn validate(spec: &ChartSpec) -> Result<(), String> {
+pub(crate) fn validate(spec: &ChartSpec) -> Result<(), String> {
     match &spec.kind {
         ChartKind::Area(series) | ChartKind::Line(series) => {
             if series.x.is_empty() || series.series.is_empty() {
@@ -260,9 +369,15 @@ fn validate(spec: &ChartSpec) -> Result<(), String> {
                 ));
             }
         }
-        ChartKind::Bar(bar) => {
+        ChartKind::Bar(bar) | ChartKind::Grouped(bar) | ChartKind::Diverging(bar) => {
             if bar.categories.is_empty() || bar.series.is_empty() {
                 return Err("Bar chart needs categories and at least one series".into());
+            }
+            if matches!(spec.kind, ChartKind::Diverging(_)) && bar.series.len() != 1 {
+                return Err("Diverging chart takes exactly one series".into());
+            }
+            if bar.categories.len() * bar.series.len() > MAX_POINTS {
+                return Err("Chart has too many bars to preview".into());
             }
             if let Some(bad) = bar
                 .series
@@ -306,6 +421,56 @@ fn validate(spec: &ChartSpec) -> Result<(), String> {
         ChartKind::Codebase(codebase) => {
             if codebase.days == 0 || codebase.days > 3650 {
                 return Err("Codebase days must be between 1 and 3650".into());
+            }
+        }
+        ChartKind::Scatter(scatter) => {
+            if scatter.points.is_empty() {
+                return Err("Scatter chart needs at least one point".into());
+            }
+            if scatter.points.len() > MAX_POINTS {
+                return Err("Scatter chart has too many points to preview".into());
+            }
+            if scatter
+                .points
+                .iter()
+                .any(|p| !p.x.is_finite() || !p.y.is_finite())
+            {
+                return Err("Scatter points must be finite numbers".into());
+            }
+        }
+        ChartKind::Change(change) => {
+            if change.rows.is_empty() {
+                return Err("Change chart needs at least one row".into());
+            }
+            if change.rows.len() > MAX_POINTS {
+                return Err("Change chart has too many rows to preview".into());
+            }
+        }
+        ChartKind::Progress(progress) => {
+            if progress.items.is_empty() {
+                return Err("Progress chart needs at least one item".into());
+            }
+            if let Some(bad) = progress
+                .items
+                .iter()
+                .find(|item| !(item.total > 0.0) || !item.value.is_finite())
+            {
+                return Err(format!("\"{}\" needs a positive total", bad.label));
+            }
+        }
+        ChartKind::Multiples(multiples) => {
+            if multiples.panels.is_empty() || multiples.panels.len() > MAX_PANELS {
+                return Err(format!("Multiples take 1 to {MAX_PANELS} panels"));
+            }
+            if let Some(bad) = multiples.panels.iter().find(|panel| {
+                panel.categories.is_empty() || panel.values.len() != panel.categories.len()
+            }) {
+                return Err(format!(
+                    "Panel \"{}\" has {} values for {} categories",
+                    bad.title,
+                    bad.values.len(),
+                    bad.categories.len()
+                ));
             }
         }
     }
