@@ -2546,6 +2546,74 @@ impl AcpHarness {
         })
     }
 
+    /// The governed catalog a picker or a turn may select from, without
+    /// readiness decoration. Never launches the provider broker: outside an
+    /// admitted run the broker has no grant and every provider launch is
+    /// refused, so the catalog is static or from free-model discovery only.
+    async fn governed_catalog_models(&self, provider: HarnessId) -> Vec<Model> {
+        if !matches!(
+            self.spec.id,
+            HarnessId::OpenRouter | HarnessId::Pi | HarnessId::Omp | HarnessId::CompanyOs
+        ) {
+            crate::governed_catalog::governed_static_catalog((self.spec.models)())
+        } else {
+            // Governed free-model discovery, cached like the native
+            // catalog but never erroring: on discovery failure the
+            // durable free-model router is retained.
+            self.models_cache
+                .get_with_timeout(
+                    false,
+                    self.model_discovery_timeout * 3 + Duration::from_secs(1),
+                    || self.model_context().map(|c| c.unwrap().key()),
+                    || async {
+                        let discovered =
+                            crate::compatible::discover_openrouter_free_models().await;
+                        let models = match discovered {
+                            Ok(discovered) => {
+                                if self.spec.id == HarnessId::OpenRouter
+                                    && provider == HarnessId::Omp
+                                {
+                                    crate::governed_catalog::openrouter_via_omp_catalog(
+                                        discovered,
+                                    )
+                                } else {
+                                    governed_catalog(self.spec.id, discovered)
+                                }
+                            }
+                            Err(error) => {
+                                tracing::debug!(
+                                    target: "zeron_harness::acp",
+                                    %error,
+                                    "governed OpenRouter free-model discovery unavailable; retaining the durable free-model router"
+                                );
+                                if self.spec.id == HarnessId::OpenRouter
+                                    && provider == HarnessId::Omp
+                                {
+                                    crate::governed_catalog::openrouter_via_omp_catalog(
+                                        Vec::new(),
+                                    )
+                                } else {
+                                    governed_catalog(self.spec.id, Vec::new())
+                                }
+                            }
+                        };
+                        Ok(models)
+                    },
+                )
+                .await
+                .map(|catalog| catalog.models)
+                .unwrap_or_else(|_| {
+                    if self.spec.id == HarnessId::OpenRouter
+                        && provider == HarnessId::Omp
+                    {
+                        crate::governed_catalog::openrouter_via_omp_catalog(Vec::new())
+                    } else {
+                        governed_catalog(self.spec.id, Vec::new())
+                    }
+                })
+        }
+    }
+
     async fn admit_governed_runtime(
         &self,
         model: Option<&str>,
@@ -2607,10 +2675,15 @@ impl AcpHarness {
                 }
             })
         };
-        if let Some(selected) = canonical_model.as_deref()
-            && self.governed_provider.is_some()
+        if let (Some(selected), Some(provider)) =
+            (canonical_model.as_deref(), self.governed_provider)
         {
-            let catalog = self.models().await?;
+            // Membership only. `models()` decorates every catalog family with a
+            // broker readiness probe and repeats the policy preflight; a turn
+            // needs neither: the selected model is probed just below and run
+            // admission re-checks the runtime policy before issuing the grant.
+            self.resolve_launch()?;
+            let catalog = self.governed_catalog_models(provider).await;
             if !catalog.iter().any(|model| model.id == selected) {
                 return Err(HarnessError::Protocol(format!(
                     "model `{selected}` is not in the governed catalog for {:?}",
@@ -2624,7 +2697,7 @@ impl AcpHarness {
                 .ok_or_else(|| HarnessError::Protocol("unsupported governed provider".into()))?;
             let broker = self.launch_program()?;
             let readiness =
-                crate::runtime_policy::probe_model_readiness(&broker, provider, model).await;
+                crate::runtime_policy::turn_model_readiness(&broker, provider, model).await;
             if let Some(message) = crate::runtime_policy::unavailable_readiness_message(&readiness)
             {
                 return Err(HarnessError::Protocol(format!(
@@ -3460,6 +3533,14 @@ impl Harness for AcpHarness {
     }
     async fn model_catalog(&self, force: bool) -> Result<crate::ModelCatalog, HarnessError> {
         self.model_context()?.unwrap().log();
+        if let Some(provider) = self.governed_provider {
+            // An ungranted broker launch is always refused; probing it only
+            // burns the discovery timeout (three times, with retries).
+            return Ok(crate::ModelCatalog {
+                models: self.governed_catalog_models(provider).await,
+                source: "static",
+            });
+        }
         self.models_cache
             .get_with_timeout(
                 force,
@@ -3491,67 +3572,7 @@ impl Harness for AcpHarness {
         // Company OS agent_run merely to populate a picker; the broker's
         // runtime grant is created only by `run` below.
         if let Some(provider) = self.governed_provider {
-            let models = if !matches!(
-                self.spec.id,
-                HarnessId::OpenRouter | HarnessId::Pi | HarnessId::Omp | HarnessId::CompanyOs
-            ) {
-                crate::governed_catalog::governed_static_catalog((self.spec.models)())
-            } else {
-                // Governed free-model discovery, cached like the native
-                // catalog but never erroring: on discovery failure the
-                // durable free-model router is retained.
-                self.models_cache
-                    .get_with_timeout(
-                        false,
-                        self.model_discovery_timeout * 3 + Duration::from_secs(1),
-                        || self.model_context().map(|c| c.unwrap().key()),
-                        || async {
-                            let discovered =
-                                crate::compatible::discover_openrouter_free_models().await;
-                            let models = match discovered {
-                                Ok(discovered) => {
-                                    if self.spec.id == HarnessId::OpenRouter
-                                        && provider == HarnessId::Omp
-                                    {
-                                        crate::governed_catalog::openrouter_via_omp_catalog(
-                                            discovered,
-                                        )
-                                    } else {
-                                        governed_catalog(self.spec.id, discovered)
-                                    }
-                                }
-                                Err(error) => {
-                                    tracing::debug!(
-                                        target: "zeron_harness::acp",
-                                        %error,
-                                        "governed OpenRouter free-model discovery unavailable; retaining the durable free-model router"
-                                    );
-                                    if self.spec.id == HarnessId::OpenRouter
-                                        && provider == HarnessId::Omp
-                                    {
-                                        crate::governed_catalog::openrouter_via_omp_catalog(
-                                            Vec::new(),
-                                        )
-                                    } else {
-                                        governed_catalog(self.spec.id, Vec::new())
-                                    }
-                                }
-                            };
-                            Ok(models)
-                        },
-                    )
-                    .await
-                    .map(|catalog| catalog.models)
-                    .unwrap_or_else(|_| {
-                        if self.spec.id == HarnessId::OpenRouter
-                            && provider == HarnessId::Omp
-                        {
-                            crate::governed_catalog::openrouter_via_omp_catalog(Vec::new())
-                        } else {
-                            governed_catalog(self.spec.id, Vec::new())
-                        }
-                    })
-            };
+            let models = self.governed_catalog_models(provider).await;
             let provider = crate::runtime_policy::broker_provider_name(provider)
                 .ok_or_else(|| HarnessError::Protocol("unsupported governed provider".into()))?;
             let provider_readiness =
@@ -3591,6 +3612,10 @@ impl Harness for AcpHarness {
         &self,
         cwd: &std::path::Path,
     ) -> Result<Option<Vec<zeron_proto::invocation::Skill>>, HarnessError> {
+        if self.governed_provider.is_some() {
+            self.resolve_launch()?;
+            return crate::skills::discover(self.id(), cwd).await.map(Some);
+        }
         let (mut skills, commands) = tokio::try_join!(
             crate::skills::discover(self.id(), cwd),
             self.workspace_commands
@@ -3628,6 +3653,10 @@ impl Harness for AcpHarness {
     }
 
     async fn commands_for(&self, cwd: &std::path::Path) -> Result<Vec<SlashCommand>, HarnessError> {
+        if self.governed_provider.is_some() {
+            // As in `commands`: discovery must not launch an ungranted broker.
+            return self.commands().await;
+        }
         let discovered = self
             .workspace_commands
             .get(cwd, self.discover_commands(Some(cwd)))
@@ -9403,6 +9432,102 @@ mod tests {
             .launch_command()
             .expect_err("governed providers must use the named broker contract");
         assert!(matches!(error, HarnessError::NotInstalled(_)));
+    }
+
+    /// A fake broker that appends its argv to `calls` and refuses anything but
+    /// readiness, which reports `quota_exhausted` for the probed model.
+    #[cfg(unix)]
+    fn call_logging_broker(dir: &std::path::Path, calls: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let broker = dir.join(crate::runtime_policy::PROVIDER_BROKER_NAME);
+        std::fs::write(
+            &broker,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$1\" = \"--version\" ]; then\n\
+                   echo 'company-os-provider-broker 0.0.0-test'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = \"--readiness\" ]; then\n\
+                   printf '%s\\n' \"{{\\\"schema\\\":\\\"hsm.company_os.provider_readiness.v1\\\",\\\"harness\\\":\\\"$2\\\",\\\"model\\\":\\\"$4\\\",\\\"status\\\":\\\"quota_exhausted\\\",\\\"message\\\":\\\"usage is exhausted\\\"}}\"\n\
+                   exit 0\n\
+                 fi\n\
+                 echo 'command refused' >&2\n\
+                 exit 97\n",
+                calls.display()
+            ),
+        )
+        .expect("write fake broker");
+        std::fs::set_permissions(&broker, std::fs::Permissions::from_mode(0o755))
+            .expect("make fake broker executable");
+        broker
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn governed_turn_probes_only_the_selected_model_before_admission() {
+        let temp = tempfile::tempdir().expect("temporary broker directory");
+        let calls = temp.path().join("calls");
+        let broker = call_logging_broker(temp.path(), &calls);
+        let harness = AcpHarness::governed(HarnessId::ClaudeCode)
+            .expect("Claude has a governed lane")
+            .with_executable(&broker);
+        let model = harness
+            .governed_catalog_models(HarnessId::ClaudeCode)
+            .await
+            .first()
+            .map(|model| model.id.clone())
+            .expect("the governed Claude catalog is not empty");
+
+        let error = match harness
+            .spawn_run_agent(Some("/tmp"), Some(&model), None, false)
+            .await
+        {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("quota exhaustion must refuse before admission"),
+        };
+        assert!(error.contains("usage is exhausted"), "{error}");
+        let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+        let readiness = calls
+            .lines()
+            .filter(|line| line.starts_with("--readiness"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            readiness,
+            vec![format!("--readiness claude-code --model {model}")],
+            "a turn waits on every broker call before it starts; calls: {calls}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn governed_discovery_never_launches_the_ungranted_broker() {
+        let temp = tempfile::tempdir().expect("temporary broker directory");
+        let calls = temp.path().join("calls");
+        let broker = call_logging_broker(temp.path(), &calls);
+        let harness = AcpHarness::governed(HarnessId::ClaudeCode)
+            .expect("Claude has a governed lane")
+            .with_executable(&broker);
+        let cwd = temp.path().canonicalize().expect("workspace path");
+
+        let catalog = harness.model_catalog(true).await.expect("governed catalog");
+        assert!(!catalog.models.is_empty());
+        assert!(
+            harness
+                .commands_for(&cwd)
+                .await
+                .expect("commands")
+                .is_empty()
+        );
+        harness.skills(&cwd).await.expect("skills");
+
+        let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            !calls.lines().any(|line| line.starts_with("--provider")),
+            "an ungranted provider launch is always refused; calls: {calls}"
+        );
     }
 
     #[tokio::test]
