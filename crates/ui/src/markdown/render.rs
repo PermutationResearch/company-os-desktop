@@ -3048,9 +3048,17 @@ fn render_code_block(
     }) && let Some(render_html) = opts.media.as_ref().and_then(|media| media.html.as_ref())
         && let Some(body) = render_html(format!("{}-html-{ix}", opts.row_key).into())
     {
-        let actions = code_copy_button(code, ix, opts, theme)
-            .into_iter()
-            .collect();
+        // HTML and SVG surfaces draw their own header row (language, Source,
+        // Copy), so the frame around them has none; OpenUI keeps this one.
+        let openui = language.is_some_and(|l| l.eq_ignore_ascii_case("openui"));
+        let (language, actions) = if openui {
+            let actions = code_copy_button(code, ix, opts, theme)
+                .into_iter()
+                .collect();
+            (language, actions)
+        } else {
+            (None, Vec::new())
+        };
         return code_block_frame(
             format!("{}-html-frame-{ix}", opts.row_key).into(),
             language,

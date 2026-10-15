@@ -125,6 +125,12 @@ pub(crate) struct InlineVisualization {
     /// The fence is still streaming into a scriptless draft host (see
     /// [`crate::html_visualization::draft_document`]).
     pub draft: bool,
+    /// The fence is still growing in a streaming reply (any kind): its
+    /// header hides Source until the block is complete.
+    pub streaming: bool,
+    /// Fade the host page in on its first load (a visual appearing in a
+    /// streaming reply). Cleared once that load is issued.
+    pub fade_in: bool,
     document: String,
     data_dir: Option<PathBuf>,
     pub expanded: bool,
@@ -248,6 +254,8 @@ impl BrowserSurface {
             compiled_host: false,
             is_svg: false,
             draft: false,
+            streaming: false,
+            fade_in: false,
             document,
             data_dir,
             expanded: false,
@@ -331,7 +339,12 @@ impl BrowserSurface {
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if self.native.is_none() {
-            let document = self.inline_visualization.as_ref().unwrap().document.clone();
+            let inline = self.inline_visualization.as_mut().unwrap();
+            let document = if std::mem::take(&mut inline.fade_in) {
+                crate::html_visualization::with_enter(&inline.document)
+            } else {
+                inline.document.clone()
+            };
             let presentation = self.native_presentation();
             match native::NativePage::new(window, &self.context.data, self.native_tx.clone())
                 .and_then(|mut native| {

@@ -5,6 +5,11 @@ use gpui::{
     prelude::*, px,
 };
 
+/// Height of an inline visual's single header row (a code block's header).
+const INLINE_TOOLBAR: f32 = 28.0;
+/// Tallest an inline visual grows before its page scrolls inside the frame.
+const INLINE_MAX_CONTENT: f32 = 520.0;
+
 fn button(
     id: &'static str,
     label: &'static str,
@@ -642,11 +647,10 @@ impl Render for BrowserSurface {
         // Collapsed previews size to the content height the host page
         // reports (capped so a tall page scrolls inside the card); full view
         // fills the transcript overlay that hosts the surface.
-        const INLINE_TOOLBAR: f32 = 34.0;
         let body_height = self.inline_visualization.as_ref().and_then(|inline| {
             (!inline.expanded).then(|| {
                 let content = self.inline_content_height().unwrap_or(320.0);
-                INLINE_TOOLBAR + content.clamp(120.0, 520.0)
+                INLINE_TOOLBAR + content.clamp(120.0, INLINE_MAX_CONTENT)
             })
         });
         let backing = if self.inline_visualization.is_some() {
@@ -823,7 +827,20 @@ impl Render for BrowserSurface {
                             && u.host_str()
                                 .is_some_and(|host| host.ends_with(".localhost")))
                 });
+        // One quiet header row, like a code block's: the fence language on
+        // the left, Source and Copy on the right. Full view appears only
+        // when the page is taller than the inline cap; Save lives there.
+        let content_overflows = self
+            .inline_content_height()
+            .is_some_and(|content| content > INLINE_MAX_CONTENT);
         let inline_toolbar = self.inline_visualization.as_ref().map(|inline| {
+            let language = if inline.compiled_host {
+                "openui"
+            } else if inline.is_svg {
+                "svg"
+            } else {
+                "t3-html"
+            };
             let source_label = if inline.show_source {
                 "Preview"
             } else {
@@ -838,89 +855,118 @@ impl Render for BrowserSurface {
                 "Saving…"
             } else if inline.saved.is_some() {
                 "Reveal saved file"
-            } else if inline.is_svg {
-                "Save preview"
             } else {
-                "Save HTML"
+                "Save"
             };
+            let source_text = inline.source.clone();
             div()
-                .h(px(34.0))
+                .h(px(INLINE_TOOLBAR))
                 .flex_none()
-                .px(px(9.0))
+                .pl(px(12.0))
+                .pr(px(5.0))
                 .border_b_1()
                 .border_color(theme.border)
                 .bg(crate::theme::ink(0.02))
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .justify_between()
                 .child(
                     div()
-                        .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .text_size(px(10.5))
-                        .text_color(theme.text_faint)
-                        .child(if inline.draft {
-                            // Scripts stay off until the fence completes.
-                            "Streaming preview"
-                        } else if inline.compiled_host {
-                            "Agent visual"
-                        } else if inline.is_svg {
-                            "Sandboxed SVG"
-                        } else {
-                            "Sandboxed HTML"
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child(
+                            icons::icon(icons::FILE_IMAGE)
+                                .size(px(12.0))
+                                .text_color(theme.text_muted),
+                        )
+                        .child(language)
+                        // Scripts stay off until the fence completes.
+                        .when(inline.draft, |el| {
+                            el.child(div().text_color(theme.text_faint).child("streaming"))
                         }),
                 )
-                .child(inline_button(
-                    "visualization-source",
-                    source_label,
-                    &theme,
-                    cx.listener(|this, _, _, cx| {
-                        if let Some(inline) = &mut this.inline_visualization {
-                            inline.show_source = !inline.show_source;
-                            #[cfg(any(target_os = "macos", target_os = "linux"))]
-                            {
-                                let presentation = this.native_presentation();
-                                if let Some(native) = &mut this.native {
-                                    native.present(presentation);
-                                }
-                            }
-                            cx.notify();
-                        }
-                    }),
-                ))
-                .when(!inline.compiled_host, |el| {
-                    el.child(inline_button(
-                        "visualization-expand",
-                        expand_label,
-                        &theme,
-                        cx.listener(|this, _, _, cx| {
-                            let expanded = this
-                                .inline_visualization
-                                .as_ref()
-                                .is_some_and(|inline| inline.expanded);
-                            this.set_inline_expanded(!expanded, cx);
-                        }),
-                    ))
-                })
-                .when(!inline.compiled_host, |el| {
-                    el.child(inline_button(
-                        "visualization-save",
-                        save_label,
-                        &theme,
-                        cx.listener(|this, _, _, cx| {
-                            let saved = this
-                                .inline_visualization
-                                .as_ref()
-                                .and_then(|inline| inline.saved.clone())
-                                .filter(|path| path.is_file());
-                            match saved {
-                                Some(path) => cx.reveal_path(&path),
-                                None => this.save_inline_visualization(cx),
-                            }
-                        }),
-                    ))
-                })
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        // Like t3code's diagram toggle: no Source view of a
+                        // block that is still being written.
+                        .when(!inline.streaming, |el| {
+                            el.child(inline_button(
+                                "visualization-source",
+                                icons::FILE_CODE,
+                                source_label,
+                                &theme,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(inline) = &mut this.inline_visualization {
+                                        inline.show_source = !inline.show_source;
+                                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                                        {
+                                            let presentation = this.native_presentation();
+                                            if let Some(native) = &mut this.native {
+                                                native.present(presentation);
+                                            }
+                                        }
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                        })
+                        .when(
+                            !inline.compiled_host && (content_overflows || inline.expanded),
+                            |el| {
+                                el.child(inline_button(
+                                    "visualization-expand",
+                                    icons::WINDOW_MAXIMIZE,
+                                    expand_label,
+                                    &theme,
+                                    cx.listener(|this, _, _, cx| {
+                                        let expanded = this
+                                            .inline_visualization
+                                            .as_ref()
+                                            .is_some_and(|inline| inline.expanded);
+                                        this.set_inline_expanded(!expanded, cx);
+                                    }),
+                                ))
+                            },
+                        )
+                        .when(!inline.compiled_host && inline.expanded, |el| {
+                            el.child(inline_button(
+                                "visualization-save",
+                                icons::DOCUMENT,
+                                save_label,
+                                &theme,
+                                cx.listener(|this, _, _, cx| {
+                                    let saved = this
+                                        .inline_visualization
+                                        .as_ref()
+                                        .and_then(|inline| inline.saved.clone())
+                                        .filter(|path| path.is_file());
+                                    match saved {
+                                        Some(path) => cx.reveal_path(&path),
+                                        None => this.save_inline_visualization(cx),
+                                    }
+                                }),
+                            ))
+                        })
+                        .child(inline_button(
+                            "visualization-copy",
+                            icons::COPY,
+                            "Copy",
+                            &theme,
+                            move |_, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    source_text.clone(),
+                                ));
+                            },
+                        )),
+                )
         });
         let source_body = self.inline_visualization.as_ref().and_then(|inline| {
             inline.show_source.then(|| {
@@ -991,6 +1037,7 @@ impl Render for BrowserSurface {
 
 fn inline_button(
     id: &'static str,
+    icon: &'static str,
     label: &'static str,
     theme: &Theme,
     click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
@@ -998,9 +1045,12 @@ fn inline_button(
     use gpui::prelude::*;
     gpui::div()
         .id(id)
-        .px(gpui::px(7.0))
-        .py(gpui::px(3.0))
+        .h(gpui::px(22.0))
+        .px(gpui::px(6.0))
         .rounded(gpui::px(5.0))
+        .flex()
+        .items_center()
+        .gap(gpui::px(4.0))
         .cursor_pointer()
         .text_size(gpui::px(10.5))
         .text_color(theme.text_muted)
@@ -1009,5 +1059,10 @@ fn inline_button(
             window.prevent_default()
         })
         .on_click(click)
+        .child(
+            icons::icon(icon)
+                .size(gpui::px(12.0))
+                .text_color(theme.text_muted),
+        )
         .child(label)
 }

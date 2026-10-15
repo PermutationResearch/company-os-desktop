@@ -2540,8 +2540,32 @@ fn compact_work_title(
 
 struct HighlightEntry {
     key: DocumentHighlightKey,
+    source_len: usize,
     document: Option<Weak<zeron_syntax::HighlightedDocument>>,
+    /// A tokenize for `key` is still running.
+    pending: bool,
+    /// The previous revision's colours, shown while `key` tokenizes.
+    fallback: Option<HighlightFallback>,
     _task: Option<Task<()>>,
+}
+
+/// Colours of an earlier revision of a block, reusable while the block only
+/// grows: an appended stream keeps every finished line's spans valid.
+#[derive(Clone)]
+struct HighlightFallback {
+    source_len: usize,
+    key: DocumentHighlightKey,
+    document: Arc<zeron_syntax::HighlightedDocument>,
+}
+
+impl HighlightFallback {
+    /// The earlier colours when `code` extends the source they were made for.
+    /// Spans are byte ranges, so any other edit would mis-colour (or overrun)
+    /// a line; those wait for the fresh tokenize instead.
+    fn reuse_for(&self, lang: Lang, code: &str) -> Option<Arc<zeron_syntax::HighlightedDocument>> {
+        let prefix = code.get(..self.source_len)?;
+        (DocumentHighlightKey::new(lang, prefix) == self.key).then(|| self.document.clone())
+    }
 }
 
 /// Cache of tokenized code blocks keyed by `(row id, block ix)`. Tokenization
@@ -2565,12 +2589,23 @@ impl HighlightStore {
     ) -> Option<Arc<zeron_syntax::HighlightedDocument>> {
         let slot_key = (row_id.clone(), block_ix);
         let document_key = DocumentHighlightKey::new(lang, code);
-        if let Some(entry) = self.entries.get(&slot_key)
-            && entry.key == document_key
-        {
-            let document = entry.document.as_ref()?;
-            if let Some(document) = document.upgrade() {
-                return Some(document);
+        let previous = self.entries.get(&slot_key);
+        if let Some(entry) = previous {
+            let fallback = || entry.fallback.as_ref()?.reuse_for(lang, code);
+            if entry.key == document_key {
+                if entry.pending {
+                    return fallback();
+                }
+                let document = entry.document.as_ref()?;
+                if let Some(document) = document.upgrade() {
+                    return Some(document);
+                }
+            } else if entry.pending {
+                // A streaming block changes faster than it tokenizes. Let the
+                // running pass land (its notify re-requests the latest text)
+                // instead of cancelling it on every chunk, which left the
+                // whole block uncoloured until the stream stopped.
+                return fallback();
             }
         }
         if let Some(document) = self.cache.get(&document_key) {
@@ -2578,12 +2613,31 @@ impl HighlightStore {
                 slot_key,
                 HighlightEntry {
                     key: document_key,
+                    source_len: code.len(),
                     document: Some(Arc::downgrade(&document)),
+                    pending: false,
+                    fallback: None,
                     _task: None,
                 },
             );
             return Some(document);
         }
+        // Keep the last landed colours on screen while this revision runs.
+        let fallback =
+            previous.and_then(
+                |entry| match entry.document.as_ref().and_then(Weak::upgrade) {
+                    Some(document) => Some(HighlightFallback {
+                        source_len: entry.source_len,
+                        key: entry.key,
+                        document,
+                    }),
+                    None => entry.fallback.clone(),
+                },
+            );
+        let shown = fallback
+            .as_ref()
+            .and_then(|fallback| fallback.reuse_for(lang, code));
+        let code_len = code.len();
         let code = code.to_string();
         let source_bytes = code.len();
         let task = cx.spawn(async move |this, cx| {
@@ -2638,6 +2692,8 @@ impl HighlightStore {
                     if let Some(entry) = transcript.highlights.entries.get_mut(&slot_key)
                         && entry.key == document_key
                     {
+                        entry.pending = false;
+                        entry.fallback = None;
                         tracing::debug!(
                             language = ?lang,
                             source_bytes,
@@ -2656,11 +2712,14 @@ impl HighlightStore {
             (row_id, block_ix),
             HighlightEntry {
                 key: document_key,
+                source_len: code_len,
                 document: None,
+                pending: true,
+                fallback,
                 _task: Some(task),
             },
         );
-        None
+        shown
     }
 }
 
@@ -6744,6 +6803,7 @@ impl Transcript {
                 surface.update(cx, |surface, cx| {
                     if let Some(inline) = &mut surface.inline_visualization {
                         inline.is_svg = kind == render::HtmlFenceKind::Svg;
+                        inline.streaming = is_streaming;
                     }
                     surface.set_vertical_occlusion(top_occlusion, bottom_occlusion, cx);
                     surface.update_inline_content(source.clone(), document.clone(), cx);
@@ -6760,6 +6820,10 @@ impl Transcript {
                     if let Some(inline) = &mut surface.inline_visualization {
                         inline.is_svg = kind == render::HtmlFenceKind::Svg;
                         inline.draft = draft;
+                        inline.streaming = is_streaming;
+                        // A visual appearing mid-reply fades in; one restored
+                        // from history (scrolled into view) appears at once.
+                        inline.fade_in = is_streaming;
                     }
                     surface.set_vertical_occlusion(top_occlusion, bottom_occlusion, cx);
                     surface
@@ -10698,6 +10762,39 @@ impl Render for Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn earlier_colours_carry_over_only_while_a_block_grows() {
+        let earlier = "fn main() {\n    let x";
+        let fallback = HighlightFallback {
+            source_len: earlier.len(),
+            key: DocumentHighlightKey::new(Lang::Rust, earlier),
+            document: Arc::new(zeron_syntax::HighlightedDocument {
+                language: Lang::Rust,
+                lines: vec![Vec::new(), Vec::new()],
+            }),
+        };
+        assert!(
+            fallback
+                .reuse_for(Lang::Rust, "fn main() {\n    let x = 1;\n}")
+                .is_some(),
+            "an appended chunk should keep the finished lines coloured"
+        );
+        assert!(
+            fallback.reuse_for(Lang::Rust, earlier).is_some(),
+            "the same text is its own prefix"
+        );
+        assert!(
+            fallback
+                .reuse_for(Lang::Rust, "fn mian() {\n    let x = 1;")
+                .is_none(),
+            "an edited prefix would put spans on the wrong bytes"
+        );
+        assert!(
+            fallback.reuse_for(Lang::Rust, "fn main").is_none(),
+            "shorter text could not hold the earlier spans"
+        );
+    }
 
     #[test]
     fn jump_button_stays_available_when_scrolling_down_until_near_bottom() {

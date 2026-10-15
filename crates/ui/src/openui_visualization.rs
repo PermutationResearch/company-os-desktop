@@ -54,7 +54,7 @@ pub(crate) fn document(source: &str, palette: &Palette) -> Result<String, String
 html, body {{ margin: 0; width: 100%; min-height: 100%; overflow: auto; background: {background}; color: {foreground}; color-scheme: {scheme}; }}
 iframe {{ display: block; width: 100%; height: 320px; border: 0; background: transparent; }}
 </style></head><body>
-<iframe id="visualization" sandbox="allow-scripts" referrerpolicy="no-referrer" title="Interactive visualization"></iframe>
+<iframe id="visualization" sandbox="allow-scripts" referrerpolicy="no-referrer" aria-label="Interactive visualization"></iframe>
 <script>
 const frame = document.getElementById('visualization');
 frame.srcdoc = {child_json};

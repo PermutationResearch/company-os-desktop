@@ -19,6 +19,15 @@ const CHILD_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-s
 /// unfinished `<script>` or handler, and the sandbox drops `allow-scripts` too.
 const DRAFT_CHILD_CSP: &str = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; media-src data: blob:; worker-src 'none'";
 
+/// A visual's host page fades in on its first appearance in a streaming reply
+/// (`body.zeron-enter`); later updates reuse the page and never replay it.
+const ENTER_CSS: &str = "@keyframes zeron-enter { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } } body.zeron-enter { animation: zeron-enter 180ms ease-out; } @media (prefers-reduced-motion: reduce) { body.zeron-enter { animation: none; } }";
+
+/// `document` with its host body marked to fade in (see [`ENTER_CSS`]).
+pub(crate) fn with_enter(document: &str) -> String {
+    document.replacen("<body>", "<body class=\"zeron-enter\">", 1)
+}
+
 /// Prefix of the host document's title that carries the measured content
 /// height to the native surface. Only the app-owned host page can set it; the
 /// opaque-origin child cannot reach its parent's document.
@@ -83,7 +92,7 @@ impl Palette {
     fn css(&self) -> String {
         let scheme = if self.dark { "dark" } else { "light" };
         format!(
-            ":root{{--zeron-bg:{};--zeron-surface:{};--zeron-text:{};--zeron-muted:{};--zeron-border:{};--zeron-accent:{};color-scheme:{scheme}}}html,body{{background:var(--zeron-bg);color:var(--zeron-text)}}",
+            ":root{{--zeron-bg:{};--zeron-surface:{};--zeron-text:{};--zeron-muted:{};--zeron-border:{};--zeron-accent:{};color-scheme:{scheme}}}html,body{{background:var(--zeron-bg);color:var(--zeron-text);font:14px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif}}",
             self.bg, self.surface, self.text, self.muted, self.border, self.accent,
         )
     }
@@ -120,8 +129,9 @@ pub(crate) fn document(source: &str, palette: &Palette) -> Result<String, String
 <style>
 html, body {{ margin: 0; width: 100%; min-height: 100%; overflow: auto; background: {background}; color: {foreground}; color-scheme: {scheme}; }}
 iframe {{ display: block; width: 100%; height: 320px; border: 0; background: transparent; }}
+{ENTER_CSS}
 </style></head><body>
-<iframe id="visualization" sandbox="allow-scripts" referrerpolicy="no-referrer" title="Interactive visualization"></iframe>
+<iframe id="visualization" sandbox="allow-scripts" referrerpolicy="no-referrer" aria-label="Interactive visualization"></iframe>
 <script>
 const frame = document.getElementById('visualization');
 frame.srcdoc = {child_json};
@@ -166,10 +176,11 @@ pub(crate) fn draft_document(source: &str, theme: &crate::theme::Theme) -> Resul
 html, body {{ margin: 0; width: 100%; background: {background}; color: {foreground}; color-scheme: {scheme}; overflow: hidden; }}
 #stage {{ position: relative; width: 100%; height: 120px; }}
 iframe {{ position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: transparent; visibility: hidden; }}
+{ENTER_CSS}
 </style></head><body>
 <div id="stage">
-<iframe id="a" sandbox="allow-same-origin" referrerpolicy="no-referrer" title="Visualization preview"></iframe>
-<iframe id="b" sandbox="allow-same-origin" referrerpolicy="no-referrer" title="Visualization preview"></iframe>
+<iframe id="a" sandbox="allow-same-origin" referrerpolicy="no-referrer" aria-label="Visualization preview"></iframe>
+<iframe id="b" sandbox="allow-same-origin" referrerpolicy="no-referrer" aria-label="Visualization preview"></iframe>
 </div>
 <script>
 (() => {{
@@ -471,6 +482,35 @@ mod tests {
         let host = document("</script><script>alert(1)</script>", &palette()).unwrap();
         let script_start = host.find("<script>").unwrap();
         assert_eq!(host[script_start..].matches("</script>").count(), 1);
+    }
+
+    #[test]
+    fn unstyled_visual_text_uses_the_system_font() {
+        for child in [
+            draft_child("<div>Live preview</div>", &palette()),
+            with_child_policy("<div>Live preview</div>", &palette()),
+        ] {
+            let font = child.find("-apple-system").expect("system font default");
+            assert!(
+                font < child.find("<div>").unwrap(),
+                "the default precedes authored markup so authored styles win"
+            );
+        }
+    }
+
+    #[test]
+    fn a_visual_fades_in_only_when_marked() {
+        let theme = crate::theme::Theme::dark();
+        for host in [
+            document("<p>x</p>", &palette()).unwrap(),
+            draft_document("<p>x</p>", &theme).unwrap(),
+        ] {
+            assert!(host.contains("body.zeron-enter"), "rule present");
+            assert!(!host.contains("<body class="), "unmarked by default");
+            let entering = with_enter(&host);
+            assert_eq!(entering.matches("<body class=\"zeron-enter\">").count(), 1);
+            assert!(entering.contains("prefers-reduced-motion"));
+        }
     }
 
     #[test]
