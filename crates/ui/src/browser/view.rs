@@ -699,8 +699,17 @@ impl Render for BrowserSurface {
                             let right =
                                 (window.viewport_size().width - right_occlusion).max(mask.left());
                             mask.size.width = mask.size.width.min(right - mask.left());
-                            let top = mask.top() + top_occlusion;
-                            let bottom = (mask.bottom() - bottom_occlusion).max(top);
+                            // Like the right edge, the titlebar and composer
+                            // bands are measured from the window, not from
+                            // this surface's own clip: offsetting the clip cut
+                            // every inline visual's top and bottom by a band.
+                            let (top, bottom) = super::model::chrome_clipped_span(
+                                (f32::from(mask.top()), f32::from(mask.bottom())),
+                                f32::from(window.viewport_size().height),
+                                f32::from(top_occlusion),
+                                f32::from(bottom_occlusion),
+                            );
+                            let (top, bottom) = (px(top), px(bottom));
                             mask.origin.y = top;
                             mask.size.height = bottom - top;
                             let dragging = cx.has_active_drag();
@@ -851,7 +860,10 @@ impl Render for BrowserSurface {
                         .truncate()
                         .text_size(px(10.5))
                         .text_color(theme.text_faint)
-                        .child(if inline.compiled_host {
+                        .child(if inline.draft {
+                            // Scripts stay off until the fence completes.
+                            "Streaming preview"
+                        } else if inline.compiled_host {
                             "Agent visual"
                         } else if inline.is_svg {
                             "Sandboxed SVG"

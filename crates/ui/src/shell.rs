@@ -17018,6 +17018,10 @@ mod exit_regressions {
 /// Native browser regression fixture hooks are excluded from shipped builds.
 #[cfg(feature = "browser-fixture")]
 impl Shell {
+    /// Show one chat's transcript, as opening it from the sidebar does.
+    pub fn fixture_open_chat(&mut self, chat_id: String, cx: &mut Context<Self>) {
+        self.open_chat(chat_id, cx);
+    }
     pub fn fixture_focus_mounted(&self, window: &Window, cx: &App) -> bool {
         self.shortcut_focus.contains_focused(window, cx)
     }

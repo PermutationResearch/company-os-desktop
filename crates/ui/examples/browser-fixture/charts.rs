@@ -83,6 +83,9 @@ pub(super) async fn exercise(
     output: &std::path::Path,
     cx: &mut AsyncApp,
 ) -> anyhow::Result<()> {
+    window.update(cx, |shell, _, cx| {
+        shell.fixture_open_chat("browser-fixture".into(), cx)
+    })?;
     state.update(cx, |s, cx| {
         let entries = serde_json::from_value(serde_json::json!([
             {"id":"chart-user","role":"user","parts":[{"id":"text","kind":"text","text":"How did the warm build compare, and what do the model numbers say?"}],"createdAt":1788900000000_i64,"deviceId":"local"},
@@ -115,7 +118,30 @@ pub(super) async fn exercise(
     pause(cx, 1500).await;
     scroll(window, -20_000.0, cx).await?;
     capture(output, "charts-streaming")?;
+    // A reply still writing a t3-html fence paints its markup so far in a
+    // scriptless draft, then grows without reloading.
+    for (step, html) in [STREAMING_HTML_EARLY, STREAMING_HTML_LATER]
+        .into_iter()
+        .enumerate()
+    {
+        state.update(cx, |s, cx| {
+            let entries = serde_json::from_value(serde_json::json!([
+                {"id":"html-user","role":"user","parts":[{"id":"text","kind":"text","text":"Explain the SVG preview."}],"createdAt":1788900004000_i64,"deviceId":"local"},
+                {"id":"html-reply","role":"assistant","parts":[{"id":"text","kind":"text","text":html}],"createdAt":1788900005000_i64,"deviceId":"local","status":"streaming"}
+            ]))
+            .unwrap();
+            s.receive_transcript_frame(zeron_doc::TranscriptFrame::Reset { reset: entries }, cx)
+                .unwrap();
+        });
+        pause(cx, 1500).await;
+        scroll(window, -20_000.0, cx).await?;
+        capture(output, &format!("charts-streaming-html-{step}"))?;
+    }
     Ok(())
 }
+
+const STREAMING_HTML_EARLY: &str = "Here is the explainer.\n\n```t3-html\n<h2 style=\"font:600 18px system-ui;margin:16px\">The SVG preview only grows when a top-level element closes</h2>\n<p style=\"font:14px system-ui;margin:0 16px;color:var(--zeron-muted)\">Streaming an SVG does not stream a picture.</p>\n<div style=\"margin:16px;border:1px solid var(--zeron-border);border-radius:12px;padding:16px;height:120px\">Streamed source";
+
+const STREAMING_HTML_LATER: &str = "Here is the explainer.\n\n```t3-html\n<h2 style=\"font:600 18px system-ui;margin:16px\">The SVG preview only grows when a top-level element closes</h2>\n<p style=\"font:14px system-ui;margin:0 16px;color:var(--zeron-muted)\">Streaming an SVG does not stream a picture.</p>\n<div style=\"margin:16px;border:1px solid var(--zeron-border);border-radius:12px;padding:16px;height:120px\">Streamed source</div>\n<div style=\"margin:16px;border:1px solid var(--zeron-border);border-radius:12px;padding:16px;height:120px;background:var(--zeron-surface)\">Live preview<script>document.body.dataset.ran='yes'</script>";
 
 const STREAMING_REPLY: &str = "A Codex turn runs about twice as long as a Claude turn.\n\n```chart\n{\"type\":\"bar\",\"title\":\"A Codex turn runs about twice as long\",\"categories\":[\"Codex\",\"Claude\"],\"series\":[{\"name\":\"p50\",\"values\":[48";

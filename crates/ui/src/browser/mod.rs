@@ -122,6 +122,9 @@ pub(crate) struct InlineVisualization {
     pub host_height: Option<f32>,
     pub compiled_host: bool,
     pub is_svg: bool,
+    /// The fence is still streaming into a scriptless draft host (see
+    /// [`crate::html_visualization::draft_document`]).
+    pub draft: bool,
     document: String,
     data_dir: Option<PathBuf>,
     pub expanded: bool,
@@ -244,6 +247,7 @@ impl BrowserSurface {
             host_height: None,
             compiled_host: false,
             is_svg: false,
+            draft: false,
             document,
             data_dir,
             expanded: false,
@@ -268,6 +272,7 @@ impl BrowserSurface {
             return;
         }
         inline.source = source;
+        inline.draft = false;
         let document_changed = inline.document != document;
         inline.document = document.clone();
         inline.saved = None;
@@ -352,6 +357,26 @@ impl BrowserSurface {
                 Some("Interactive visualizations are unavailable on this platform.".into());
             cx.notify();
         }
+    }
+
+    /// Stream a still-growing fence into its draft host without reloading the
+    /// page. `script` comes from [`crate::html_visualization::draft_update`]:
+    /// host-owned code carrying the markup as an inert string.
+    pub(crate) fn push_inline_draft(
+        &mut self,
+        source: String,
+        script: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(inline) = &mut self.inline_visualization else {
+            return;
+        };
+        if !inline.draft || inline.source == source {
+            return;
+        }
+        inline.source = source;
+        self.evaluate_js(script);
+        cx.notify();
     }
 
     /// Execute host-owned bridge code, never model-authored JavaScript.

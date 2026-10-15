@@ -616,7 +616,9 @@ fn as_object<T>(value: &T) -> &AnyObject {
 
 /// Set the clip mask's stops so its top and bottom fade over the given
 /// fractions of its height. `top_is_high_y` follows the region math in
-/// [`Host::sync`]: an unflipped parent puts the visible top at unit y = 1.
+/// [`Host::sync`]: an unflipped parent puts the visible top at unit y = 1
+/// (verified on screen with the chart fixture: a titlebar cut fades at the
+/// top edge, a composer cut at the bottom).
 unsafe fn set_mask_fade(mask: &AnyObject, (top, bottom): (f64, f64), top_is_high_y: bool) {
     let stops = [0.0, top, 1.0 - bottom, 1.0];
     let numbers: Vec<Retained<AnyObject>> = stops

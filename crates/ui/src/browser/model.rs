@@ -190,9 +190,47 @@ pub fn edge_fade_fractions(bounds: (f32, f32), visible: (f32, f32), fade: f32) -
     )
 }
 
+/// The vertical span `(top, bottom)` a native surface may show: its own clip
+/// `clip`, further limited by the window chrome — `top_band` below the
+/// window's top edge and `bottom_band` above its bottom edge (`window_height`).
+/// The bands are window-relative: a visual in mid-transcript keeps its whole
+/// clip, and only the part actually under the titlebar or composer is cut.
+pub fn chrome_clipped_span(
+    clip: (f32, f32),
+    window_height: f32,
+    top_band: f32,
+    bottom_band: f32,
+) -> (f32, f32) {
+    let top = clip.0.max(top_band);
+    let bottom = clip.1.min(window_height - bottom_band).max(top);
+    (top, bottom)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chrome_bands_cut_only_what_they_cover() {
+        // A visual in mid-transcript, clear of both bands, keeps its clip.
+        assert_eq!(
+            chrome_clipped_span((300.0, 800.0), 1000.0, 52.0, 120.0),
+            (300.0, 800.0)
+        );
+        // Scrolled under the composer: cut at the composer, not before.
+        assert_eq!(
+            chrome_clipped_span((700.0, 950.0), 1000.0, 52.0, 120.0),
+            (700.0, 880.0)
+        );
+        // Scrolled under the titlebar: cut at the titlebar.
+        assert_eq!(
+            chrome_clipped_span((20.0, 400.0), 1000.0, 52.0, 120.0),
+            (52.0, 400.0)
+        );
+        // Entirely under the composer: an empty span, never inverted.
+        let (top, bottom) = chrome_clipped_span((900.0, 980.0), 1000.0, 52.0, 120.0);
+        assert!(top >= bottom - f32::EPSILON, "({top}, {bottom})");
+    }
+
     #[test]
     fn only_edges_the_clip_cut_fade() {
         // Fully visible: crisp on both edges.

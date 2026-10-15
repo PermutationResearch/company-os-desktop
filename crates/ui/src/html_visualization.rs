@@ -15,6 +15,10 @@ pub(crate) const MAX_DOCUMENT_BYTES: usize = 1536 * 1024;
 
 const CHILD_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; media-src data: blob:; worker-src 'none'";
 
+/// A streaming draft runs no script at all: half-written markup may hold an
+/// unfinished `<script>` or handler, and the sandbox drops `allow-scripts` too.
+const DRAFT_CHILD_CSP: &str = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; media-src data: blob:; worker-src 'none'";
+
 /// Prefix of the host document's title that carries the measured content
 /// height to the native surface. Only the app-owned host page can set it; the
 /// opaque-origin child cannot reach its parent's document.
@@ -138,6 +142,109 @@ window.addEventListener('message', event => {{
             Ok(document)
         }
     })
+}
+
+/// A `t3-html` fence that is still streaming, as a document that paints its
+/// markup as it arrives. The child is scriptless and same-origin, so the
+/// app-owned host can measure it; two frames double-buffer each update so the
+/// shown one never blanks. [`draft_update`] streams later sources in without a
+/// reload, and the settled fence loads [`document`] in its place.
+pub(crate) fn draft_document(source: &str, theme: &crate::theme::Theme) -> Result<String, String> {
+    let palette = Palette::from_theme(theme);
+    let child_json = script_string(&draft_child(source, &palette))?;
+    let background = &palette.bg;
+    let foreground = &palette.text;
+    let scheme = if palette.dark { "dark" } else { "light" };
+    Ok(format!(
+        r#"<!doctype html>
+<html><head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src about:; object-src 'none'; base-uri 'none'; form-action 'none'; media-src data: blob:; worker-src 'none'">
+<meta http-equiv="x-dns-prefetch-control" content="off">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+html, body {{ margin: 0; width: 100%; background: {background}; color: {foreground}; color-scheme: {scheme}; overflow: hidden; }}
+#stage {{ position: relative; width: 100%; height: 120px; }}
+iframe {{ position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: transparent; visibility: hidden; }}
+</style></head><body>
+<div id="stage">
+<iframe id="a" sandbox="allow-same-origin" referrerpolicy="no-referrer" title="Visualization preview"></iframe>
+<iframe id="b" sandbox="allow-same-origin" referrerpolicy="no-referrer" title="Visualization preview"></iframe>
+</div>
+<script>
+(() => {{
+  const stage = document.getElementById('stage');
+  const frames = [document.getElementById('a'), document.getElementById('b')];
+  let shown = -1, loading = false, pending = null, observer = null;
+  const measure = () => {{
+    const doc = shown >= 0 && frames[shown].contentDocument;
+    const body = doc && doc.body;
+    if (!body) return;
+    const style = doc.defaultView.getComputedStyle(body);
+    const value = body.getBoundingClientRect().height + parseFloat(style.marginTop || 0) + parseFloat(style.marginBottom || 0);
+    const height = Math.max(120, Math.min(4000, Math.ceil(value)));
+    stage.style.height = height + 'px';
+    document.title = '{HEIGHT_TITLE_PREFIX}' + height;
+  }};
+  const show = (index) => {{
+    frames[index].style.visibility = 'visible';
+    if (shown >= 0 && shown !== index) frames[shown].style.visibility = 'hidden';
+    shown = index;
+    if (observer) observer.disconnect();
+    const body = frames[index].contentDocument && frames[index].contentDocument.body;
+    if (body && typeof ResizeObserver !== 'undefined') {{
+      observer = new ResizeObserver(measure);
+      observer.observe(body);
+    }}
+    measure();
+  }};
+  const load = (html) => {{
+    loading = true;
+    const next = shown === 0 ? 1 : 0;
+    frames[next].onload = () => {{
+      loading = false;
+      show(next);
+      if (pending !== null) {{ const queued = pending; pending = null; load(queued); }}
+    }};
+    frames[next].srcdoc = html;
+  }};
+  // Only the newest draft matters: a draft that arrives mid-load replaces any
+  // queued one instead of stacking reloads.
+  window.zeronDraft = (html) => {{ if (loading) pending = html; else load(html); }};
+  load({child_json});
+}})();
+</script></body></html>"#
+    ))
+}
+
+/// The script that streams a newer draft into a [`draft_document`] host.
+pub(crate) fn draft_update(source: &str, theme: &crate::theme::Theme) -> Result<String, String> {
+    let child = draft_child(source, &Palette::from_theme(theme));
+    Ok(format!(
+        "window.zeronDraft && window.zeronDraft({});",
+        script_string(&child)?
+    ))
+}
+
+/// The scriptless child for a draft: the final document's theme and policy
+/// prefix, with a script-free CSP and no height reporter (the host measures).
+fn draft_child(source: &str, palette: &Palette) -> String {
+    let scheme = if palette.dark { "dark" } else { "light" };
+    let mut html = format!(
+        "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"{DRAFT_CHILD_CSP}\"><meta http-equiv=\"x-dns-prefetch-control\" content=\"off\"><meta name=\"color-scheme\" content=\"{scheme}\"><style>{}</style>",
+        palette.css()
+    );
+    html.push_str(source);
+    html
+}
+
+/// A JSON string literal that is also inert inside an HTML `<script>` block.
+fn script_string(value: &str) -> Result<String, String> {
+    Ok(serde_json::to_string(value)
+        .map_err(|_| "Could not prepare the HTML visualization".to_owned())?
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026"))
 }
 
 pub(crate) fn themed_document(
@@ -364,6 +471,44 @@ mod tests {
         let host = document("</script><script>alert(1)</script>", &palette()).unwrap();
         let script_start = host.find("<script>").unwrap();
         assert_eq!(host[script_start..].matches("</script>").count(), 1);
+    }
+
+    #[test]
+    fn a_streaming_draft_never_runs_authored_script() {
+        let theme = crate::theme::Theme::dark();
+        let partial = "<h2>Draft</h2><img src=x onerror=alert(1)><script>alert(2)";
+        let host = draft_document(partial, &theme).unwrap();
+        // Both buffers are scriptless; only the app-owned host script runs.
+        assert_eq!(
+            host.matches("sandbox=\"allow-same-origin\"").count(),
+            2,
+            "{host}"
+        );
+        assert!(!host.contains("allow-scripts"), "{host}");
+        assert!(
+            host.contains("script-src 'none'"),
+            "child policy is scriptless"
+        );
+        // Authored markup stays an inert string inside the host script.
+        let script_start = host.find("<script>").unwrap();
+        assert_eq!(host[script_start..].matches("</script>").count(), 1);
+        assert!(
+            !host.contains("<img src=x"),
+            "markup must be escaped: {host}"
+        );
+    }
+
+    #[test]
+    fn a_draft_update_carries_markup_only_as_a_string() {
+        let theme = crate::theme::Theme::dark();
+        let update = draft_update("</script><b>x</b>", &theme).unwrap();
+        assert!(
+            update.starts_with("window.zeronDraft && window.zeronDraft(\""),
+            "{update}"
+        );
+        assert!(update.ends_with("\");"), "{update}");
+        assert!(!update.contains('<'), "{update}");
+        assert!(update.contains("script-src 'none'"), "{update}");
     }
 
     #[test]

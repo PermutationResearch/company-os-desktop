@@ -3039,6 +3039,27 @@ fn render_code_block(
     theme: &Theme,
     highlight: CodeHighlight,
 ) -> AnyElement {
+    // A browser-backed fence that already has a surface draws in it, even
+    // while it grows (a `t3-html` draft streams in scriptless).
+    if language.is_some_and(|l| {
+        l.eq_ignore_ascii_case("t3-html")
+            || l.eq_ignore_ascii_case("svg")
+            || (l.eq_ignore_ascii_case("openui") && crate::openui_visualization::enabled())
+    }) && let Some(render_html) = opts.media.as_ref().and_then(|media| media.html.as_ref())
+        && let Some(body) = render_html(format!("{}-html-{ix}", opts.row_key).into())
+    {
+        let actions = code_copy_button(code, ix, opts, theme)
+            .into_iter()
+            .collect();
+        return code_block_frame(
+            format!("{}-html-frame-{ix}", opts.row_key).into(),
+            language,
+            actions,
+            body,
+            theme,
+        )
+        .into_any_element();
+    }
     if opts.growing_tail
         && let Some(status) = language.and_then(|language| pending_visual(language, code))
     {
@@ -3056,25 +3077,6 @@ fn render_code_block(
             .collect();
         return code_block_frame(
             format!("{}-pending-{ix}", opts.row_key).into(),
-            language,
-            actions,
-            body,
-            theme,
-        )
-        .into_any_element();
-    }
-    if language.is_some_and(|l| {
-        l.eq_ignore_ascii_case("t3-html")
-            || l.eq_ignore_ascii_case("svg")
-            || (l.eq_ignore_ascii_case("openui") && crate::openui_visualization::enabled())
-    }) && let Some(render_html) = opts.media.as_ref().and_then(|media| media.html.as_ref())
-        && let Some(body) = render_html(format!("{}-html-{ix}", opts.row_key).into())
-    {
-        let actions = code_copy_button(code, ix, opts, theme)
-            .into_iter()
-            .collect();
-        return code_block_frame(
-            format!("{}-html-frame-{ix}", opts.row_key).into(),
             language,
             actions,
             body,

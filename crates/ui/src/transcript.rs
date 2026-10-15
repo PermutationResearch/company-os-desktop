@@ -87,6 +87,9 @@ fn jump_visibility(was_shown: bool, distance: f32) -> bool {
 }
 /// Bound session-local viewport memory independently of total chat history.
 const MAX_SAVED_VIEWPORTS: usize = 256;
+/// How often a streaming `t3-html` draft repaints: often enough to read as
+/// live, rarely enough that each repaint finishes before the next.
+const HTML_DRAFT_PUSH_INTERVAL: Duration = Duration::from_millis(250);
 /// Bound locally-authored queue ids waiting to become transcript prompts.
 const MAX_PENDING_QUEUED_TURNS: usize = 256;
 /// Text-selection edge scrolling runs only during a drag. A 24 ms cadence is
@@ -3514,6 +3517,9 @@ pub struct Transcript {
     /// Host documents built per HTML fence, keyed like `html_surfaces`, so a
     /// repaint does not re-read workspace images or rebuild the wrapper.
     html_documents: HashMap<String, HtmlDocument>,
+    /// When each streaming `t3-html` draft last received its source, so a
+    /// growing fence repaints at a steady pace instead of every frame.
+    html_draft_pushed: HashMap<String, Instant>,
     /// Fences whose document could not be built (too large, unreadable);
     /// shown as a notice in place of the preview.
     html_errors: Rc<RefCell<HashMap<String, String>>>,
@@ -3891,6 +3897,7 @@ impl Transcript {
             html_surfaces: Rc::default(),
             openui_surfaces: Rc::default(),
             html_documents: HashMap::new(),
+            html_draft_pushed: HashMap::new(),
             html_errors: Rc::default(),
             html_subscriptions: HashMap::new(),
             html_expanded: Rc::default(),
@@ -6608,8 +6615,26 @@ impl Transcript {
         let mut retained = HashSet::new();
         for (ix, source, kind) in fences {
             let key = format!("{row_id}-html-{ix}");
-            if is_streaming && kind == render::HtmlFenceKind::Html {
+            // A growing `t3-html` fence paints into a scriptless draft host;
+            // once it settles, the same surface loads the scripted document.
+            let draft = is_streaming && kind == render::HtmlFenceKind::Html;
+            if draft && let Some(surface) = surfaces.get(&key).cloned() {
+                retained.insert(key.clone());
+                let due = self
+                    .html_draft_pushed
+                    .get(&key)
+                    .is_none_or(|at| at.elapsed() >= HTML_DRAFT_PUSH_INTERVAL);
+                if due && let Ok(script) = crate::html_visualization::draft_update(&source, &theme)
+                {
+                    self.html_draft_pushed.insert(key.clone(), Instant::now());
+                    surface.update(cx, |surface, cx| {
+                        surface.push_inline_draft(source.clone(), &script, cx);
+                    });
+                }
                 continue;
+            }
+            if !draft {
+                self.html_draft_pushed.remove(&key);
             }
             retained.insert(key.clone());
             if kind == render::HtmlFenceKind::OpenUi {
@@ -6654,6 +6679,7 @@ impl Transcript {
             let cached = self.html_documents.get(&key).filter(|cached| {
                 cached.source == source
                     && cached.kind == kind
+                    && cached.draft == draft
                     && cached.theme_key == theme_key
                     && cached.workspace_root.as_deref() == workspace_root
             });
@@ -6663,6 +6689,8 @@ impl Transcript {
                     let document = if kind == render::HtmlFenceKind::Svg {
                         crate::svg_fence::document(&source, &theme)
                             .map(|preview| preview.unwrap_or_default())
+                    } else if draft {
+                        crate::html_visualization::draft_document(&source, &theme)
                     } else {
                         crate::html_visualization::themed_document(&source, &theme, workspace_root)
                     };
@@ -6670,6 +6698,7 @@ impl Transcript {
                         key.clone(),
                         HtmlDocument {
                             kind,
+                            draft,
                             source: source.clone(),
                             theme_key: theme_key.clone(),
                             workspace_root: workspace_root.map(str::to_owned),
@@ -6730,10 +6759,14 @@ impl Transcript {
                     );
                     if let Some(inline) = &mut surface.inline_visualization {
                         inline.is_svg = kind == render::HtmlFenceKind::Svg;
+                        inline.draft = draft;
                     }
                     surface.set_vertical_occlusion(top_occlusion, bottom_occlusion, cx);
                     surface
                 });
+                if draft {
+                    self.html_draft_pushed.insert(key.clone(), Instant::now());
+                }
                 let row = row_id.clone();
                 let event_key = key.clone();
                 let subscription = cx.subscribe(
@@ -7820,9 +7853,9 @@ impl Transcript {
                     .rows
                     .get(ix + 1)
                     .is_some_and(|next| next.entry_id == row.entry_id);
-                let has_streaming_visual = render::html_fences(&top.block, *block_ix)
-                    .iter()
-                    .any(|(_, _, kind)| *kind != render::HtmlFenceKind::Html);
+                // Every browser-backed fence draws while it grows: SVG by
+                // complete elements, OpenUI by statements, HTML as a draft.
+                let has_streaming_visual = !render::html_fences(&top.block, *block_ix).is_empty();
                 if settled || has_streaming_visual {
                     self.prepare_html_surfaces(
                         &row.id,
@@ -10322,6 +10355,8 @@ fn entry_fingerprint(entry: &SessionMessageEntry, pending: bool) -> u64 {
 /// A built host document for one browser-backed fence and its input format.
 struct HtmlDocument {
     kind: render::HtmlFenceKind,
+    /// A streaming draft host, never reused for the settled fence.
+    draft: bool,
     source: String,
     theme_key: String,
     workspace_root: Option<String>,
