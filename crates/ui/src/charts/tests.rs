@@ -39,6 +39,26 @@ fn stacked_area_fence_parses_with_markers() {
 }
 
 #[test]
+fn a_bar_chart_may_give_one_measure_flat() {
+    let spec = spec::parse(
+        r#"{"type":"bar","title":"A Codex turn runs about twice as long as a Claude turn",
+            "categories":["Claude","Codex","Gemini","Local"],
+            "values":[41,83,57,29],"labels":["41 s","83 s","57 s","29 s"]}"#,
+    )
+    .expect("a flat single-measure bar chart draws");
+    let ChartKind::Bar(bar) = spec.kind else {
+        panic!("expected a bar chart, got {:?}", spec.kind)
+    };
+    assert_eq!(bar.series.len(), 1);
+    assert_eq!(bar.series[0].values[1], Some(83.0));
+    assert_eq!(bar.series[0].labels[3], "29 s");
+    assert!(
+        spec::parse(r#"{"type":"bar","categories":["a"]}"#).is_err(),
+        "a bar chart with no values is still rejected"
+    );
+}
+
+#[test]
 fn mismatched_series_length_is_reported_not_drawn() {
     let error =
         spec::parse(r#"{"type":"line","x":["a","b"],"series":[{"name":"s","values":[1]}]}"#)

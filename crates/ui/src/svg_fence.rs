@@ -106,6 +106,48 @@ fn complete_prefix(source: &str) -> Option<String> {
     Some(preview)
 }
 
+/// Resolve `var(--zeron-*)` to the theme's colors and default
+/// `currentColor` to the text color. The SVG is drawn as an image, which
+/// cannot see the host page's CSS, so an unresolved variable painted black.
+fn themed(svg: &str, palette: &crate::html_visualization::Palette) -> String {
+    let mut out = String::with_capacity(svg.len());
+    let mut rest = svg;
+    while let Some(at) = rest.find("var(--zeron-") {
+        out.push_str(&rest[..at]);
+        let call = &rest[at..];
+        let mut depth = 0usize;
+        let Some(close) = call.char_indices().find_map(|(ix, ch)| {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(ix);
+                    }
+                }
+                _ => {}
+            }
+            None
+        }) else {
+            rest = call;
+            break;
+        };
+        let inner = &call["var(".len()..close];
+        let (name, fallback) = match inner.split_once(',') {
+            Some((name, fallback)) => (name.trim(), Some(fallback.trim())),
+            None => (inner.trim(), None),
+        };
+        out.push_str(palette.var(name).or(fallback).unwrap_or(&call[..=close]));
+        rest = &call[close + 1..];
+    }
+    out.push_str(rest);
+    let root_end = out.find('>').unwrap_or(out.len());
+    if !out[..root_end].contains(" color=") {
+        out.insert_str("<svg".len(), &format!(" color=\"{}\"", palette.text));
+    }
+    out
+}
+
 pub(crate) fn document(
     source: &str,
     theme: &crate::theme::Theme,
@@ -116,6 +158,8 @@ pub(crate) fn document(
     let Some(svg) = complete_prefix(source) else {
         return Ok(None);
     };
+    let palette = crate::html_visualization::Palette::from_theme(theme);
+    let svg = themed(&svg, &palette);
     // The shared decoder re-serializes a bounded SVG tree, stripping scripts,
     // HTML, and external resources before it reaches the browser image context.
     let media = crate::image_media::decode_image("image/svg+xml", svg.into_bytes())?;
@@ -124,16 +168,43 @@ pub(crate) fn document(
     let html = format!(
         "<style>body{{margin:0}}img{{display:block;max-width:100%;height:auto;margin:auto}}</style><img alt=\"SVG diagram\" src=\"data:image/svg+xml;base64,{image}\">"
     );
-    crate::html_visualization::document(
-        &html,
-        &crate::html_visualization::Palette::from_theme(theme),
-    )
-    .map(Some)
+    crate::html_visualization::document(&html, &palette).map(Some)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::complete_prefix;
+    use super::{complete_prefix, themed};
+
+    #[test]
+    fn theme_variables_resolve_inside_the_svg_image() {
+        let palette = crate::html_visualization::Palette {
+            bg: "#101010".into(),
+            surface: "#202020".into(),
+            text: "#eeeeee".into(),
+            muted: "#999999".into(),
+            border: "#333333".into(),
+            accent: "#4f8cff".into(),
+            dark: true,
+        };
+        let svg = themed(
+            "<svg viewBox=\"0 0 10 10\"><rect fill=\"var(--zeron-surface)\" stroke=\"var(--zeron-border, #000)\"/><text style=\"fill:var(--zeron-nope, rgb(1, 2, 3))\">a</text><path fill=\"currentColor\"/></svg>",
+            &palette,
+        );
+        assert_eq!(
+            svg,
+            "<svg color=\"#eeeeee\" viewBox=\"0 0 10 10\"><rect fill=\"#202020\" stroke=\"#333333\"/><text style=\"fill:rgb(1, 2, 3)\">a</text><path fill=\"currentColor\"/></svg>"
+        );
+        assert_eq!(
+            themed("<svg><rect fill=\"var(--zeron-bg\"/></svg>", &palette),
+            "<svg color=\"#eeeeee\"><rect fill=\"var(--zeron-bg\"/></svg>",
+            "an unclosed call is left as written, once"
+        );
+        let authored = themed("<svg color=\"red\"><g/></svg>", &palette);
+        assert_eq!(
+            authored, "<svg color=\"red\"><g/></svg>",
+            "an authored color wins"
+        );
+    }
 
     #[test]
     fn grows_only_at_complete_top_level_elements() {

@@ -189,6 +189,9 @@ pub(crate) fn svg_options() -> usvg::Options<'static> {
         .clone();
     usvg::Options {
         fontdb: fonts,
+        // Text with no font-family follows the app, not usvg's Times New Roman
+        // default (installed on macOS, so the missing-family fallback never ran).
+        font_family: "Geist".to_owned(),
         image_href_resolver: usvg::ImageHrefResolver {
             resolve_data: Box::new(|_, _, _| None),
             resolve_string: Box::new(|_, _| None),
@@ -331,6 +334,30 @@ mod tests {
         assert!(
             visible_pixels > 100,
             "{family}: text disappeared ({visible_pixels} visible pixels)"
+        );
+    }
+
+    #[test]
+    fn svg_text_without_a_font_uses_the_app_font() {
+        let text = |attrs: &str| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="240" height="80"><text x="10" y="45" font-size="24"{attrs}>Parser</text></svg>"#
+            );
+            decode_image("image/svg+xml", svg.into_bytes())
+                .unwrap()
+                .svg_source()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(
+            text(""),
+            text(r#" font-family="Geist""#),
+            "unstyled SVG text should match the app font"
+        );
+        assert_ne!(
+            text(""),
+            text(r#" font-family="Times New Roman""#),
+            "and not fall back to a serif"
         );
     }
 

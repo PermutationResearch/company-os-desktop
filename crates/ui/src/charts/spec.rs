@@ -132,15 +132,53 @@ pub struct SeriesSpec {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(from = "BarWire")]
 pub struct BarSpec {
     pub categories: Vec<String>,
     pub series: Vec<Series>,
     /// Normalize each category to 100%.
-    #[serde(default)]
     pub percent: bool,
-    #[serde(default)]
     pub value_format: ValueFormat,
+}
+
+/// A bar chart as written. One measure may be given flat, as top-level
+/// `values` and `labels` beside `categories` (the shape `multiples` panels
+/// use), instead of wrapped in a one-element `series`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BarWire {
+    categories: Vec<String>,
+    #[serde(default)]
+    series: Vec<Series>,
+    #[serde(default)]
+    values: Option<Vec<Option<f64>>>,
+    #[serde(default)]
+    labels: Vec<String>,
+    #[serde(default)]
+    percent: bool,
+    #[serde(default)]
+    value_format: ValueFormat,
+}
+
+impl From<BarWire> for BarSpec {
+    fn from(wire: BarWire) -> Self {
+        let mut series = wire.series;
+        if series.is_empty()
+            && let Some(values) = wire.values
+        {
+            series.push(Series {
+                name: String::new(),
+                values,
+                labels: wire.labels,
+            });
+        }
+        Self {
+            categories: wire.categories,
+            series,
+            percent: wire.percent,
+            value_format: wire.value_format,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

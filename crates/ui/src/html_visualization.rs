@@ -89,6 +89,20 @@ impl Palette {
         }
     }
 
+    /// The value of one `--zeron-*` property, for documents that cannot see
+    /// the host's CSS, such as an SVG drawn as an image.
+    pub(crate) fn var(&self, name: &str) -> Option<&str> {
+        Some(match name.strip_prefix("--zeron-")? {
+            "bg" => &self.bg,
+            "surface" => &self.surface,
+            "text" => &self.text,
+            "muted" => &self.muted,
+            "border" => &self.border,
+            "accent" => &self.accent,
+            _ => return None,
+        })
+    }
+
     fn css(&self) -> String {
         let scheme = if self.dark { "dark" } else { "light" };
         format!(
