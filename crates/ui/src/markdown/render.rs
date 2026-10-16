@@ -46,6 +46,8 @@ pub const CODE_PADDING_Y: f32 = 10.0;
 const CODE_HEADER_HEIGHT: f32 = 28.0;
 const CODE_ACTION_SIZE: f32 = 22.0;
 const CODE_SCROLLBAR_HIT_HEIGHT: f32 = 10.0;
+/// Body height of a visual fence's placeholder while its source streams.
+const PENDING_VISUAL_HEIGHT: f32 = 72.0;
 
 // Table metrics — a port of mugen-markdown 0.6.2's `TableBlock` under zeron's
 // resolved md theme. The design is frameless ("flat hairline"): 1px horizontal
@@ -121,6 +123,10 @@ pub struct RenderOptions {
     pub table_width: Option<f32>,
     /// Reduced-motion preference for width-responsive record tables.
     pub reduced_motion: bool,
+    /// The live reply's last block, which may still be growing. Visual fences
+    /// that draw only once complete hold a placeholder instead of their
+    /// half-written source (see [`pending_visual`]).
+    pub growing_tail: bool,
 }
 
 #[derive(Clone)]
@@ -136,8 +142,20 @@ pub struct TaskUi {
 
 #[derive(Clone)]
 pub struct MediaUi {
-    pub diagram: Option<Rc<dyn Fn(&str, SharedString, &Theme) -> DiagramUi>>,
-    pub image: Rc<dyn Fn(&super::parser::InlineImage, SharedString, &Theme) -> AnyElement>,
+    pub diagram: Option<Rc<dyn Fn(&str, SharedString, &Theme) -> DiagramView>>,
+    /// `None` keeps inline images in their ordinary text rendering.
+    pub image: Option<Rc<dyn Fn(&super::parser::InlineImage, SharedString, &Theme) -> AnyElement>>,
+    /// A `t3-html` fence resolves to a transcript-owned, isolated WebView.
+    pub html: Option<Rc<dyn Fn(SharedString) -> Option<AnyElement>>>,
+}
+
+/// How a Mermaid fence presents itself on the owning surface.
+pub enum DiagramView {
+    /// The ordinary source fence, unchanged (no diagram is available yet).
+    Source,
+    /// The source fence, flagged with the reason it cannot be drawn.
+    Failed(SharedString),
+    Diagram(DiagramUi),
 }
 
 pub struct DiagramUi {
@@ -393,7 +411,7 @@ impl Render for CodeScrollbarDragGhost {
     }
 }
 
-struct CodeBlockTooltip(&'static str);
+struct CodeBlockTooltip(SharedString);
 
 impl Render for CodeBlockTooltip {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -406,9 +424,10 @@ impl Render for CodeBlockTooltip {
             .border_color(theme.border_strong)
             .bg(theme.surface_raised)
             .shadow_md()
+            .max_w(px(360.0))
             .text_size(px(11.0))
             .text_color(theme.text)
-            .child(self.0)
+            .child(self.0.clone())
     }
 }
 
@@ -430,6 +449,7 @@ impl RenderOptions {
             code: None,
             table_width: None,
             reduced_motion: true,
+            growing_tail: false,
         }
     }
 }
@@ -573,6 +593,65 @@ pub(crate) fn code_block_indices(block: &Block, ix: usize) -> Vec<usize> {
     let mut indices = Vec::new();
     collect(block, ix, &mut indices);
     indices
+}
+
+/// Browser-backed fences below a transcript row, paired with the stable
+/// element discriminator used by `render_block`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HtmlFenceKind {
+    Html,
+    OpenUi,
+    Svg,
+}
+
+pub(crate) fn html_fences(block: &Block, ix: usize) -> Vec<(usize, String, HtmlFenceKind)> {
+    fn collect(block: &Block, ix: usize, out: &mut Vec<(usize, String, HtmlFenceKind)>) {
+        match block {
+            Block::CodeBlock {
+                language: Some(language),
+                code,
+                ..
+            } if language.eq_ignore_ascii_case("t3-html")
+                || language.eq_ignore_ascii_case("svg")
+                || (language.eq_ignore_ascii_case("openui")
+                    && crate::openui_visualization::enabled()) =>
+            {
+                let kind = if language.eq_ignore_ascii_case("openui") {
+                    HtmlFenceKind::OpenUi
+                } else if language.eq_ignore_ascii_case("svg") {
+                    HtmlFenceKind::Svg
+                } else {
+                    HtmlFenceKind::Html
+                };
+                out.push((ix, code.clone(), kind));
+            }
+            Block::BlockQuote { children } => {
+                for (child_ix, child) in children.iter().enumerate() {
+                    collect(child, quote_child_ix(ix, child_ix), out);
+                }
+            }
+            Block::List { items, .. } => {
+                for (item_ix, item) in items.iter().enumerate() {
+                    for (child_ix, child) in item.iter().enumerate() {
+                        collect(child, list_child_ix(ix, item_ix, child_ix), out);
+                    }
+                }
+            }
+            Block::CodeBlock { .. }
+            | Block::Paragraph { .. }
+            | Block::Heading { .. }
+            | Block::Table { .. }
+            | Block::Rule
+            | Block::TaskList { .. }
+            | Block::DataTable { .. }
+            | Block::InlineCitations { .. }
+            | Block::WebSearch { .. } => {}
+        }
+    }
+
+    let mut fences = Vec::new();
+    collect(block, ix, &mut fences);
+    fences
 }
 
 /// Render one block (top-level or nested). `top_ix` is the enclosing top-level
@@ -789,8 +868,28 @@ pub fn render_block(
             header,
             rows,
             align,
-        } => render_table(header, rows, align, top_ix, ix, opts, theme, window),
-        Block::DataTable { table } => render_data_table(table, top_ix, ix, opts, theme, window),
+        } => with_table_chart(
+            render_table(header, rows, align, top_ix, ix, opts, theme, window),
+            || {
+                let text = |runs: &Vec<InlineRun>| -> String {
+                    runs.iter().map(|run| run.text.as_str()).collect()
+                };
+                (
+                    header.iter().map(text).collect(),
+                    rows.iter()
+                        .map(|row| row.iter().map(text).collect())
+                        .collect(),
+                )
+            },
+            ix,
+            opts,
+        ),
+        Block::DataTable { table } => with_table_chart(
+            render_data_table(table, top_ix, ix, opts, theme, window),
+            || (table.columns.clone(), table.rows.clone()),
+            ix,
+            opts,
+        ),
         Block::InlineCitations { body, sources } => {
             render_inline_citations(body, sources, top_ix, ix, opts, theme, window)
         }
@@ -952,6 +1051,39 @@ fn plain_run(text: &str) -> Vec<InlineRun> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// A settled table worth charting gets its chart drawn under it (see
+/// [`crate::charts::table_chart`]). Streaming rows and previews outside the
+/// transcript (no media owner) keep the bare table.
+fn with_table_chart(
+    table: AnyElement,
+    cells: impl FnOnce() -> (Vec<String>, Vec<Vec<String>>),
+    ix: usize,
+    opts: &RenderOptions,
+) -> AnyElement {
+    if opts.media.is_none() {
+        return table;
+    }
+    let (columns, rows) = cells();
+    let Some(spec) = crate::charts::for_table(&columns, &rows) else {
+        return table;
+    };
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(table)
+        .child(
+            crate::charts::Chart::new(
+                SharedString::from(format!("{}-table-chart-{ix}", opts.row_key)),
+                spec,
+                None,
+            )
+            .flush(),
+        )
+        .into_any_element()
+}
+
 fn render_data_table(
     table: &StructuredTable,
     top_ix: usize,
@@ -1428,7 +1560,10 @@ fn render_table_static(
                 TableAlign::Center => cell.text_center(),
                 TableAlign::Right => cell.text_right(),
             };
-            if opts.media.is_some()
+            if opts
+                .media
+                .as_ref()
+                .is_some_and(|media| media.image.is_some())
                 && all[r]
                     .get(c)
                     .is_some_and(|runs| runs.iter().any(|run| run.style.image.is_some()))
@@ -2671,7 +2806,7 @@ fn text_element(
     opts: &RenderOptions,
     theme: &Theme,
 ) -> AnyElement {
-    if let Some(media) = &opts.media {
+    if let Some(image_ui) = opts.media.as_ref().and_then(|media| media.image.as_ref()) {
         if runs.iter().any(|run| run.style.image.is_some()) {
             let mut elements = Vec::new();
             let mut start = 0;
@@ -2689,7 +2824,7 @@ fn text_element(
                             theme,
                         ));
                     }
-                    elements.push((media.image)(
+                    elements.push(image_ui(
                         image,
                         format!("{}-image-{ix}-{index}", opts.row_key).into(),
                         theme,
@@ -2873,6 +3008,26 @@ fn sole_file_reference(runs: &[InlineRun], workspace_root: &str) -> Option<Strin
         .or_else(|| sole_plain_file_reference(runs, workspace_root))
 }
 
+/// What a growing visual fence shows until it can draw ("Drawing chart…
+/// 3.2 KB"), or `None` for fences that render as source or draw while they
+/// stream (`svg`, `openui`).
+fn pending_visual(language: &str, code: &str) -> Option<String> {
+    let label = if language.eq_ignore_ascii_case("chart") {
+        "Drawing chart"
+    } else if language.eq_ignore_ascii_case("mermaid") {
+        "Drawing diagram"
+    } else if language.eq_ignore_ascii_case("t3-html") {
+        "Building preview"
+    } else {
+        return None;
+    };
+    let size = crate::charts::layout::format_value(
+        code.len() as f64,
+        crate::charts::spec::ValueFormat::Bytes,
+    );
+    Some(format!("{label}… {size}"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_code_block(
     language: Option<&str>,
@@ -2884,10 +3039,116 @@ fn render_code_block(
     theme: &Theme,
     highlight: CodeHighlight,
 ) -> AnyElement {
+    // A browser-backed fence that already has a surface draws in it, even
+    // while it grows (a `t3-html` draft streams in scriptless).
+    if language.is_some_and(|l| {
+        l.eq_ignore_ascii_case("t3-html")
+            || l.eq_ignore_ascii_case("svg")
+            || (l.eq_ignore_ascii_case("openui") && crate::openui_visualization::enabled())
+    }) && let Some(render_html) = opts.media.as_ref().and_then(|media| media.html.as_ref())
+        && let Some(body) = render_html(format!("{}-html-{ix}", opts.row_key).into())
+    {
+        // HTML and SVG surfaces draw their own header row (language, Source,
+        // Copy), so the frame around them has none; OpenUI keeps this one.
+        let openui = language.is_some_and(|l| l.eq_ignore_ascii_case("openui"));
+        let (language, actions) = if openui {
+            let actions = code_copy_button(code, ix, opts, theme)
+                .into_iter()
+                .collect();
+            (language, actions)
+        } else {
+            (None, Vec::new())
+        };
+        return code_block_frame(
+            format!("{}-html-frame-{ix}", opts.row_key).into(),
+            language,
+            actions,
+            body,
+            theme,
+        )
+        .into_any_element();
+    }
+    if opts.growing_tail
+        && let Some(status) = language.and_then(|language| pending_visual(language, code))
+    {
+        let body = div()
+            .h(px(PENDING_VISUAL_HEIGHT))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.0))
+            .text_color(theme.text_faint)
+            .child(SharedString::from(status))
+            .into_any_element();
+        let actions = code_copy_button(code, ix, opts, theme)
+            .into_iter()
+            .collect();
+        return code_block_frame(
+            format!("{}-pending-{ix}", opts.row_key).into(),
+            language,
+            actions,
+            body,
+            theme,
+        )
+        .into_any_element();
+    }
+    // Charts draw only once the fence is settled (the owner supplies media),
+    // so a streaming fence never parses half-written JSON.
+    if language.is_some_and(|l| l.eq_ignore_ascii_case("chart")) && opts.media.is_some() {
+        let frame_id: SharedString = format!("{}-chart-{ix}", opts.row_key).into();
+        let spec = crate::charts::parse_cached(code);
+        if let Err(reason) = spec.as_ref() {
+            let notice = code_notice(
+                format!("{frame_id}-failure").into(),
+                reason.clone().into(),
+                theme,
+            );
+            return render_code_block_source_with_actions(
+                language,
+                code,
+                top_ix,
+                ix,
+                opts,
+                theme,
+                highlight,
+                vec![notice],
+            );
+        }
+        let body = crate::charts::Chart::new(
+            SharedString::from(format!("{frame_id}-body")),
+            spec,
+            opts.workspace_root.clone(),
+        )
+        .into_any_element();
+        let actions = code_copy_button(code, ix, opts, theme)
+            .into_iter()
+            .collect();
+        return code_block_frame(frame_id, language, actions, body, theme).into_any_element();
+    }
     if language.is_some_and(|l| l.eq_ignore_ascii_case("mermaid")) {
         if let Some(handler) = opts.media.as_ref().and_then(|media| media.diagram.as_ref()) {
             let frame_id: SharedString = format!("{}-mermaid-{ix}", opts.row_key).into();
-            let diagram = handler(code, frame_id.clone(), theme);
+            let diagram = match handler(code, frame_id.clone(), theme) {
+                DiagramView::Source => {
+                    return render_code_block_source(
+                        language, code, top_ix, ix, opts, theme, highlight,
+                    );
+                }
+                DiagramView::Failed(reason) => {
+                    let notice = code_notice(format!("{frame_id}-failure").into(), reason, theme);
+                    return render_code_block_source_with_actions(
+                        language,
+                        code,
+                        top_ix,
+                        ix,
+                        opts,
+                        theme,
+                        highlight,
+                        vec![notice],
+                    );
+                }
+                DiagramView::Diagram(diagram) => diagram,
+            };
             let toggle = diagram.toggle_source.clone();
             let toggle_action = code_icon_action(
                 format!("{frame_id}-source-toggle").into(),
@@ -2951,11 +3212,31 @@ fn code_icon_action(
             cx.stop_propagation();
             handler(window, cx);
         })
-        .tooltip(move |_, cx| cx.new(move |_| CodeBlockTooltip(label)).into())
+        .tooltip(move |_, cx| cx.new(move |_| CodeBlockTooltip(label.into())).into())
         .child(
             crate::icons::icon(icon_path)
                 .size(px(13.0))
                 .text_color(theme.text_muted),
+        )
+        .into_any_element()
+}
+
+/// A passive header marker whose tooltip explains why a fence stays source.
+fn code_notice(id: SharedString, message: SharedString, theme: &Theme) -> AnyElement {
+    div()
+        .id(id)
+        .size(px(CODE_ACTION_SIZE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .tooltip(move |_, cx| {
+            let message = message.clone();
+            cx.new(move |_| CodeBlockTooltip(message)).into()
+        })
+        .child(
+            crate::icons::icon(crate::icons::DANGER_TRIANGLE)
+                .size(px(13.0))
+                .text_color(theme.warning_muted),
         )
         .into_any_element()
 }
@@ -2993,7 +3274,7 @@ fn code_copy_button(
                 cx.stop_propagation();
                 handler(ix, code_text.clone(), window, cx);
             })
-            .tooltip(|_, cx| cx.new(|_| CodeBlockTooltip("Copy code")).into())
+            .tooltip(|_, cx| cx.new(|_| CodeBlockTooltip("Copy code".into())).into())
             .child(
                 crate::icons::icon(if copied {
                     crate::icons::CHECK
@@ -3181,11 +3462,14 @@ fn render_code_block_source_with_actions(
             })
             .tooltip(move |_, cx| {
                 cx.new(move |_| {
-                    CodeBlockTooltip(if fit_content {
-                        "Use horizontal scrolling"
-                    } else {
-                        "Fit content"
-                    })
+                    CodeBlockTooltip(
+                        if fit_content {
+                            "Use horizontal scrolling"
+                        } else {
+                            "Fit content"
+                        }
+                        .into(),
+                    )
                 })
                 .into()
             })
@@ -3423,6 +3707,26 @@ mod tests {
     use super::*;
     use crate::markdown::parser::{InlineStyle, parse_full};
     use gpui::TestAppContext;
+
+    #[test]
+    fn growing_visual_fences_hold_a_sized_placeholder() {
+        assert_eq!(
+            pending_visual("chart", &"x".repeat(3_200)).as_deref(),
+            Some("Drawing chart… 3.2 KB")
+        );
+        assert_eq!(
+            pending_visual("T3-HTML", "<p>").as_deref(),
+            Some("Building preview… 3 B")
+        );
+        assert_eq!(
+            pending_visual("mermaid", "graph TD").as_deref(),
+            Some("Drawing diagram… 8 B")
+        );
+        // These draw while they stream, or are plain code.
+        for language in ["svg", "openui", "rust", "json"] {
+            assert_eq!(pending_visual(language, "{}"), None, "{language}");
+        }
+    }
 
     #[derive(Default)]
     struct CodeSelectionHarness {

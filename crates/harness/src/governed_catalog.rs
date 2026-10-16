@@ -48,6 +48,25 @@ pub(crate) fn catalog_for_harness(
     models.into_iter().map(with_governed_options).collect()
 }
 
+/// Company OS executes through the governed OMP runtime, so its picker offers
+/// every model OMP can run (subscription, local, and OpenRouter rows) behind
+/// the Company OS policy rows, which stay first so the default is unchanged.
+pub(crate) fn company_os_catalog(
+    policy: Vec<Model>,
+    discovered_openrouter: Vec<Model>,
+) -> Vec<Model> {
+    let mut seen = HashSet::new();
+    policy
+        .into_iter()
+        .chain(catalog_for_harness(
+            GovernedHarness::Omp,
+            discovered_openrouter,
+        ))
+        .filter(|model| seen.insert(model.id.clone()))
+        .map(with_governed_options)
+        .collect()
+}
+
 fn with_governed_options(mut model: Model) -> Model {
     if !model
         .options
@@ -241,6 +260,60 @@ fn pi_subscription_model(provider: &str, id: &str, label: &str, reasoning: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn company_os_catalog_offers_every_omp_model_behind_the_policy_rows() {
+        let policy = vec![
+            free_router_model("Company OS policy"),
+            cache_evidenced_openrouter_model(),
+        ];
+        let discovered = vec![Model {
+            id: "nvidia/nemotron-3-super-120b-a12b:free".into(),
+            label: "Nemotron 3 Super".into(),
+            description: None,
+            reasoning_levels: Vec::new(),
+            options: Vec::new(),
+            readiness: Default::default(),
+        }];
+        let omp = catalog_for_harness(GovernedHarness::Omp, discovered.clone());
+        let models = company_os_catalog(policy, discovered);
+
+        assert_eq!(
+            models[0].label, "Company OS policy",
+            "policy stays the default"
+        );
+        assert_eq!(models[1].id, "openrouter/openai/gpt-4.1-mini");
+        let ids = models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>();
+        for row in &omp {
+            assert!(ids.contains(&row.id.as_str()), "missing OMP row {}", row.id);
+        }
+        assert!(ids.contains(&"openrouter/nvidia/nemotron-3-super-120b-a12b:free"));
+        let unique = ids.iter().collect::<HashSet<_>>();
+        assert_eq!(
+            unique.len(),
+            ids.len(),
+            "catalog ids must be unique: {ids:?}"
+        );
+        assert!(
+            models.iter().all(|model| model
+                .options
+                .iter()
+                .any(|o| o.id == "company_os_allow_subagents")),
+            "every Company OS row carries the governed run controls"
+        );
+    }
+
+    #[test]
+    fn company_os_accepts_omp_subscription_models() {
+        let model = crate::runtime_policy::canonical_governed_model(
+            zeron_proto::HarnessId::CompanyOs,
+            Some("openai-codex/gpt-5.6-sol"),
+        );
+        assert_eq!(model.as_deref(), Ok("openai-codex/gpt-5.6-sol"));
+    }
 
     #[test]
     fn pi_catalog_is_the_complete_supported_runtime_registry() {

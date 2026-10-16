@@ -5,6 +5,11 @@ use gpui::{
     prelude::*, px,
 };
 
+/// Height of an inline visual's single header row (a code block's header).
+const INLINE_TOOLBAR: f32 = 28.0;
+/// Tallest an inline visual grows before its page scrolls inside the frame.
+const INLINE_MAX_CONTENT: f32 = 520.0;
+
 fn button(
     id: &'static str,
     label: &'static str,
@@ -284,7 +289,7 @@ impl BrowserSurface {
         if self.page.url.is_none() && self.previews_task.is_some() {
             return self.preview_body(theme, cx);
         }
-        let external = !cfg!(any(target_os = "macos", target_os = "linux"));
+        let external = !cfg!(any(target_os = "macos", target_os = "linux", windows));
         let has_error = self.page.error.is_some();
         let title = if has_error {
             "Couldn’t load this page"
@@ -399,11 +404,142 @@ impl BrowserSurface {
     }
 }
 
+#[cfg(windows)]
+impl BrowserSurface {
+    /// The page composites natively beneath GPUI's overlay plane; this
+    /// element only positions it and forwards pointer input that GPUI's hit
+    /// testing delivers here, so popovers above the page occlude naturally.
+    fn windows_page(
+        &self,
+        body: gpui::Stateful<gpui::Div>,
+        host: std::rc::Rc<super::native::Host>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        use super::native::{PointerKind, wheel_units};
+        let entity = cx.entity().downgrade();
+        let forward = |kind: PointerKind| {
+            move |this: &mut Self,
+                  position: gpui::Point<gpui::Pixels>,
+                  button: Option<MouseButton>,
+                  modifiers: gpui::Modifiers,
+                  clicks: usize| {
+                if let Some(native) = &this.native {
+                    native.pointer(kind, position, button, modifiers, clicks);
+                }
+            }
+        };
+        let right_occlusion = self.right_occlusion;
+        let mut body = body.cursor(self.page_cursor).child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    // The Files panel slides over the page from the right.
+                    let mut mask = window.content_mask().bounds;
+                    let right = (window.viewport_size().width - right_occlusion).max(mask.left());
+                    mask.size.width = mask.size.width.min(right - mask.left());
+                    let scale = window.scale_factor();
+                    let composition = window.native_composition();
+                    let page = std::rc::Rc::downgrade(&host);
+                    window.on_present(move || {
+                        if let Some(page) = page.upgrade() {
+                            page.sync(bounds, mask, scale, composition);
+                        }
+                    });
+                    // A drag that began in the page keeps extending its
+                    // selection outside the page, like a native child.
+                    let capture = entity.clone();
+                    window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                        if phase == gpui::DispatchPhase::Bubble
+                            && !bounds.contains(&event.position)
+                            && !cx.has_active_drag()
+                        {
+                            let _ = capture.update(cx, |this, _| {
+                                if let Some(native) =
+                                    this.native.as_ref().filter(|native| native.pressed())
+                                {
+                                    native.pointer(
+                                        PointerKind::Move,
+                                        event.position,
+                                        None,
+                                        event.modifiers,
+                                        0,
+                                    );
+                                }
+                            });
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .inset_0(),
+        );
+        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            let down = forward(PointerKind::Down);
+            let up = forward(PointerKind::Up);
+            let up_out = forward(PointerKind::Up);
+            body = body
+                .on_mouse_down(
+                    button,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                        if cx.has_active_drag() {
+                            return;
+                        }
+                        window.focus(&this.focus, cx);
+                        down(
+                            this,
+                            event.position,
+                            Some(event.button),
+                            event.modifiers,
+                            event.click_count,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_up(
+                    button,
+                    cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                        up(this, event.position, Some(event.button), event.modifiers, 0);
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_up_out(
+                    button,
+                    cx.listener(move |this, event: &gpui::MouseUpEvent, _, _| {
+                        if this.native.as_ref().is_some_and(|native| native.pressed()) {
+                            up_out(this, event.position, Some(event.button), event.modifiers, 0);
+                        }
+                    }),
+                );
+        }
+        let moved = forward(PointerKind::Move);
+        body.on_mouse_move(
+            cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                if !cx.has_active_drag() {
+                    moved(this, event.position, None, event.modifiers, 0);
+                }
+            }),
+        )
+        .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
+            if let Some(native) = &this.native {
+                native.wheel(event.position, wheel_units(event.delta), event.modifiers);
+                cx.stop_propagation();
+            }
+        }))
+        .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+            if !*hovered && let Some(native) = &this.native {
+                native.leave();
+            }
+        }))
+    }
+}
+
 impl Render for BrowserSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_inline_native(window, cx);
         let theme = Theme::of(cx).clone();
+        let inline_mode = self.inline_visualization.is_some();
         let focused = self.address.focus_handle(cx).is_focused(window);
-        let external = !cfg!(any(target_os = "macos", target_os = "linux"));
+        let external = !cfg!(any(target_os = "macos", target_os = "linux", windows));
         let has_page = self.page.url.is_some();
         let back = button(
             "browser-back",
@@ -446,11 +582,11 @@ impl Render for BrowserSurface {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", windows))]
                     if let Some(native) = &this.native {
                         native.focus_chrome();
                     }
-                    #[cfg(not(target_os = "macos"))]
+                    #[cfg(not(any(target_os = "macos", windows)))]
                     let _ = this;
                 }),
             )
@@ -508,6 +644,20 @@ impl Render for BrowserSurface {
             .child(address)
             .child(open);
 
+        // Collapsed previews size to the content height the host page
+        // reports (capped so a tall page scrolls inside the card); full view
+        // fills the transcript overlay that hosts the surface.
+        let body_height = self.inline_visualization.as_ref().and_then(|inline| {
+            (!inline.expanded).then(|| {
+                let content = self.inline_content_height().unwrap_or(320.0);
+                INLINE_TOOLBAR + content.clamp(120.0, INLINE_MAX_CONTENT)
+            })
+        });
+        let backing = if self.inline_visualization.is_some() {
+            crate::html_visualization::frame_fill(&theme)
+        } else {
+            theme.bg
+        };
         let body = div()
             .id("browser-page")
             .relative()
@@ -515,8 +665,11 @@ impl Render for BrowserSurface {
             .min_h_0()
             .overflow_hidden()
             // Empty tabs share the shell's glass, like the sidebar tab picker.
-            // Keep an opaque backing while native web content is loading.
-            .when(has_page, |body| body.bg(theme.bg));
+            // Keep an opaque backing while native web content is loading. An
+            // inline visual sits in a code-block frame: back it with that
+            // frame's fill so bands the native view leaves (loading, or cut
+            // under the titlebar/composer) never read as black holes.
+            .when(has_page, |body| body.bg(backing));
         #[cfg(target_os = "macos")]
         let body = if let Some(native) = &self.native {
             if self.page.error.is_some() {
@@ -525,6 +678,22 @@ impl Render for BrowserSurface {
                 let native = native.handle();
                 let resize_inset = self.resize_inset;
                 let right_occlusion = self.right_occlusion;
+                let collapsed_inline = self
+                    .inline_visualization
+                    .as_ref()
+                    .is_some_and(|inline| !inline.expanded);
+                let (top_occlusion, bottom_occlusion) = if collapsed_inline {
+                    self.vertical_occlusion
+                } else {
+                    (px(0.0), px(0.0))
+                };
+                // Where chrome cuts an inline visual, fade it out over the
+                // same band the transcript's text fades in, not a hard edge.
+                let edge_fade = if collapsed_inline {
+                    px(crate::theme::Theme::TRANSCRIPT_FADE_BAND)
+                } else {
+                    px(0.0)
+                };
                 body.child(
                     gpui::canvas(
                         |_, _, _| (),
@@ -534,12 +703,29 @@ impl Render for BrowserSurface {
                             let right =
                                 (window.viewport_size().width - right_occlusion).max(mask.left());
                             mask.size.width = mask.size.width.min(right - mask.left());
+                            // Like the right edge, the titlebar and composer
+                            // bands are measured from the window, not from
+                            // this surface's own clip: offsetting the clip cut
+                            // every inline visual's top and bottom by a band.
+                            let (top, bottom) = super::model::chrome_clipped_span(
+                                (f32::from(mask.top()), f32::from(mask.bottom())),
+                                f32::from(window.viewport_size().height),
+                                f32::from(top_occlusion),
+                                f32::from(bottom_occlusion),
+                            );
+                            let (top, bottom) = (px(top), px(bottom));
+                            mask.origin.y = top;
+                            mask.size.height = bottom - top;
                             let dragging = cx.has_active_drag();
                             window.on_present(move || {
                                 if let Some(native) = native.upgrade() {
-                                    native
-                                        .borrow_mut()
-                                        .sync(bounds, mask, dragging, resize_inset);
+                                    native.borrow_mut().sync(
+                                        bounds,
+                                        mask,
+                                        dragging,
+                                        resize_inset,
+                                        edge_fade,
+                                    );
                                 }
                             });
                         },
@@ -613,7 +799,17 @@ impl Render for BrowserSurface {
         } else {
             body.child(self.empty_body(&theme, cx))
         };
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(windows)]
+        let body = if let Some(native) = &self.native {
+            if self.page.error.is_some() {
+                body.child(self.empty_body(&theme, cx))
+            } else {
+                self.windows_page(body, native.handle(), cx)
+            }
+        } else {
+            body.child(self.empty_body(&theme, cx))
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         let body = body.child(self.empty_body(&theme, cx));
 
         #[cfg(target_os = "linux")]
@@ -631,7 +827,169 @@ impl Render for BrowserSurface {
                             && u.host_str()
                                 .is_some_and(|host| host.ends_with(".localhost")))
                 });
-        div().id("browser-surface").size_full().flex().flex_col().track_focus(&self.focus)
+        // One quiet header row, like a code block's: the fence language on
+        // the left, Source and Copy on the right. Full view appears only
+        // when the page is taller than the inline cap; Save lives there.
+        let content_overflows = self
+            .inline_content_height()
+            .is_some_and(|content| content > INLINE_MAX_CONTENT);
+        let inline_toolbar = self.inline_visualization.as_ref().map(|inline| {
+            let language = if inline.compiled_host {
+                "openui"
+            } else if inline.is_svg {
+                "svg"
+            } else {
+                "t3-html"
+            };
+            let source_label = if inline.show_source {
+                "Preview"
+            } else {
+                "Source"
+            };
+            let expand_label = if inline.expanded {
+                "Exit full view"
+            } else {
+                "Full view"
+            };
+            let save_label = if inline.saving {
+                "Saving…"
+            } else if inline.saved.is_some() {
+                "Reveal saved file"
+            } else {
+                "Save"
+            };
+            let source_text = inline.source.clone();
+            div()
+                .h(px(INLINE_TOOLBAR))
+                .flex_none()
+                .pl(px(12.0))
+                .pr(px(5.0))
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(crate::theme::ink(0.02))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child(
+                            icons::icon(icons::FILE_IMAGE)
+                                .size(px(12.0))
+                                .text_color(theme.text_muted),
+                        )
+                        .child(language)
+                        // Scripts stay off until the fence completes.
+                        .when(inline.draft, |el| {
+                            el.child(div().text_color(theme.text_faint).child("streaming"))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        // Like t3code's diagram toggle: no Source view of a
+                        // block that is still being written.
+                        .when(!inline.streaming, |el| {
+                            el.child(inline_button(
+                                "visualization-source",
+                                icons::FILE_CODE,
+                                source_label,
+                                &theme,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(inline) = &mut this.inline_visualization {
+                                        inline.show_source = !inline.show_source;
+                                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                                        {
+                                            let presentation = this.native_presentation();
+                                            if let Some(native) = &mut this.native {
+                                                native.present(presentation);
+                                            }
+                                        }
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                        })
+                        .when(
+                            !inline.compiled_host && (content_overflows || inline.expanded),
+                            |el| {
+                                el.child(inline_button(
+                                    "visualization-expand",
+                                    icons::WINDOW_MAXIMIZE,
+                                    expand_label,
+                                    &theme,
+                                    cx.listener(|this, _, _, cx| {
+                                        let expanded = this
+                                            .inline_visualization
+                                            .as_ref()
+                                            .is_some_and(|inline| inline.expanded);
+                                        this.set_inline_expanded(!expanded, cx);
+                                    }),
+                                ))
+                            },
+                        )
+                        .when(!inline.compiled_host && inline.expanded, |el| {
+                            el.child(inline_button(
+                                "visualization-save",
+                                icons::DOCUMENT,
+                                save_label,
+                                &theme,
+                                cx.listener(|this, _, _, cx| {
+                                    let saved = this
+                                        .inline_visualization
+                                        .as_ref()
+                                        .and_then(|inline| inline.saved.clone())
+                                        .filter(|path| path.is_file());
+                                    match saved {
+                                        Some(path) => cx.reveal_path(&path),
+                                        None => this.save_inline_visualization(cx),
+                                    }
+                                }),
+                            ))
+                        })
+                        .child(inline_button(
+                            "visualization-copy",
+                            icons::COPY,
+                            "Copy",
+                            &theme,
+                            move |_, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    source_text.clone(),
+                                ));
+                            },
+                        )),
+                )
+        });
+        let source_body = self.inline_visualization.as_ref().and_then(|inline| {
+            inline.show_source.then(|| {
+                div()
+                    .id("visualization-source-body")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .bg(theme.bg)
+                    .p(px(12.0))
+                    .text_size(crate::typography::ui_rems(12.0))
+                    .text_color(theme.text)
+                    .child(gpui::StyledText::new(gpui::SharedString::from(
+                        inline.source.clone(),
+                    )))
+                    .into_any_element()
+            })
+        });
+        let body = if let Some(source) = source_body {
+            body.child(source)
+        } else {
+            body
+        };
+        div().id("browser-surface").size_full().when_some(body_height, |el, height| el.h(px(height))).flex().flex_col().track_focus(&self.focus)
             .key_context("Browser").on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(|this,event: &gpui::KeyUpEvent,w,cx| {
                 #[cfg(target_os = "linux")]
@@ -645,7 +1003,12 @@ impl Render for BrowserSurface {
             .on_action(cx.listener(|_, _: &super::CloseTab, _, cx| cx.emit(BrowserEvent::Close)))
             .on_action(cx.listener(|this, _: &super::Back, _, _| this.history(false)))
             .on_action(cx.listener(|this, _: &super::Forward, _, _| this.history(true)))
-            .child(toolbar)
+            .when(!inline_mode, |el| el.child(toolbar))
+            .when_some(inline_toolbar, |el, toolbar| el.child(toolbar))
+            // Mouse side buttons drive the shell's route history everywhere
+            // else; over the browser they are inert.
+            .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Back), |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Forward), |_, _, cx| cx.stop_propagation())
             .when_some(self.validation.clone(), |el, message| el.child(div().px(px(12.0)).py(px(8.0)).text_size(crate::typography::ui_rems(11.0)).text_color(theme.danger).child(message)))
             .when(remote_loopback, |el| el.child(div().px(px(12.0)).py(px(8.0)).border_b_1().border_color(theme.border)
                 .text_size(crate::typography::ui_rems(11.0)).text_color(theme.text_muted)
@@ -654,5 +1017,52 @@ impl Render for BrowserSurface {
             .when(external, |el| el.child(div().h(px(26.0)).px(px(10.0)).flex().items_center().gap(px(5.0)).border_t_1().border_color(theme.border)
                 .text_size(crate::typography::ui_rems(10.0)).text_color(theme.text_faint)
                 .child(icons::icon(icons::ARROW_UP_RIGHT).size(px(11.0))).child("Opens in your default browser")))
+            .when_some(
+                self.inline_visualization
+                    .as_ref()
+                    .and_then(|inline| inline.save_error.clone()),
+                |el, error| {
+                    el.child(
+                        div()
+                            .px(px(9.0))
+                            .py(px(5.0))
+                            .text_size(px(10.0))
+                            .text_color(theme.danger)
+                            .child(error),
+                    )
+                },
+            )
     }
+}
+
+fn inline_button(
+    id: &'static str,
+    icon: &'static str,
+    label: &'static str,
+    theme: &Theme,
+    click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    use gpui::prelude::*;
+    gpui::div()
+        .id(id)
+        .h(gpui::px(22.0))
+        .px(gpui::px(6.0))
+        .rounded(gpui::px(5.0))
+        .flex()
+        .items_center()
+        .gap(gpui::px(4.0))
+        .cursor_pointer()
+        .text_size(gpui::px(10.5))
+        .text_color(theme.text_muted)
+        .hover(|style| style.bg(crate::theme::ink(0.08)))
+        .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+            window.prevent_default()
+        })
+        .on_click(click)
+        .child(
+            icons::icon(icon)
+                .size(gpui::px(12.0))
+                .text_color(theme.text_muted),
+        )
+        .child(label)
 }

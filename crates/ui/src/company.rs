@@ -357,6 +357,7 @@ pub struct CompanyHomePage {
     state: Entity<AppState>,
     composer: Entity<Composer>,
     home: Option<CompanyHomeProjection>,
+    control: control::ControlState,
     latest_run_by_task: std::collections::HashMap<String, String>,
     roster: Option<CompanyAgentsProjection>,
     company_name: Option<SharedString>,
@@ -368,6 +369,7 @@ pub struct CompanyHomePage {
     task_detail_event: Option<Subscription>,
     pulse: Option<CompanyPulseProjection>,
     memory: Option<MemoryHealthProjection>,
+    operational_health: Option<serde_json::Value>,
     error: Option<SharedString>,
     status: Option<SharedString>,
     path_input: Entity<ComposerInput>,
@@ -388,8 +390,8 @@ pub struct CompanyHomePage {
     overview_open: bool,
     beads_open: bool,
     traces_open: bool,
-    agent_chat_open: bool,
-    bots_open: bool,
+    /// Which Bots page is showing; `None` when Home shows its regular tabs.
+    bots_section: Option<agent_groups::BotsSection>,
     beads_panel: Option<Entity<beads::BeadsPanel>>,
     traces_panel: Option<Entity<traces::TraceExplorerPage>>,
     agent_chat_panel: Option<Entity<agent_chat::CompanyAgentChatPage>>,
@@ -442,6 +444,17 @@ fn user_facing_state(state: &str) -> &'static str {
 }
 
 impl CompanyHomePage {
+    /// Route every roster-bot entry point through its Company OS room/task
+    /// executor. The person initiates work; the bot retains its own authority.
+    pub(crate) fn open_bot_chat(&mut self, seed: BotChatSeed, cx: &mut Context<Self>) {
+        self.select_bots_section(agent_groups::BotsSection::Bots, cx);
+        if let Some(panel) = &self.bots_panel {
+            panel.update(cx, |panel, cx| {
+                panel.open_agent(seed.agent_id, seed.name, cx)
+            });
+        }
+    }
+
     pub(crate) fn company_name(&self) -> Option<SharedString> {
         self.company_name.clone()
     }
@@ -450,54 +463,12 @@ impl CompanyHomePage {
         self.overview_open = id == "home-overview-tab";
         self.beads_open = id == "home-beads-tab";
         self.traces_open = id == "home-traces-tab";
-        self.agent_chat_open = id == "home-agent-chat-tab";
-        self.bots_open = id == "home-bots-tab";
-        if self.bots_open || self.agent_chat_open {
-            self.work_details_open = false;
-            self.task_detail = None;
-        }
-        if self.bots_open {
-            if let Some(panel) = &self.bots_panel {
-                panel.update(cx, |panel, cx| {
-                    panel.refresh(cx);
-                    panel.resume(cx);
-                });
-            } else {
-                let state = self.state.clone();
-                let cached_roster = self.roster.clone();
-                let panel = cx
-                    .new(|cx| agent_groups::CompanyAgentGroupsPage::new(state, cached_roster, cx));
-                self.bots_events = Some(cx.subscribe(
-                    &panel,
-                    |this, _, event: &agent_groups::CompanyAgentGroupsEvent, cx| match event {
-                        agent_groups::CompanyAgentGroupsEvent::Close => {
-                            this.select_home_tab("home-recent-tab", cx);
-                        }
-                        agent_groups::CompanyAgentGroupsEvent::ChatWithBot(seed) => {
-                            cx.emit(CompanyHomeEvent::ChatWithBot(seed.clone()));
-                        }
-                        agent_groups::CompanyAgentGroupsEvent::OpenAgentChat => {
-                            this.select_home_tab("home-agent-chat-tab", cx);
-                        }
-                        agent_groups::CompanyAgentGroupsEvent::OpenTasks => {
-                            this.select_home_tab("home-recent-tab", cx);
-                            this.work_details_open = true;
-                            cx.notify();
-                        }
-                        agent_groups::CompanyAgentGroupsEvent::OpenModelChat => {
-                            cx.emit(CompanyHomeEvent::OpenModelChat);
-                        }
-                        agent_groups::CompanyAgentGroupsEvent::OpenConversation(chat_id) => {
-                            cx.emit(CompanyHomeEvent::OpenConversation(chat_id.clone()));
-                        }
-                    },
-                ));
-                panel.update(cx, |panel, cx| panel.refresh(cx));
-                self.bots_panel = Some(panel);
+        match id {
+            "home-bots-tab" => self.select_bots_section(agent_groups::BotsSection::Bots, cx),
+            "home-agent-chat-tab" => {
+                self.select_bots_section(agent_groups::BotsSection::AgentChat, cx)
             }
-        } else if let Some(panel) = &self.bots_panel {
-            // An open room polls every few seconds; stop while the tab is hidden.
-            panel.update(cx, |panel, _| panel.pause());
+            _ => self.leave_bots(cx),
         }
         if self.beads_open {
             if let Some(panel) = &self.beads_panel {
@@ -524,14 +495,69 @@ impl CompanyHomePage {
                 self.traces_panel = Some(panel);
             }
         }
-        if self.agent_chat_open && self.agent_chat_panel.is_none() {
+        cx.notify();
+    }
+
+    /// Switch the page behind the Bots bottom bar without leaving Bots.
+    fn select_bots_section(&mut self, section: agent_groups::BotsSection, cx: &mut Context<Self>) {
+        use agent_groups::BotsSection;
+        let previous = self.bots_section.replace(section);
+        self.overview_open = false;
+        self.beads_open = false;
+        self.traces_open = false;
+        self.work_details_open = false;
+        if previous != Some(section) {
+            self.task_detail = None;
+        }
+        let roster_section = matches!(section, BotsSection::Bots | BotsSection::Sessions);
+        if roster_section {
+            let sessions = section == BotsSection::Sessions;
+            let was_roster = matches!(previous, Some(BotsSection::Bots | BotsSection::Sessions));
+            if let Some(panel) = &self.bots_panel {
+                panel.update(cx, |panel, cx| {
+                    panel.set_sessions_open(sessions, cx);
+                    if !was_roster {
+                        panel.refresh(cx);
+                        panel.resume(cx);
+                    }
+                });
+            } else {
+                let state = self.state.clone();
+                let cached_roster = self.roster.clone();
+                let panel = cx
+                    .new(|cx| agent_groups::CompanyAgentGroupsPage::new(state, cached_roster, cx));
+                self.bots_events = Some(cx.subscribe(
+                    &panel,
+                    |this, _, event: &agent_groups::CompanyAgentGroupsEvent, cx| match event {
+                        agent_groups::CompanyAgentGroupsEvent::Close => {
+                            this.select_home_tab("home-recent-tab", cx);
+                        }
+                        agent_groups::CompanyAgentGroupsEvent::ChatWithBot(seed) => {
+                            cx.emit(CompanyHomeEvent::ChatWithBot(seed.clone()));
+                        }
+                        agent_groups::CompanyAgentGroupsEvent::OpenConversation(chat_id) => {
+                            cx.emit(CompanyHomeEvent::OpenConversation(chat_id.clone()));
+                        }
+                    },
+                ));
+                panel.update(cx, |panel, cx| {
+                    panel.set_sessions_open(sessions, cx);
+                    panel.refresh(cx);
+                });
+                self.bots_panel = Some(panel);
+            }
+        } else if let Some(panel) = &self.bots_panel {
+            // An open room polls every few seconds; stop while it is hidden.
+            panel.update(cx, |panel, _| panel.pause());
+        }
+        if section == BotsSection::AgentChat && self.agent_chat_panel.is_none() {
             let composer = self.composer.clone();
             let panel = cx.new(|cx| agent_chat::CompanyAgentChatPage::new(composer, cx));
             self.agent_chat_events = Some(cx.subscribe(
                 &panel,
                 |this, _, event: &agent_chat::CompanyAgentChatEvent, cx| match event {
                     agent_chat::CompanyAgentChatEvent::OpenBots => {
-                        this.select_home_tab("home-bots-tab", cx);
+                        this.select_bots_section(agent_groups::BotsSection::Bots, cx);
                     }
                 },
             ));
@@ -540,9 +566,19 @@ impl CompanyHomePage {
         cx.notify();
     }
 
+    fn leave_bots(&mut self, cx: &mut Context<Self>) {
+        if self.bots_section.take().is_some() {
+            self.task_detail = None;
+        }
+        if let Some(panel) = &self.bots_panel {
+            panel.update(cx, |panel, _| panel.pause());
+        }
+    }
+
     fn select_task(&mut self, task_id: String, cx: &mut Context<Self>) {
         let state = self.state.clone();
-        let from_list = self.work_details_open;
+        let in_bots = self.bots_section.is_some();
+        let from_list = self.work_details_open || in_bots;
         let detail = cx.new(|cx| {
             tasks::TaskDetailPage::new(state, task_id, cx).with_back_label(if from_list {
                 "Back to tasks"
@@ -555,7 +591,9 @@ impl CompanyHomePage {
             move |this, _, event, cx| match event {
                 tasks::TaskDetailEvent::Back => {
                     this.task_detail = None;
-                    this.work_details_open = from_list;
+                    // Inside Bots the Tasks page is the list; outside it the
+                    // list is the Home work-details view.
+                    this.work_details_open = from_list && !in_bots;
                     cx.notify();
                 }
                 tasks::TaskDetailEvent::OpenRun(run_id) => {
@@ -585,6 +623,7 @@ impl CompanyHomePage {
             state,
             composer,
             home: None,
+            control: control::ControlState::default(),
             latest_run_by_task: std::collections::HashMap::new(),
             roster: None,
             company_name: None,
@@ -596,6 +635,7 @@ impl CompanyHomePage {
             task_detail_event: None,
             pulse: None,
             memory: None,
+            operational_health: None,
             error: None,
             status: None,
             path_input,
@@ -616,8 +656,7 @@ impl CompanyHomePage {
             overview_open: false,
             beads_open: false,
             traces_open: false,
-            agent_chat_open: false,
-            bots_open: false,
+            bots_section: None,
             beads_panel: None,
             traces_panel: None,
             agent_chat_panel: None,
@@ -661,7 +700,7 @@ impl CompanyHomePage {
         self.loading = true;
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let client = engine.client();
-            let (first_run, home, memory, pulse, roster, identity, workflows) = futures::join!(
+            let (first_run, home, memory, pulse, roster, identity, workflows, operational_health) = futures::join!(
                 client.call(methods::READ_COMPANY_FIRST_RUN, serde_json::json!({})),
                 client.call(methods::READ_COMPANY_HOME, serde_json::json!({})),
                 client.call(methods::READ_MEMORY_HEALTH, serde_json::json!({})),
@@ -669,6 +708,7 @@ impl CompanyHomePage {
                 client.call(methods::READ_COMPANY_AGENTS, serde_json::json!({})),
                 client.call(methods::READ_COMPANY_IDENTITY, serde_json::json!({})),
                 client.call(methods::READ_COMPANY_WORKFLOWS, serde_json::json!({})),
+                client.call(methods::READ_OPERATIONAL_HEALTH, serde_json::json!({})),
             );
             this.update(cx, |page, cx| {
                 page.loading = false;
@@ -714,6 +754,14 @@ impl CompanyHomePage {
                 }
                 page.memory = memory.ok().and_then(|v| serde_json::from_value(v).ok());
                 page.pulse = pulse.ok().and_then(|v| serde_json::from_value(v).ok());
+                match operational_health {
+                    Ok(value) if value.get("schema").and_then(serde_json::Value::as_str)
+                        == Some("hsm.company_os.operational_health.v1") => page.operational_health = Some(value),
+                    _ => {
+                        page.operational_health = None;
+                        unavailable.push("operational health");
+                    }
+                }
                 page.error = (!unavailable.is_empty()).then(|| format!(
                     "Could not refresh {}. Previously loaded records may be out of date. Refresh to retry.",
                     unavailable.join(", ")
@@ -1105,6 +1153,20 @@ impl CompanyHomePage {
             .into_any_element()
     }
 
+    fn open_activity_record(&mut self, activity: ActivityProjection, cx: &mut Context<Self>) {
+        if activity.evidence_id.is_some() || activity.source_path.is_some() {
+            self.open_evidence(activity, cx);
+        } else if activity.origin.as_deref() == Some("system") {
+            if let Some(subject_id) = activity.subject_id {
+                match activity.subject_type.as_deref() {
+                    Some("task") => self.select_task(subject_id, cx),
+                    Some("agent_run") => cx.emit(CompanyHomeEvent::OpenRun(subject_id)),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     fn render_activity(
         rows: &[ActivityProjection],
         theme: &Theme,
@@ -1122,8 +1184,13 @@ impl CompanyHomePage {
             .flex_col()
             .gap(px(7.0))
             .children(rows.iter().take(20).map(|row| {
-                let openable = row.evidence_id.is_some() || row.source_path.is_some();
+                let openable = row.evidence_id.is_some()
+                    || row.source_path.is_some()
+                    || (row.origin.as_deref() == Some("system")
+                        && row.subject_id.is_some()
+                        && matches!(row.subject_type.as_deref(), Some("task" | "agent_run")));
                 let activity = row.clone();
+                let key_activity = activity.clone();
                 let mut item = div()
                     .id(SharedString::from(format!(
                         "company-activity-{}",
@@ -1156,6 +1223,14 @@ impl CompanyHomePage {
                                     .text_color(theme.text)
                                     .child(SharedString::from(user_facing_title(&row.summary))),
                             )
+                            .when_some(ux_context::contribution_context(row), |el, contribution| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child(SharedString::from(contribution)),
+                                )
+                            })
                             .child(
                                 div()
                                     .text_size(px(10.0))
@@ -1171,10 +1246,23 @@ impl CompanyHomePage {
                     );
                 if openable {
                     item = item
+                        .role(gpui::Role::Button)
+                        .aria_label(SharedString::from(format!(
+                            "Review record: {}",
+                            user_facing_title(&row.summary)
+                        )))
+                        .tab_index(0)
                         .cursor_pointer()
                         .hover(|style| style.bg(theme.glass_hover()))
+                        .focus_visible(|style| style.bg(theme.element_active))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_evidence(activity.clone(), cx)
+                            this.open_activity_record(activity.clone(), cx)
+                        }))
+                        .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                                cx.stop_propagation();
+                                this.open_activity_record(key_activity.clone(), cx);
+                            }
                         }))
                         .child(
                             crate::icons::icon(crate::icons::DOCUMENT)
@@ -1497,10 +1585,13 @@ impl CompanyHomePage {
 
 #[allow(dead_code)]
 mod agent_adapt;
+mod control;
+pub(crate) mod task_workspace;
 mod agent_builder;
 mod agent_capabilities;
 mod agent_chat;
 mod agent_groups;
+mod world;
 pub(crate) use agent_groups::BotChatSeed;
 mod agent_settings;
 mod agent_work;
@@ -1515,6 +1606,7 @@ mod queue;
 mod recovery;
 mod reporting;
 mod traces;
+mod ux_context;
 pub(crate) use agent_work::AgentWorkEvent;
 pub(crate) mod tasks;
 pub use lessons::LessonsPage;
@@ -4144,6 +4236,7 @@ mod tests {
         panel.update(cx, |_, cx| {
             cx.emit(super::agent_groups::CompanyAgentGroupsEvent::ChatWithBot(
                 super::BotChatSeed {
+                    agent_id: "a-2".into(),
                     name: "Hermes".into(),
                     handle: "@hermes".into(),
                     title: None,
@@ -4161,7 +4254,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn closing_bots_returns_to_the_zeron_shell(cx: &mut gpui::TestAppContext) {
+    fn closing_bots_returns_to_home(cx: &mut gpui::TestAppContext) {
         use gpui::AppContext as _;
 
         cx.update(|cx| {
@@ -4176,7 +4269,6 @@ mod tests {
         let panel = window
             .update(cx, |page, _, cx| {
                 page.select_home_tab("home-bots-tab", cx);
-                assert!(page.showing_bots_surface(), "Bots takes the whole window");
                 page.bots_panel.clone().expect("Bots panel is created")
             })
             .unwrap();
@@ -4188,11 +4280,64 @@ mod tests {
 
         window
             .update(cx, |page, _, _| {
-                assert!(
-                    !page.showing_bots_surface(),
-                    "closing Bots must hand the window back to the Zeron shell"
-                );
+                assert_eq!(page.bots_section(), None, "closing Bots returns to Home");
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_bots_bottom_bar_switches_pages_without_leaving_bots(cx: &mut gpui::TestAppContext) {
+        use super::agent_groups::BotsSection;
+        use gpui::AppContext as _;
+
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(crate::theme::Theme::default());
+        });
+        let (home, cx) = cx.add_window_view(|_, cx| {
+            let state = cx.new(|_| crate::state::AppState::new());
+            let composer = cx.new(|cx| crate::composer::Composer::new(state.clone(), cx));
+            let mut page = super::CompanyHomePage::new(state, composer, cx);
+            page.select_home_tab("home-bots-tab", cx);
+            page
+        });
+        let left_home = std::rc::Rc::new(std::cell::Cell::new(false));
+        let sink = left_home.clone();
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&home, move |_, event: &super::CompanyHomeEvent, _| {
+                if matches!(event, super::CompanyHomeEvent::OpenModelChat) {
+                    sink.set(true);
+                }
+            })
+        });
+
+        for (button, section) in [
+            ("bots-home-nav-tasks", BotsSection::Tasks),
+            ("bots-home-nav-agentchat", BotsSection::AgentChat),
+            ("bots-home-nav-sessions", BotsSection::Sessions),
+            ("bots-home-nav-bots", BotsSection::Bots),
+        ] {
+            cx.update(|window, cx| window.draw(cx).clear());
+            let bounds = cx
+                .debug_bounds(button)
+                .unwrap_or_else(|| panic!("{button} is on screen"));
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            home.update(cx, |page, _| {
+                assert_eq!(
+                    page.bots_section(),
+                    Some(section),
+                    "{button} must switch the page inside Bots"
+                );
+            });
+        }
+        assert!(
+            !left_home.get(),
+            "only the compose button may open a new chat"
+        );
+
+        cx.update(|window, cx| window.draw(cx).clear());
+        let compose = cx.debug_bounds("bots-home-nav-compose").unwrap();
+        cx.simulate_click(compose.center(), gpui::Modifiers::default());
+        assert!(left_home.get(), "compose starts a new chat");
     }
 }

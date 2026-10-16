@@ -27,6 +27,8 @@
 //!   others queue steers and deliver them as the next `session/prompt` at the
 //!   turn boundary. The session stays parked between turns while the
 //!   steering mailbox lives.
+//! - Turn stop ([`crate::TurnControl::stop_turn`]): `session/cancel` settles
+//!   the prompt `cancelled`; the agent and its session take the next prompt.
 //! - Interrupt: `session/cancel`, escalating SIGTERM → SIGKILL; the stream
 //!   always ends with `Done { status: Interrupted }`.
 
@@ -53,10 +55,12 @@ use tokio::io::AsyncBufReadExt;
 use tokio::sync::mpsc;
 
 use company_os_viewport::{events_from_acp_update, sanitize_agent_events};
+#[cfg(test)]
+use zeron_proto::TodoItem;
 use zeron_proto::{
     AgentEvent, DoneStatus, HarnessId, Model, ModelOption, ModelOptionChoice, ModelReadiness,
-    ProviderErrorClass, ReasoningLevel, RunRequest, SlashCommand, SteeringMode, TodoItem,
-    ToolCall, UserInputAnswer, UserInputQuestion,
+    ProviderErrorClass, ReasoningLevel, RunRequest, SlashCommand, SteeringMode, ToolCall,
+    UserInputAnswer, UserInputQuestion,
 };
 
 use crate::company_auth::{
@@ -1590,6 +1594,12 @@ fn governed_catalog(harness: HarnessId, discovered: Vec<Model>) -> Vec<Model> {
         HarnessId::OpenRouter => crate::governed_catalog::GovernedHarness::OpenRouter,
         HarnessId::Pi => crate::governed_catalog::GovernedHarness::Pi,
         HarnessId::Omp => crate::governed_catalog::GovernedHarness::Omp,
+        HarnessId::CompanyOs => {
+            return crate::governed_catalog::company_os_catalog(
+                (company_os_spec().models)(),
+                discovered,
+            );
+        }
         _ => return Vec::new(),
     };
     crate::governed_catalog::catalog_for_harness(harness, discovered)
@@ -1818,7 +1828,7 @@ pub struct AcpHarness {
     /// Retain successful catalogs per credential/binary context through outages.
     models_cache: crate::catalog::Catalog,
     workspace_commands: crate::skills::CommandDiscovery,
-    devin_models: devin_models::Catalog,
+    devin_models: std::sync::Arc<devin_models::Catalog>,
 }
 
 /// The only environment contract a provider broker receives. The values are
@@ -2022,7 +2032,7 @@ impl AcpHarness {
             commands: tokio::sync::OnceCell::new(),
             models_cache: crate::catalog::Catalog::default(),
             workspace_commands: crate::skills::CommandDiscovery::default(),
-            devin_models: devin_models::Catalog::default(),
+            devin_models: Default::default(),
         }
     }
 
@@ -2323,7 +2333,11 @@ impl AcpHarness {
     pub fn launch_command(&self) -> Result<(PathBuf, Vec<String>), HarnessError> {
         match self.resolve_launch()? {
             Launch::Program(program, args) => Ok((program, args)),
-            Launch::Managed { pin, bin_name, args } => {
+            Launch::Managed {
+                pin,
+                bin_name,
+                args,
+            } => {
                 let entry = crate::adapter_install::installed_entry(&pin, bin_name)
                     .or_else(crate::adapter_install::find_npm)
                     .ok_or_else(|| HarnessError::NotInstalled(self.spec.install_hint.into()))?;
@@ -2532,6 +2546,74 @@ impl AcpHarness {
         })
     }
 
+    /// The governed catalog a picker or a turn may select from, without
+    /// readiness decoration. Never launches the provider broker: outside an
+    /// admitted run the broker has no grant and every provider launch is
+    /// refused, so the catalog is static or from free-model discovery only.
+    async fn governed_catalog_models(&self, provider: HarnessId) -> Vec<Model> {
+        if !matches!(
+            self.spec.id,
+            HarnessId::OpenRouter | HarnessId::Pi | HarnessId::Omp | HarnessId::CompanyOs
+        ) {
+            crate::governed_catalog::governed_static_catalog((self.spec.models)())
+        } else {
+            // Governed free-model discovery, cached like the native
+            // catalog but never erroring: on discovery failure the
+            // durable free-model router is retained.
+            self.models_cache
+                .get_with_timeout(
+                    false,
+                    self.model_discovery_timeout * 3 + Duration::from_secs(1),
+                    || self.model_context().map(|c| c.unwrap().key()),
+                    || async {
+                        let discovered =
+                            crate::compatible::discover_openrouter_free_models().await;
+                        let models = match discovered {
+                            Ok(discovered) => {
+                                if self.spec.id == HarnessId::OpenRouter
+                                    && provider == HarnessId::Omp
+                                {
+                                    crate::governed_catalog::openrouter_via_omp_catalog(
+                                        discovered,
+                                    )
+                                } else {
+                                    governed_catalog(self.spec.id, discovered)
+                                }
+                            }
+                            Err(error) => {
+                                tracing::debug!(
+                                    target: "zeron_harness::acp",
+                                    %error,
+                                    "governed OpenRouter free-model discovery unavailable; retaining the durable free-model router"
+                                );
+                                if self.spec.id == HarnessId::OpenRouter
+                                    && provider == HarnessId::Omp
+                                {
+                                    crate::governed_catalog::openrouter_via_omp_catalog(
+                                        Vec::new(),
+                                    )
+                                } else {
+                                    governed_catalog(self.spec.id, Vec::new())
+                                }
+                            }
+                        };
+                        Ok(models)
+                    },
+                )
+                .await
+                .map(|catalog| catalog.models)
+                .unwrap_or_else(|_| {
+                    if self.spec.id == HarnessId::OpenRouter
+                        && provider == HarnessId::Omp
+                    {
+                        crate::governed_catalog::openrouter_via_omp_catalog(Vec::new())
+                    } else {
+                        governed_catalog(self.spec.id, Vec::new())
+                    }
+                })
+        }
+    }
+
     async fn admit_governed_runtime(
         &self,
         model: Option<&str>,
@@ -2593,10 +2675,15 @@ impl AcpHarness {
                 }
             })
         };
-        if let Some(selected) = canonical_model.as_deref()
-            && self.governed_provider.is_some()
+        if let (Some(selected), Some(provider)) =
+            (canonical_model.as_deref(), self.governed_provider)
         {
-            let catalog = self.models().await?;
+            // Membership only. `models()` decorates every catalog family with a
+            // broker readiness probe and repeats the policy preflight; a turn
+            // needs neither: the selected model is probed just below and run
+            // admission re-checks the runtime policy before issuing the grant.
+            self.resolve_launch()?;
+            let catalog = self.governed_catalog_models(provider).await;
             if !catalog.iter().any(|model| model.id == selected) {
                 return Err(HarnessError::Protocol(format!(
                     "model `{selected}` is not in the governed catalog for {:?}",
@@ -2610,7 +2697,7 @@ impl AcpHarness {
                 .ok_or_else(|| HarnessError::Protocol("unsupported governed provider".into()))?;
             let broker = self.launch_program()?;
             let readiness =
-                crate::runtime_policy::probe_model_readiness(&broker, provider, model).await;
+                crate::runtime_policy::turn_model_readiness(&broker, provider, model).await;
             if let Some(message) = crate::runtime_policy::unavailable_readiness_message(&readiness)
             {
                 return Err(HarnessError::Protocol(format!(
@@ -2840,8 +2927,7 @@ impl AcpHarness {
             Launch::Archive { entry, args } => (entry, args),
             Launch::Managed { .. } => {
                 return Err(HarnessError::Protocol(
-                    "governed providers must launch through the Company OS provider broker"
-                        .into(),
+                    "governed providers must launch through the Company OS provider broker".into(),
                 ));
             }
         };
@@ -3338,6 +3424,24 @@ impl Harness for AcpHarness {
         // quiet watchdog must not park a still-pending model request either.
         true
     }
+    /// `session/cancel` settles the prompt `cancelled`; the agent process
+    /// and its session take the next `session/prompt`.
+    fn stops_turn_in_place(&self) -> bool {
+        true
+    }
+    /// The session's model, effort and model options are selected over the
+    /// protocol (`session/set_model`, `session/set_config_option`), so a
+    /// change applies between turns without a new agent. Clearing one back
+    /// to the agent's default cannot be expressed that way.
+    fn reconfigures_in_place(&self, live: &RunRequest, next: &RunRequest) -> bool {
+        live.cwd == next.cwd
+            && (next.model.is_some() || live.model.is_none())
+            && (next.reasoning.is_some() || live.reasoning.is_none())
+            && live
+                .model_options
+                .keys()
+                .all(|key| next.model_options.contains_key(key))
+    }
 
     fn supports_steering(&self) -> bool {
         self.spec.id != HarnessId::CompanyOs && self.governed_provider.is_none()
@@ -3429,6 +3533,14 @@ impl Harness for AcpHarness {
     }
     async fn model_catalog(&self, force: bool) -> Result<crate::ModelCatalog, HarnessError> {
         self.model_context()?.unwrap().log();
+        if let Some(provider) = self.governed_provider {
+            // An ungranted broker launch is always refused; probing it only
+            // burns the discovery timeout (three times, with retries).
+            return Ok(crate::ModelCatalog {
+                models: self.governed_catalog_models(provider).await,
+                source: "static",
+            });
+        }
         self.models_cache
             .get_with_timeout(
                 force,
@@ -3452,8 +3564,7 @@ impl Harness for AcpHarness {
             Launch::Program(program, _) | Launch::Archive { entry: program, .. } => program,
             Launch::Managed { .. } => {
                 return Err(HarnessError::Protocol(
-                    "governed providers must launch through the Company OS provider broker"
-                        .into(),
+                    "governed providers must launch through the Company OS provider broker".into(),
                 ));
             }
         };
@@ -3461,67 +3572,7 @@ impl Harness for AcpHarness {
         // Company OS agent_run merely to populate a picker; the broker's
         // runtime grant is created only by `run` below.
         if let Some(provider) = self.governed_provider {
-            let models = if !matches!(
-                self.spec.id,
-                HarnessId::OpenRouter | HarnessId::Pi | HarnessId::Omp
-            ) {
-                crate::governed_catalog::governed_static_catalog((self.spec.models)())
-            } else {
-                // Governed free-model discovery, cached like the native
-                // catalog but never erroring: on discovery failure the
-                // durable free-model router is retained.
-                self.models_cache
-                    .get_with_timeout(
-                        false,
-                        self.model_discovery_timeout * 3 + Duration::from_secs(1),
-                        || self.model_context().map(|c| c.unwrap().key()),
-                        || async {
-                            let discovered =
-                                crate::compatible::discover_openrouter_free_models().await;
-                            let models = match discovered {
-                                Ok(discovered) => {
-                                    if self.spec.id == HarnessId::OpenRouter
-                                        && provider == HarnessId::Omp
-                                    {
-                                        crate::governed_catalog::openrouter_via_omp_catalog(
-                                            discovered,
-                                        )
-                                    } else {
-                                        governed_catalog(self.spec.id, discovered)
-                                    }
-                                }
-                                Err(error) => {
-                                    tracing::debug!(
-                                        target: "zeron_harness::acp",
-                                        %error,
-                                        "governed OpenRouter free-model discovery unavailable; retaining the durable free-model router"
-                                    );
-                                    if self.spec.id == HarnessId::OpenRouter
-                                        && provider == HarnessId::Omp
-                                    {
-                                        crate::governed_catalog::openrouter_via_omp_catalog(
-                                            Vec::new(),
-                                        )
-                                    } else {
-                                        governed_catalog(self.spec.id, Vec::new())
-                                    }
-                                }
-                            };
-                            Ok(models)
-                        },
-                    )
-                    .await
-                    .map(|catalog| catalog.models)
-                    .unwrap_or_else(|_| {
-                        if self.spec.id == HarnessId::OpenRouter
-                            && provider == HarnessId::Omp
-                        {
-                            crate::governed_catalog::openrouter_via_omp_catalog(Vec::new())
-                        } else {
-                            governed_catalog(self.spec.id, Vec::new())
-                        }
-                    })
-            };
+            let models = self.governed_catalog_models(provider).await;
             let provider = crate::runtime_policy::broker_provider_name(provider)
                 .ok_or_else(|| HarnessError::Protocol("unsupported governed provider".into()))?;
             let provider_readiness =
@@ -3561,6 +3612,10 @@ impl Harness for AcpHarness {
         &self,
         cwd: &std::path::Path,
     ) -> Result<Option<Vec<zeron_proto::invocation::Skill>>, HarnessError> {
+        if self.governed_provider.is_some() {
+            self.resolve_launch()?;
+            return crate::skills::discover(self.id(), cwd).await.map(Some);
+        }
         let (mut skills, commands) = tokio::try_join!(
             crate::skills::discover(self.id(), cwd),
             self.workspace_commands
@@ -3598,6 +3653,10 @@ impl Harness for AcpHarness {
     }
 
     async fn commands_for(&self, cwd: &std::path::Path) -> Result<Vec<SlashCommand>, HarnessError> {
+        if self.governed_provider.is_some() {
+            // As in `commands`: discovery must not launch an ungranted broker.
+            return self.commands().await;
+        }
         let discovered = self
             .workspace_commands
             .get(cwd, self.discover_commands(Some(cwd)))
@@ -3671,18 +3730,19 @@ impl Harness for AcpHarness {
         let (client, incoming) =
             client_with_sign_in_prompt(stdin, stdout, self.spec.id, &sign_in_prompted);
         let (event_tx, event_rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(256);
-        let devin_selection = match request.model.as_deref() {
-            Some(model) if self.spec.id == HarnessId::Devin => {
-                let (exe, _) = self.resolve_program(false).await?;
-                let selection = self
-                    .devin_models
-                    .selection(
-                        &exe,
-                        self.model_discovery_timeout,
-                        model,
-                        &request.model_options,
-                    )
-                    .await;
+        let devin_catalog = if self.spec.id == HarnessId::Devin {
+            let (exe, _) = self.resolve_program(false).await?;
+            Some(DevinCatalog {
+                catalog: self.devin_models.clone(),
+                exe,
+                timeout: self.model_discovery_timeout,
+            })
+        } else {
+            None
+        };
+        let devin_selection = match (request.model.as_deref(), &devin_catalog) {
+            (Some(model), Some(devin)) => {
+                let selection = devin.selection(model, &request.model_options).await;
                 if selection.is_none() && model == devin_models::FUSION {
                     let chosen = |key: &str| {
                         request
@@ -3717,6 +3777,7 @@ impl Harness for AcpHarness {
             prompt_complete_extension: self.spec.prompt_complete_extension,
             preempt_steers: self.spec.steering_mode == SteeringMode::StepBoundary,
             devin_selection,
+            devin_catalog,
             resend_unstarted: self.spec.drops_unstarted_cancelled_prompt,
             prompt_stall: self.spec.prompt_stall,
             stall_hint: self.spec.stall_hint,
@@ -3762,6 +3823,8 @@ struct Session {
     preempt_steers: bool,
     /// Devin: the requested model's catalog group (see `devin_models`).
     devin_selection: Option<devin_models::Selection>,
+    /// Devin: the catalog a later model switch selects its group from.
+    devin_catalog: Option<DevinCatalog>,
     /// See `AcpAgentSpec::drops_unstarted_cancelled_prompt`.
     resend_unstarted: bool,
     prompt_stall: Option<Duration>,
@@ -3778,6 +3841,33 @@ struct Session {
     stderr_tail: crate::StderrTail,
     governed_runtime: Option<GovernedRuntime>,
     sign_in_prompted: CancellationToken,
+}
+
+/// Devin's model catalog, for selecting a model's group on the live session.
+struct DevinCatalog {
+    catalog: std::sync::Arc<devin_models::Catalog>,
+    exe: PathBuf,
+    timeout: Duration,
+}
+
+impl DevinCatalog {
+    async fn selection(
+        &self,
+        model: &str,
+        options: &serde_json::Map<String, Value>,
+    ) -> Option<devin_models::Selection> {
+        self.catalog
+            .selection(&self.exe, self.timeout, model, options)
+            .await
+    }
+}
+
+/// How a session selects a run's model, effort and model options.
+#[derive(Clone, Copy)]
+struct ConfigRules {
+    harness: HarnessId,
+    effort_in_model_id: bool,
+    effort_values: fn(Option<ReasoningLevel>, Option<&str>) -> Vec<&'static str>,
 }
 
 fn initialize_params(harness: HarnessId) -> Value {
@@ -4061,6 +4151,7 @@ fn is_model_config_option(session_response: &Value, config_id: &str) -> bool {
 /// Matched against advertised values and skipped when already current. Pure
 /// so it's testable; the returned value is the request's flattened `value`
 /// payload (select: `{"value": id}`, boolean: `{"type":"boolean","value": b}`).
+#[cfg(test)]
 fn config_option_sets(
     session_response: &Value,
     model: Option<&str>,
@@ -4191,6 +4282,7 @@ fn config_option_sets_for(
     sets
 }
 
+#[cfg(test)]
 fn governed_permission_mode_set(
     session_response: &Value,
     provider: &str,
@@ -4264,6 +4356,7 @@ fn governed_permission_mode_set(
     }
 }
 
+#[cfg(test)]
 fn verified_governed_native_contract(
     session_response: &Value,
     provider: &str,
@@ -4294,39 +4387,11 @@ fn verified_governed_native_contract(
     }
 }
 
-/// Every model value the session's config options advertise, for refusal
-/// messages — so a warrant failure names what WAS available instead of
-/// leaving the operator to guess.
-fn advertised_model_values(session_response: &Value) -> String {
-    let values: Vec<&str> = session_response
-        .get("configOptions")
-        .and_then(Value::as_array)
-        .map(|options| {
-            options
-                .iter()
-                .filter(|option| option.get("category").and_then(Value::as_str) == Some("model"))
-                .flat_map(|option| {
-                    option
-                        .get("options")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|choice| choice.get("value").and_then(Value::as_str))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if values.is_empty() {
-        "none — the session listed no selectable model options".to_owned()
-    } else {
-        values.join(", ")
-    }
-}
-
 /// Return the exact model-setting warrant advertised by an ACP session.
 /// Governed Codex/Claude runs use this stricter seam instead of the family
 /// fallback intended for older direct adapters: Company OS may receipt only
 /// the model it can prove the provider accepted.
+#[cfg(test)]
 fn exact_model_config_warrant(
     session_response: &Value,
     requested: &str,
@@ -4672,6 +4737,7 @@ async fn governed_turn_outcome(
     }
 }
 
+#[cfg(test)]
 fn company_os_authorization_required(harness: HarnessId, error: &HarnessError) -> bool {
     harness == HarnessId::CompanyOs
         && error.to_string().contains(
@@ -4679,27 +4745,9 @@ fn company_os_authorization_required(harness: HarnessId, error: &HarnessError) -
         )
 }
 
-fn company_os_review_url() -> String {
-    let base = [
-        "COMPANY_OS_DESKTOP_COMPANY_CONSOLE_URL",
-        "HSM_COMPANY_CONSOLE_URL",
-        "HSM_CONSOLE_URL",
-    ]
-    .into_iter()
-    .find_map(env_non_empty)
-    .unwrap_or_else(|| "http://127.0.0.1:3050".to_owned());
-    company_os_review_url_for_base(&base)
-}
-
+#[cfg(test)]
 fn company_os_review_url_for_base(base: &str) -> String {
     format!("{}/workspace/governance", base.trim_end_matches('/'))
-}
-
-fn env_non_empty(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
 }
 
 /// One turn: `session/prompt` whose response (the `stopReason`) ends it.
@@ -6293,10 +6341,11 @@ fn track_open_tools(ev: &AgentEvent, open_tools: &mut std::collections::HashSet<
 /// Cursor's ACP extension methods (`https://cursor.com/docs/cli/acp`).
 /// `ask_question` and `create_plan` BLOCK the agent until answered, so every
 /// one of these gets a response even when zeron has nothing to do with it.
-const CURSOR_ASK_QUESTION: &str = "cursor/ask_question";
 const CURSOR_CREATE_PLAN: &str = "cursor/create_plan";
 const CURSOR_UPDATE_TODOS: &str = "cursor/update_todos";
+#[cfg(test)]
 const CURSOR_TASK: &str = "cursor/task";
+#[cfg(test)]
 const CURSOR_GENERATE_IMAGE: &str = "cursor/generate_image";
 
 /// Stable chip ids so repeated todo/plan updates refresh in place, matching
@@ -6319,12 +6368,14 @@ fn cursor_notification_events(method: &str, params: &Value) -> Vec<AgentEvent> {
 /// One `cursor/ask_question` entry: the zeron-side question plus what is
 /// needed to answer it — the wire id, and the label→optionId table (zeron's
 /// input bridge speaks labels, cursor expects option ids).
+#[cfg(test)]
 struct CursorQuestion {
     wire_id: String,
     question: UserInputQuestion,
     choices: Vec<(String, String)>,
 }
 
+#[cfg(test)]
 fn cursor_questions(params: &Value) -> Vec<CursorQuestion> {
     let header = params
         .get("title")
@@ -6382,6 +6433,7 @@ fn cursor_questions(params: &Value) -> Vec<CursorQuestion> {
 /// Chosen labels → the `answered` outcome. Nothing recognisable coming back
 /// (dropped resolver, unknown labels) degrades to `cancelled` so the agent
 /// unblocks without zeron inventing a pick.
+#[cfg(test)]
 fn cursor_answer_outcome(asked: &[CursorQuestion], answers: &[UserInputAnswer]) -> Value {
     let picked: Vec<Value> = asked
         .iter()
@@ -6409,18 +6461,6 @@ fn cursor_answer_outcome(asked: &[CursorQuestion], answers: &[UserInputAnswer]) 
     } else {
         json!({ "outcome": { "outcome": "answered", "answers": picked } })
     }
-}
-
-/// True for the session's terminal accounting frame: a `usage_update`
-/// carrying `cost`, which claude-agent-acp derives once per turn from the
-/// CLI's result message — the turn-is-over tell that survives even when the
-/// prompt response itself is dropped (the starved-turn bug).
-fn is_turn_end_cost_update(params: &Value, session_id: &str) -> bool {
-    params.get("sessionId").and_then(Value::as_str) == Some(session_id)
-        && params.get("update").is_some_and(|u| {
-            u.get("sessionUpdate").and_then(Value::as_str) == Some("usage_update")
-                && u.get("cost").is_some()
-        })
 }
 
 /// Bounded, provider-neutral evidence attached to the nonterminal Company OS
@@ -6719,12 +6759,13 @@ async fn run_session_inner(
         mut incoming,
         event_tx,
         controls,
-        request,
+        mut request,
         harness,
         agent_name,
         prompt_complete_extension,
         preempt_steers,
         devin_selection,
+        devin_catalog,
         resend_unstarted,
         prompt_stall,
         stall_hint,
@@ -6741,10 +6782,12 @@ async fn run_session_inner(
         sign_in_prompted,
     } = session;
     let RunControls {
+        realtime: _,
         execution_lease: _execution_lease,
         request_input,
         mut steering,
         interrupt,
+        turn: turn_control,
     } = controls;
     let request_input = std::sync::Arc::new(request_input);
     let mut mcp_audit = match McpCallAuditCursor::for_runtime(governed_runtime) {
@@ -6834,76 +6877,6 @@ async fn run_session_inner(
                 "session/new returned no sessionId".into(),
             ));
         }
-        // Devin selects one advertised member of the requested model's group;
-        // effort and speed baked into a saved id apply unless the run chose
-        // its own.
-        let mut request = request.clone();
-        if harness == HarnessId::Devin
-            && let Some(model) = request.model.clone()
-        {
-            let selection = devin_selection.clone().unwrap_or_default();
-            let advertised = devin_models::wait_for_model(
-                &client,
-                &mut incoming,
-                &session_id,
-                &mut session_response,
-                &model,
-                &selection.members,
-            )
-            .await?;
-            request.model = Some(advertised);
-            if request.reasoning.is_none() {
-                request.reasoning = selection.effort;
-            }
-            if selection.fast && !request.model_options.contains_key("speed") {
-                request
-                    .model_options
-                    .insert("speed".into(), Value::String("fast".into()));
-            }
-        }
-        // ACP has had two model-selection surfaces. Newer config-option agents
-        // use category=model below; Grok Build currently advertises only the
-        // first-class `models` state and requires `session/set_model`. Other
-        // ACP clients follow the same split. Unlike the best-effort auxiliary options,
-        // an explicit model switch is strict: prompting with a different
-        // model than the picker shows is worse than surfacing the RPC error.
-        let requested_model: Option<String> = match request.model.as_deref() {
-            Some(model) if effort_in_model_id => Some(effort_variant_id(
-                &session_response,
-                model,
-                request.reasoning,
-            )),
-            model => model.map(str::to_owned),
-        };
-        if harness == HarnessId::Antigravity {
-            validate_config_model_selection(
-                &session_response,
-                requested_model.as_deref(),
-                &request.model_options,
-            )?;
-        }
-        if let Some(model) =
-            first_class_model_change(&session_response, requested_model.as_deref())?
-        {
-            request_draining(
-                &client,
-                &mut incoming,
-                "session/set_model",
-                json!({
-                    "sessionId": session_id,
-                    "modelId": model,
-                }),
-            )
-            .await
-            .map_err(|error| {
-                HarnessError::Protocol(format!("agent rejected model switch to {model}: {error}"))
-            })?;
-        }
-        // Apply the run's model + effort + model options through the
-        // session's advertised config options. Best-effort for effort and
-        // traits: a rejected auxiliary set is logged and the agent default
-        // runs.
-        let efforts = effort_values(request.reasoning, request.model.as_deref());
         let session_commands = scan_available_commands(&session_response);
         let init_commands = if session_commands.is_empty() {
             init_commands
@@ -6911,7 +6884,7 @@ async fn run_session_inner(
             session_commands
         };
         let mut options_snapshot = session_response;
-        let mut native_action_contract = NativeActionContract::PermissionMediated;
+        let native_action_contract = NativeActionContract::PermissionMediated;
         let mut sets = config_option_sets_for(
             &options_snapshot,
             requested_model.as_deref(),
@@ -7159,6 +7132,9 @@ async fn run_session_inner(
     let mut governed_receipt_failed = false;
     let mut governed_turn_sequence = 0_u64;
     let mut interrupt_sent = false;
+    // A turn stop (`TurnControl::stop_turn`) in flight: `session/cancel`
+    // ends the prompt and the session stays up for the next one.
+    let mut stopping = false;
     let mut done_current = false;
     let mut done_after_interrupt = false;
     let mut escalation_target = None;
@@ -7178,19 +7154,6 @@ async fn run_session_inner(
     // the queued steer is promoted to a fresh turn.
     const STARVE_GRACE: Duration = Duration::from_secs(2);
     let mut starve_deadline: Option<tokio::time::Instant> = None;
-    // Deterministic turn-end hint (claude-agent-acp, verified against
-    // 0.66.0): the adapter derives exactly one cost-bearing `usage_update`
-    // per turn from the CLI's terminal result — INCLUDING turns whose
-    // prompt response it then drops (the starve above; the cost frame and
-    // the response share a timestamp in every healthy trace). While our
-    // prompt is outstanding, that update means the turn is already over:
-    // give the real response a short head start (it lands within
-    // milliseconds when it lands at all), then settle via the recovery arm.
-    // This is what keeps a dropped reply's stuck-Working window near zero
-    // instead of watchdog-length. Gated to Claude — the one adapter whose
-    // cost semantics are verified end-of-turn-only.
-    const COST_HINT_GRACE: Duration = Duration::from_secs(1);
-    let cost_hint_enabled = false;
     // BLANKET dropped-reply settle, adapter-agnostic: any ACP agent whose
     // prompt response goes missing must not strand the turn. Signals that
     // exist in core ACP stand in for the adapter-specific cost frame: once
@@ -7216,7 +7179,6 @@ async fn run_session_inner(
     // Silence is not a turn boundary. The retired env knob is intentionally
     // ignored: a slow model may pause after text, tools, or usage and still
     // own the outstanding ACP prompt.
-    let quiet_settle: Option<Duration> = None;
     let mut last_update_at = tokio::time::Instant::now();
     let mut open_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut turn_receipt = TurnReceiptEvidence::default();
@@ -7235,6 +7197,32 @@ async fn run_session_inner(
     const BUSY_RECENT: Duration = Duration::from_secs(3);
     const CANCEL_FLUSH: Duration = Duration::from_secs(2);
     let mut cancel_flush_deadline: Option<tokio::time::Instant> = None;
+    // When our last prompt settled. Only traffic arriving past it (and past
+    // the settled turn's own trailing frames) is an unowned turn: counting
+    // the tail of our own turn as "busy" cancelled an idle session for every
+    // prompt sent within BUSY_RECENT of the last one — and an idle-session
+    // cancel is not harmless (Hermes 0.20 fails the next prompt with an
+    // internal error).
+    const OWN_TAIL: Duration = Duration::from_millis(500);
+    let mut prompt_settled_at: Option<tokio::time::Instant> = None;
+    // Messages that change the model, effort or options: the session takes a
+    // change only between turns, so one sent mid-turn waits here — and the
+    // messages after it in the mailbox wait behind it — until the session is
+    // quiet. `released` hands the next one to the steering branch.
+    let mut deferred: VecDeque<crate::SteerMessage> = VecDeque::new();
+    let mut released: Option<crate::SteerMessage> = None;
+    macro_rules! quiet {
+        () => {
+            turn.is_none()
+                && cancel_flush_deadline.is_none()
+                && queued_steers.is_empty()
+                && steering_call.is_none()
+                && steer_backlog.is_empty()
+                && open_tools.is_empty()
+                && !(last_update_at.elapsed() < BUSY_RECENT
+                    && prompt_settled_at.is_none_or(|settled| last_update_at > settled + OWN_TAIL))
+        };
+    }
 
     let mut child_exit = None;
     let mut exit_drain_deadline = None;
@@ -7269,6 +7257,10 @@ async fn run_session_inner(
                 if res.is_err() && client.is_closed() {
                     break 'main;
                 }
+                prompt_settled_at = Some(tokio::time::Instant::now());
+                // The settled prompt's tool calls are over with it; a tool
+                // still reported open would read as an unowned turn.
+                open_tools.clear();
                 starve_deadline = None;
                 prompt_stall_deadline = None;
                 if let Some(id) = current_prompt_id.take() {
@@ -7303,7 +7295,7 @@ async fn run_session_inner(
                             .to_owned(),
                         Ok(Err(_)) | Err(_) => "promptRequired".to_owned(),
                     };
-                    if interrupted {
+                    if interrupted || stopping {
                         // Winding down; abandoned like any queued steer.
                     } else if outcome != "promptRequired" {
                         let (prev, next) = rotate(&mut assistant_message_id);
@@ -7423,8 +7415,10 @@ async fn run_session_inner(
                 }
                 // A steer preempted this turn: the session lives on and the
                 // steers continue it below, so there is no turn end to report.
+                let stopped = std::mem::take(&mut stopping);
                 let preempted = std::mem::take(&mut preempt_sent)
                     && !interrupted
+                    && !stopped
                     && res.is_ok()
                     && !queued_steers.is_empty();
                 preempt_pending = false;
@@ -7460,7 +7454,7 @@ async fn run_session_inner(
                     {
                         break 'main;
                     }
-                    if interrupted || res.is_err() {
+                    if interrupted || (res.is_err() && !stopped) {
                         break 'main;
                     }
                 }
@@ -7780,9 +7774,9 @@ async fn run_session_inner(
                         "promptRequired".to_owned()
                     }
                 };
-                if interrupted {
-                    // The run is winding down; the steer is abandoned like
-                    // any queued steer at interrupt.
+                if interrupted || stopping {
+                    // The run is winding down, or its turn stopping: the
+                    // steer is abandoned like any queued steer.
                 } else if outcome != "promptRequired" {
                     // Injected into a live turn → a Steered boundary. But if
                     // the turn ended while the call was in flight, the
@@ -8064,8 +8058,70 @@ async fn run_session_inner(
                 }
             },
 
-            steer = steering.recv(), if steering_open && !interrupted => match steer {
+            _ = tokio::time::sleep(Duration::from_millis(100)),
+                if released.is_none() && !deferred.is_empty() && !interrupted && quiet!() =>
+            {
+                released = deferred.pop_front();
+            },
+
+            steer = async {
+                match released.take() {
+                    Some(msg) => Some(msg),
+                    None => steering.recv().await,
+                }
+            }, if (released.is_some() || (steering_open && deferred.is_empty())) && !interrupted => match steer {
                 Some(msg) => {
+                    if msg.config.is_some() && !quiet!() {
+                        deferred.push_back(msg);
+                        continue 'main;
+                    }
+                    if let Some(next) = msg.config.as_deref() {
+                        let selection = match (&devin_catalog, next.model.as_deref()) {
+                            (Some(devin), Some(model)) => {
+                                devin.selection(model, &next.model_options).await
+                            }
+                            _ => None,
+                        };
+                        match select_session_config(
+                            &client,
+                            &mut incoming,
+                            rules,
+                            &session_id,
+                            session_options.clone(),
+                            next,
+                            selection,
+                        )
+                        .await
+                        {
+                            Ok(options) => {
+                                session_options = options;
+                                request.model = next.model.clone();
+                                request.reasoning = next.reasoning;
+                                request.model_options = next.model_options.clone();
+                            }
+                            Err(e) => {
+                                // The message cannot run as it was sent.
+                                let (prev, next) = rotate(&mut assistant_message_id);
+                                let message = e.to_string();
+                                done_current = true;
+                                if !send(&event_tx, AgentEvent::Steered {
+                                    assistant_message_id: Some(prev),
+                                    next_assistant_message_id: Some(next),
+                                }).await
+                                    || !send(&event_tx, AgentEvent::Error { message: message.clone() }).await
+                                    || !send(&event_tx, AgentEvent::Done {
+                                        status: DoneStatus::Errored,
+                                        result: None,
+                                        error: Some(message),
+                                        session_id: Some(session_id.clone()),
+                                    }).await
+                                {
+                                    break 'main;
+                                }
+                                continue 'main;
+                            }
+                        }
+                    }
                     // Same transform as the initial prompt: Claude's
                     // Ultrathink prefix rides every steer too.
                     let text = prepare_session_prompt(
@@ -8081,7 +8137,9 @@ async fn run_session_inner(
                         queued_steers.push_back(text);
                     } else if turn.is_none()
                         && (!open_tools.is_empty()
-                            || last_update_at.elapsed() < BUSY_RECENT)
+                            || (last_update_at.elapsed() < BUSY_RECENT
+                                && prompt_settled_at
+                                    .is_none_or(|settled| last_update_at > settled + OWN_TAIL)))
                     {
                         // Mid self-continued turn (see BUSY_RECENT above):
                         // cancel it rather than prompt into the starve.
@@ -8159,6 +8217,40 @@ async fn run_session_inner(
                 None => {
                     steering_open = false;
                     if turn.is_none() && queued_steers.is_empty() {
+                        break 'main;
+                    }
+                }
+            },
+
+            // End the prompt in flight, not the agent: `session/cancel`
+            // settles it `cancelled` and the session takes the next prompt
+            // (background work the agent holds keeps running). Steers still
+            // waiting for this turn's end go with it.
+            _ = turn_control.stop_requested(), if !interrupted => {
+                queued_steers.clear();
+                steer_backlog.clear();
+                // A steer still in flight goes with the turn too: its answer
+                // (promptRequired, once the turn is cancelled) would queue it
+                // again and run the cancelled message after all.
+                steering_call = None;
+                deferred.clear();
+                released = None;
+                preempt_pending = false;
+                if turn.is_some() {
+                    stopping = true;
+                    if !preempt_sent {
+                        client.notify("session/cancel", Some(json!({ "sessionId": session_id })));
+                    }
+                } else {
+                    // Between turns: nothing to cancel. Settle the stop so the
+                    // host sees the turn over.
+                    done_current = true;
+                    if !send(&event_tx, AgentEvent::Done {
+                        status: DoneStatus::Interrupted,
+                        result: None,
+                        error: None,
+                        session_id: Some(session_id.clone()),
+                    }).await {
                         break 'main;
                     }
                 }
@@ -9234,8 +9326,10 @@ mod tests {
                 "acp".to_owned(),
             ]
         );
-        let models = harness.models().await.expect("governed catalog is static");
-        assert_eq!(models.len(), 2);
+        let models = harness
+            .models()
+            .await
+            .expect("governed catalog never errors");
         assert_eq!(models[0].id, "openrouter/openrouter/free");
         assert_eq!(models[0].label, "Company OS policy");
         assert_eq!(models[1].id, "openrouter/openai/gpt-4.1-mini");
@@ -9338,6 +9432,102 @@ mod tests {
             .launch_command()
             .expect_err("governed providers must use the named broker contract");
         assert!(matches!(error, HarnessError::NotInstalled(_)));
+    }
+
+    /// A fake broker that appends its argv to `calls` and refuses anything but
+    /// readiness, which reports `quota_exhausted` for the probed model.
+    #[cfg(unix)]
+    fn call_logging_broker(dir: &std::path::Path, calls: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let broker = dir.join(crate::runtime_policy::PROVIDER_BROKER_NAME);
+        std::fs::write(
+            &broker,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$1\" = \"--version\" ]; then\n\
+                   echo 'company-os-provider-broker 0.0.0-test'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = \"--readiness\" ]; then\n\
+                   printf '%s\\n' \"{{\\\"schema\\\":\\\"hsm.company_os.provider_readiness.v1\\\",\\\"harness\\\":\\\"$2\\\",\\\"model\\\":\\\"$4\\\",\\\"status\\\":\\\"quota_exhausted\\\",\\\"message\\\":\\\"usage is exhausted\\\"}}\"\n\
+                   exit 0\n\
+                 fi\n\
+                 echo 'command refused' >&2\n\
+                 exit 97\n",
+                calls.display()
+            ),
+        )
+        .expect("write fake broker");
+        std::fs::set_permissions(&broker, std::fs::Permissions::from_mode(0o755))
+            .expect("make fake broker executable");
+        broker
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn governed_turn_probes_only_the_selected_model_before_admission() {
+        let temp = tempfile::tempdir().expect("temporary broker directory");
+        let calls = temp.path().join("calls");
+        let broker = call_logging_broker(temp.path(), &calls);
+        let harness = AcpHarness::governed(HarnessId::ClaudeCode)
+            .expect("Claude has a governed lane")
+            .with_executable(&broker);
+        let model = harness
+            .governed_catalog_models(HarnessId::ClaudeCode)
+            .await
+            .first()
+            .map(|model| model.id.clone())
+            .expect("the governed Claude catalog is not empty");
+
+        let error = match harness
+            .spawn_run_agent(Some("/tmp"), Some(&model), None, false)
+            .await
+        {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("quota exhaustion must refuse before admission"),
+        };
+        assert!(error.contains("usage is exhausted"), "{error}");
+        let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+        let readiness = calls
+            .lines()
+            .filter(|line| line.starts_with("--readiness"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            readiness,
+            vec![format!("--readiness claude-code --model {model}")],
+            "a turn waits on every broker call before it starts; calls: {calls}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn governed_discovery_never_launches_the_ungranted_broker() {
+        let temp = tempfile::tempdir().expect("temporary broker directory");
+        let calls = temp.path().join("calls");
+        let broker = call_logging_broker(temp.path(), &calls);
+        let harness = AcpHarness::governed(HarnessId::ClaudeCode)
+            .expect("Claude has a governed lane")
+            .with_executable(&broker);
+        let cwd = temp.path().canonicalize().expect("workspace path");
+
+        let catalog = harness.model_catalog(true).await.expect("governed catalog");
+        assert!(!catalog.models.is_empty());
+        assert!(
+            harness
+                .commands_for(&cwd)
+                .await
+                .expect("commands")
+                .is_empty()
+        );
+        harness.skills(&cwd).await.expect("skills");
+
+        let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            !calls.lines().any(|line| line.starts_with("--provider")),
+            "an ungranted provider launch is always refused; calls: {calls}"
+        );
     }
 
     #[tokio::test]

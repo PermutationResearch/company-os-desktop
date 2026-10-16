@@ -5,9 +5,10 @@
 //! constructors remain available to isolated crate tests, never to the
 //! production desktop policy.
 
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use zeron_proto::{HarnessId, Model, ModelReadiness};
@@ -31,6 +32,50 @@ pub const PROVIDER_READINESS_BATCH_SCHEMA_V1: &str = "hsm.company_os.provider_re
 const PROVIDER_READINESS_TIMEOUT: Duration = Duration::from_secs(90);
 const PROVIDER_READINESS_UNAVAILABLE_MESSAGE: &str =
     "Model availability check is temporarily unavailable";
+/// How long a `Ready` observed by the picker may stand in for a turn's own
+/// pre-admission probe. The admitted broker launch probes again and refuses an
+/// exhausted quota itself, so this only skips a duplicate round trip (a quota
+/// call through the provider, several seconds) in front of every turn. Same
+/// window as the broker's own readiness cache.
+const RECENT_READY_WINDOW: Duration = Duration::from_secs(300);
+
+type ReadinessKey = (PathBuf, String, String);
+
+static RECENT_READY: LazyLock<Mutex<HashMap<ReadinessKey, Instant>>> =
+    LazyLock::new(Default::default);
+
+fn remember_readiness(broker: &Path, harness: &str, group: &str, readiness: &ModelReadiness) {
+    let key = (broker.to_path_buf(), harness.to_owned(), group.to_owned());
+    let mut recent = RECENT_READY
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if matches!(readiness, ModelReadiness::Ready) {
+        recent.insert(key, Instant::now());
+    } else {
+        recent.remove(&key);
+    }
+}
+
+fn recently_ready(broker: &Path, harness: &str, group: &str) -> bool {
+    let key = (broker.to_path_buf(), harness.to_owned(), group.to_owned());
+    RECENT_READY
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&key)
+        .is_some_and(|at| at.elapsed() <= RECENT_READY_WINDOW)
+}
+
+/// Readiness gate in front of one governed turn: a recent `Ready` for the
+/// model's quota family is reused, anything else is probed now.
+pub async fn turn_model_readiness(broker: &Path, harness: &str, model: &str) -> ModelReadiness {
+    let group = readiness_group(harness, model);
+    if recently_ready(broker, harness, &group) {
+        return ModelReadiness::Ready;
+    }
+    let readiness = probe_model_readiness(broker, harness, model).await;
+    remember_readiness(broker, harness, &group, &readiness);
+    readiness
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -285,6 +330,9 @@ pub async fn decorate_model_readiness(
             );
         }
     }
+    for (group, value) in &readiness {
+        remember_readiness(broker, harness, group, value);
+    }
     for model in &mut models {
         if let Some(value) = readiness.get(&readiness_group(harness, &model.id)) {
             model.readiness = value.clone();
@@ -438,7 +486,8 @@ pub fn canonical_governed_model(harness: HarnessId, model: Option<&str>) -> Resu
         .ok_or_else(|| {
             "Company OS governed execution requires an exact selected model".to_owned()
         })?;
-    let canonical = if harness == HarnessId::Omp {
+    // Company OS runs on the governed OMP runtime, so it shares OMP's ids.
+    let canonical = if matches!(harness, HarnessId::Omp | HarnessId::CompanyOs) {
         canonical_omp_model(selected)
     } else {
         selected.to_owned()
@@ -464,8 +513,10 @@ pub fn validate_model_selection(harness: HarnessId, model: Option<&str>) -> Resu
     let provider = model
         .split_once('/')
         .map(|(provider, _)| provider.trim().to_ascii_lowercase());
-    if !matches!(harness, HarnessId::Pi | HarnessId::Omp)
-        && provider.as_deref() == Some(OMP_CODEX_PROVIDER)
+    if !matches!(
+        harness,
+        HarnessId::Pi | HarnessId::Omp | HarnessId::CompanyOs
+    ) && provider.as_deref() == Some(OMP_CODEX_PROVIDER)
     {
         return Err(format!(
             "{OMP_CODEX_PROVIDER} model selection is supported inside the Pi or OMP harness; select one of those harnesses instead of nesting a provider model in {harness:?}"
@@ -700,5 +751,69 @@ fi
             ModelReadiness::QuotaExhausted { .. }
         ));
         assert_eq!(decorated[1].readiness, ModelReadiness::Ready);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_turn_reuses_only_a_recent_ready_from_the_picker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("temporary broker directory");
+        let broker = temp.path().join(PROVIDER_BROKER_NAME);
+        let calls = temp.path().join("calls");
+        std::fs::write(
+            &broker,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$1 $4" >> '{}'
+if [ "$1" = "--readiness-batch" ]; then
+  printf '%s\n' '{{"schema":"hsm.company_os.provider_readiness_batch.v1","harness":"claude-code","reports":[{{"model":"claude-fable-5","status":"quota_exhausted","message":"Claude subscription usage is exhausted","retryAt":null}},{{"model":"claude-opus-5","status":"ready","message":"Claude subscription is ready","retryAt":null}}]}}'
+  exit 0
+fi
+printf '{{"schema":"hsm.company_os.provider_readiness.v1","harness":"claude-code","model":"%s","status":"quota_exhausted","message":"Claude subscription usage is exhausted","retryAt":null}}\n' "$4"
+"#,
+                calls.display()
+            ),
+        )
+        .expect("write fake broker");
+        std::fs::set_permissions(&broker, std::fs::Permissions::from_mode(0o755))
+            .expect("make fake broker executable");
+        let model = |id: &str| Model {
+            id: id.into(),
+            label: id.into(),
+            description: None,
+            reasoning_levels: Vec::new(),
+            options: Vec::new(),
+            readiness: Default::default(),
+        };
+        let picker_calls = || std::fs::read_to_string(&calls).unwrap_or_default();
+
+        decorate_model_readiness(
+            &broker,
+            "claude-code",
+            vec![model("claude-fable-5"), model("claude-opus-5")],
+        )
+        .await;
+        let after_picker = picker_calls();
+
+        assert_eq!(
+            turn_model_readiness(&broker, "claude-code", "claude-opus-5").await,
+            ModelReadiness::Ready
+        );
+        assert_eq!(
+            picker_calls(),
+            after_picker,
+            "a recent ready must not be re-probed"
+        );
+
+        assert!(matches!(
+            turn_model_readiness(&broker, "claude-code", "claude-fable-5").await,
+            ModelReadiness::QuotaExhausted { .. }
+        ));
+        assert_eq!(
+            picker_calls(),
+            format!("{after_picker}--readiness claude-fable-5\n"),
+            "anything but a recent ready is probed again before admission"
+        );
     }
 }

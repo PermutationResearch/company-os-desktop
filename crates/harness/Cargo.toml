@@ -22,13 +22,14 @@ path = "tests/fixtures/pi_rpc.rs"
 required-features = ["native-fixture"]
 
 [dependencies]
+zeron-voice-media.workspace = true
 zeron-proto.workspace = true
 company-os-viewport.workspace = true
 company-os-run-capability = { path = "../../../../crates/company-os-run-capability" }
 base64 = "0.22"
 reqwest.workspace = true
 tokio.workspace = true
-tokio-util = { workspace = true, features = ["io-util"] }
+tokio-util = { workspace = true, features = ["io-util", "codec"] }
 uuid.workspace = true
 ed25519-dalek.workspace = true
 futures.workspace = true

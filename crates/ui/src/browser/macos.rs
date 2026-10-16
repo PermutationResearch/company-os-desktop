@@ -1,13 +1,13 @@
 //! AppKit boundary for the browser. Wry owns the native child and its UI
 //! delegate; our navigation delegate supplies browser policy and state. All
 //! callbacks enqueue events, never re-enter GPUI. No page-to-engine IPC.
-use super::model::{PageState, Presentation, allowed_navigation};
+use super::model::{
+    PageState, Presentation, allowed_inline_navigation, allowed_navigation, edge_fade_fractions,
+};
 use gpui::{Bounds, Pixels, Window};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, class, define_class, msg_send, sel,
-};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, class, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSView, NSWindowOrderingMode,
 };
@@ -156,6 +156,9 @@ struct ObserverState {
     pending: Cell<bool>,
     error: RefCell<Option<String>>,
     requested_url: RefCell<Option<String>>,
+    /// Set once the page hosts an inline HTML visualization; such pages may
+    /// never navigate anywhere but their own `about:` documents.
+    inline: Cell<bool>,
 }
 
 define_class!(
@@ -175,6 +178,12 @@ define_class!(
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         fn policy(&self, _view: &WKWebView, action: &WKNavigationAction, decision: &block2::Block<dyn Fn(WKNavigationActionPolicy)>) {
             let url = unsafe { action.request().URL() }.and_then(|u| u.absoluteString()).map(|u| u.to_string()).unwrap_or_default();
+            if self.ivars().inline.get() {
+                let main_frame = unsafe { action.targetFrame() }.is_none_or(|frame| unsafe { frame.isMainFrame() });
+                let allowed = allowed_inline_navigation(&url, main_frame);
+                decision.call((if allowed { WKNavigationActionPolicy::Allow } else { WKNavigationActionPolicy::Cancel },));
+                return;
+            }
             if allowed_navigation(&url) && unsafe { action.targetFrame() }.is_some_and(|frame| unsafe { frame.isMainFrame() }) {
                 *self.ivars().requested_url.borrow_mut() = Some(url.clone());
             }
@@ -226,6 +235,7 @@ impl Observer {
             pending: Cell::new(false),
             error: RefCell::new(None),
             requested_url: RefCell::new(None),
+            inline: Cell::new(false),
         });
         unsafe { msg_send![super(object), init] }
     }
@@ -286,11 +296,53 @@ pub(super) struct Host {
     bounds: Option<Bounds<Pixels>>,
     presentation: Presentation,
     tx: Sender,
+    /// False once an inline visualization's row stopped painting; see
+    /// [`sweep_inline_hosts`]. Always true for ordinary browser tabs.
+    painted: bool,
+    /// Set by `sync` while an inline host's canvas is in the presented frame.
+    seen: Rc<Cell<bool>>,
     #[cfg(feature = "browser-fixture")]
     visibility_changes: Cell<u64>,
 }
 
+thread_local! {
+    /// Native pages hosting inline visualizations. They live inside
+    /// virtualized transcript rows that can stop painting without any
+    /// teardown (another surface covers the chat, a session switch).
+    static INLINE_HOSTS: RefCell<Vec<std::rc::Weak<RefCell<Host>>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs last in every presented frame (registered by the shell root): hides
+/// each inline visualization whose canvas did not paint in this frame, so a
+/// native WebView never floats over content that replaced its transcript.
+pub(super) fn sweep_inline_hosts() {
+    INLINE_HOSTS.with(|hosts| {
+        hosts.borrow_mut().retain(|host| {
+            let Some(host) = host.upgrade() else {
+                return false;
+            };
+            let Ok(mut host) = host.try_borrow_mut() else {
+                return true;
+            };
+            let painted = host.seen.replace(false);
+            if host.painted != painted {
+                host.painted = painted;
+                host.update_visibility();
+            }
+            true
+        });
+    });
+}
+
 impl NativePage {
+    pub fn evaluate(&self, script: &str) {
+        unsafe {
+            self.0
+                .borrow()
+                .view
+                .evaluateJavaScript_completionHandler(&NSString::from_str(script), None);
+        }
+    }
     pub fn new(window: &Window, data: &BrowserData, tx: Sender) -> Result<Self, String> {
         let mtm = MainThreadMarker::new().ok_or("Browser must be created on the main thread")?;
         let new_tab = tx.clone();
@@ -323,10 +375,20 @@ impl NativePage {
         };
         clip.setWantsLayer(true);
         clip.setAutoresizesSubviews(false);
-        let clip_mask: Retained<AnyObject> = unsafe { msg_send![class!(CALayer), new] };
+        // A gradient mask: opaque between its inner stops, so an edge cut by
+        // overlying chrome can fade instead of ending on a hard line.
+        let clip_mask: Retained<AnyObject> = unsafe { msg_send![class!(CAGradientLayer), new] };
         unsafe {
-            let color = NSColor::blackColor().CGColor();
-            let _: () = msg_send![&*clip_mask, setBackgroundColor: &*color];
+            let clear = NSColor::clearColor().CGColor();
+            let black = NSColor::blackColor().CGColor();
+            let colors = objc2_foundation::NSArray::<AnyObject>::from_slice(&[
+                as_object(&*clear),
+                as_object(&*black),
+                as_object(&*black),
+                as_object(&*clear),
+            ]);
+            let _: () = msg_send![&*clip_mask, setColors: &*colors];
+            set_mask_fade(&clip_mask, (0.0, 0.0), !parent.isFlipped());
             let layer: *mut AnyObject = msg_send![&*clip, layer];
             let _: () = msg_send![layer, setMasksToBounds: true];
             let _: () = msg_send![layer, setMask: &*clip_mask];
@@ -430,6 +492,8 @@ impl NativePage {
             #[cfg(feature = "browser-fixture")]
             visibility_changes: Cell::new(0),
             tx,
+            painted: true,
+            seen: Rc::new(Cell::new(false)),
         }))))
     }
     pub fn handle(&self) -> Rc<RefCell<Host>> {
@@ -450,6 +514,21 @@ impl NativePage {
         host.observer.ivars().error.borrow_mut().take();
         *host.observer.ivars().requested_url.borrow_mut() = Some(url.into());
         host.web.load_url(url).map_err(|e| e.to_string())
+    }
+    pub fn load_html(&self, html: &str) -> Result<(), String> {
+        let host = self.0.borrow();
+        if !host.observer.ivars().inline.replace(true) {
+            install_inline_guard(&host.view);
+            let weak = Rc::downgrade(&self.0);
+            INLINE_HOSTS.with(|hosts| hosts.borrow_mut().push(weak));
+        }
+        host.observer.ivars().error.borrow_mut().take();
+        *host.observer.ivars().requested_url.borrow_mut() = Some("about:blank".into());
+        let html = NSString::from_str(html);
+        unsafe {
+            let _: *mut WKNavigation = msg_send![&*host.view, loadHTMLString: &*html, baseURL: std::ptr::null_mut::<AnyObject>()];
+        }
+        Ok(())
     }
     pub fn reload(&self) {
         let host = self.0.borrow();
@@ -529,6 +608,40 @@ fn has_focus(view: &NSView) -> bool {
         .is_some_and(|v| v.isDescendantOf(view))
 }
 
+/// A Core Foundation object (a `CGColor`) as an Objective-C object, for
+/// collections. Both are toll-free bridged.
+fn as_object<T>(value: &T) -> &AnyObject {
+    unsafe { &*(value as *const T).cast::<AnyObject>() }
+}
+
+/// Set the clip mask's stops so its top and bottom fade over the given
+/// fractions of its height. `top_is_high_y` follows the region math in
+/// [`Host::sync`]: an unflipped parent puts the visible top at unit y = 1
+/// (verified on screen with the chart fixture: a titlebar cut fades at the
+/// top edge, a composer cut at the bottom).
+unsafe fn set_mask_fade(mask: &AnyObject, (top, bottom): (f64, f64), top_is_high_y: bool) {
+    let stops = [0.0, top, 1.0 - bottom, 1.0];
+    let numbers: Vec<Retained<AnyObject>> = stops
+        .iter()
+        .map(|stop| {
+            let number: Retained<AnyObject> =
+                unsafe { msg_send![class!(NSNumber), numberWithDouble: *stop] };
+            number
+        })
+        .collect();
+    let locations = objc2_foundation::NSArray::<AnyObject>::from_retained_slice(&numbers);
+    let (start, end) = if top_is_high_y {
+        (1.0, 0.0)
+    } else {
+        (0.0, 1.0)
+    };
+    unsafe {
+        let _: () = msg_send![mask, setLocations: &*locations];
+        let _: () = msg_send![mask, setStartPoint: objc2_foundation::NSPoint::new(0.5, start)];
+        let _: () = msg_send![mask, setEndPoint: objc2_foundation::NSPoint::new(0.5, end)];
+    }
+}
+
 impl Host {
     pub fn sync(
         &mut self,
@@ -536,7 +649,10 @@ impl Host {
         mask: Bounds<Pixels>,
         dragging: bool,
         resize_inset: Pixels,
+        edge_fade: Pixels,
     ) {
+        self.seen.set(true);
+        self.painted = true;
         // WebKit may fill newly exposed tiles a frame after a viewport change.
         // Match its page background beneath those tiles instead of exposing
         // the application's dark window background at the resize edge.
@@ -588,8 +704,14 @@ impl Host {
                 objc2_foundation::NSSize::new(width, height),
             );
             self.clip.ivars().region.set(region);
+            let fade = edge_fade_fractions(
+                (f32::from(bounds.top()), f32::from(bounds.bottom())),
+                (f32::from(visible.top()), f32::from(visible.bottom())),
+                f32::from(edge_fade),
+            );
             unsafe {
                 let _: () = msg_send![&*self.clip_mask, setFrame: region];
+                set_mask_fade(&self.clip_mask, fade, !self.parent.isFlipped());
             }
             // Wry's set_bounds rounds logical origins and sizes to whole points. GPUI
             // uses fractional points, so that leaves uncovered background
@@ -635,6 +757,7 @@ impl Host {
     }
     fn update_visibility(&self) {
         let visible = self.presentation != Presentation::Hidden
+            && self.painted
             && self.observer.ivars().error.borrow().is_none()
             && self
                 .visible_bounds
@@ -657,6 +780,30 @@ impl Host {
             .dragging
             .set(presentation == Presentation::Passthrough);
         self.update_visibility();
+    }
+}
+
+/// Removes WebRTC from every frame before page scripts run. CSP cannot govern
+/// ICE/STUN traffic, so a generated visualization could otherwise leak data to
+/// a STUN host. Injected into subframes too, so the sandboxed `srcdoc` child
+/// and any `about:blank` frames it creates start without these constructors.
+const INLINE_GUARD_SCRIPT: &str = "(() => { for (const name of ['RTCPeerConnection','webkitRTCPeerConnection','RTCDataChannel','RTCRtpSender','RTCRtpReceiver','RTCIceCandidate','RTCSessionDescription']) { try { Object.defineProperty(globalThis, name, { value: undefined, configurable: false, writable: false }); } catch (_) {} } })();";
+
+fn install_inline_guard(view: &WKWebView) {
+    unsafe {
+        let configuration: *mut AnyObject = msg_send![view, configuration];
+        let controller: *mut AnyObject = msg_send![configuration, userContentController];
+        if controller.is_null() {
+            return;
+        }
+        let source = NSString::from_str(INLINE_GUARD_SCRIPT);
+        let script: objc2::rc::Allocated<AnyObject> = msg_send![class!(WKUserScript), alloc];
+        // WKUserScriptInjectionTimeAtDocumentStart = 0; forMainFrameOnly = NO.
+        let script: Option<Retained<AnyObject>> = msg_send![script, initWithSource: &*source, injectionTime: 0isize, forMainFrameOnly: false];
+        let Some(script) = script else {
+            return;
+        };
+        let _: () = msg_send![controller, addUserScript: &*script];
     }
 }
 

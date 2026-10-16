@@ -137,6 +137,18 @@ pub fn allowed_navigation(address: &str) -> bool {
     })
 }
 
+/// Navigation policy for app-owned inline HTML visualizations. The host page
+/// is loaded as `about:blank` and its only child is a `srcdoc` iframe; every
+/// other navigation (web, file, data, blob, custom schemes) is cancelled so a
+/// generated document cannot leave its sandbox through the native view.
+pub fn allowed_inline_navigation(address: &str, main_frame: bool) -> bool {
+    match address {
+        "about:blank" => true,
+        "about:srcdoc" => !main_frame,
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Presentation {
     #[default]
@@ -156,9 +168,93 @@ pub fn presentation(active: bool, dragging: bool) -> Presentation {
     }
 }
 
+/// Fade lengths for a clipped native surface, as fractions of its visible
+/// height, `(top, bottom)`. Only an edge the clip actually cut fades; an edge
+/// the surface's own bounds end on stays crisp. `fade` is in points.
+pub fn edge_fade_fractions(bounds: (f32, f32), visible: (f32, f32), fade: f32) -> (f64, f64) {
+    let (top, bottom) = visible;
+    let height = bottom - top;
+    if fade <= 0.0 || height <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let cut = |inside: bool| {
+        if inside {
+            fade.min(height / 2.0) / height
+        } else {
+            0.0
+        }
+    };
+    (
+        f64::from(cut(top > bounds.0 + 0.5)),
+        f64::from(cut(bottom < bounds.1 - 0.5)),
+    )
+}
+
+/// The vertical span `(top, bottom)` a native surface may show: its own clip
+/// `clip`, further limited by the window chrome — `top_band` below the
+/// window's top edge and `bottom_band` above its bottom edge (`window_height`).
+/// The bands are window-relative: a visual in mid-transcript keeps its whole
+/// clip, and only the part actually under the titlebar or composer is cut.
+pub fn chrome_clipped_span(
+    clip: (f32, f32),
+    window_height: f32,
+    top_band: f32,
+    bottom_band: f32,
+) -> (f32, f32) {
+    let top = clip.0.max(top_band);
+    let bottom = clip.1.min(window_height - bottom_band).max(top);
+    (top, bottom)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chrome_bands_cut_only_what_they_cover() {
+        // A visual in mid-transcript, clear of both bands, keeps its clip.
+        assert_eq!(
+            chrome_clipped_span((300.0, 800.0), 1000.0, 52.0, 120.0),
+            (300.0, 800.0)
+        );
+        // Scrolled under the composer: cut at the composer, not before.
+        assert_eq!(
+            chrome_clipped_span((700.0, 950.0), 1000.0, 52.0, 120.0),
+            (700.0, 880.0)
+        );
+        // Scrolled under the titlebar: cut at the titlebar.
+        assert_eq!(
+            chrome_clipped_span((20.0, 400.0), 1000.0, 52.0, 120.0),
+            (52.0, 400.0)
+        );
+        // Entirely under the composer: an empty span, never inverted.
+        let (top, bottom) = chrome_clipped_span((900.0, 980.0), 1000.0, 52.0, 120.0);
+        assert!(top >= bottom - f32::EPSILON, "({top}, {bottom})");
+    }
+
+    #[test]
+    fn only_edges_the_clip_cut_fade() {
+        // Fully visible: crisp on both edges.
+        assert_eq!(
+            edge_fade_fractions((0.0, 400.0), (0.0, 400.0), 24.0),
+            (0.0, 0.0)
+        );
+        // Cut by the composer at 300: the bottom fades over 24 of 300 points.
+        let (top, bottom) = edge_fade_fractions((0.0, 400.0), (0.0, 300.0), 24.0);
+        assert_eq!(top, 0.0);
+        assert!((bottom - 0.08).abs() < 1e-6, "{bottom}");
+        // Cut under the titlebar at 100: the top fades.
+        let (top, bottom) = edge_fade_fractions((0.0, 400.0), (100.0, 400.0), 24.0);
+        assert!((top - 0.08).abs() < 1e-6, "{top}");
+        assert_eq!(bottom, 0.0);
+        // A sliver never fades past its middle, and tabs (no fade) stay crisp.
+        let (top, bottom) = edge_fade_fractions((0.0, 400.0), (190.0, 210.0), 24.0);
+        assert!(top + bottom <= 1.0 + 1e-6);
+        assert_eq!(
+            edge_fade_fractions((0.0, 400.0), (0.0, 300.0), 0.0),
+            (0.0, 0.0)
+        );
+    }
+
     #[test]
     fn normalizes_web_addresses_and_loopback_ports() {
         for (input, expected) in [
@@ -191,6 +287,25 @@ mod tests {
         }
         assert!(!allowed_navigation("javascript:alert(1)"));
         assert!(!allowed_navigation("https://user@example.com/"));
+    }
+    #[test]
+    fn inline_visualizations_only_load_their_own_documents() {
+        assert!(allowed_inline_navigation("about:blank", true));
+        assert!(allowed_inline_navigation("about:srcdoc", false));
+        assert!(!allowed_inline_navigation("about:srcdoc", true));
+        for denied in [
+            "https://example.com/",
+            "http://localhost:3000/",
+            "data:text/html,hi",
+            "blob:null/0f6c",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "about:blank#x",
+            "",
+        ] {
+            assert!(!allowed_inline_navigation(denied, false), "{denied}");
+            assert!(!allowed_inline_navigation(denied, true), "{denied}");
+        }
     }
     #[test]
     fn native_visibility_never_outlives_its_surface() {

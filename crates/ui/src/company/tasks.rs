@@ -8,6 +8,7 @@ use gpui::{
 };
 use zeron_rpc::{COMPANY_TASK_DETAIL_SCHEMA, CompanyTaskDetail, RpcError, methods};
 
+use super::task_workspace::{self, TaskWorkspaceBookmark, TaskWorkspaceView};
 use crate::markdown::parse_full;
 use crate::markdown::parser::{Block, BlockTree, InlineRun};
 use crate::markdown::render::{RenderOptions, render_tree};
@@ -33,6 +34,8 @@ pub struct TaskDetailPage {
     back_focus: FocusHandle,
     back_label: &'static str,
     focus_pending: bool,
+    workspace: Option<TaskWorkspaceBookmark>,
+    workspace_error: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +108,8 @@ fn read_error(error: RpcError) -> TaskReadError {
 enum Control {
     Back,
     Refresh,
+    Park,
+    View(TaskWorkspaceView),
 }
 
 impl TaskDetailPage {
@@ -120,6 +125,8 @@ impl TaskDetailPage {
             back_focus: cx.focus_handle(),
             back_label: "Back to tasks",
             focus_pending: true,
+            workspace: None,
+            workspace_error: None,
         };
         page.load(cx);
         page
@@ -156,6 +163,21 @@ impl TaskDetailPage {
                 page.loading = false;
                 match result {
                     Ok(detail) => {
+                        if page.workspace.as_ref().is_none_or(|saved| saved.company_id != detail.company_id) {
+                            page.workspace = match page.state.read(cx).data_dir.as_deref() {
+                                Some(directory) => match task_workspace::load(directory, &detail.company_id, &detail.task_id) {
+                                    Ok(saved) => saved,
+                                    Err(_) => {
+                                        page.workspace_error = Some("The saved view could not be loaded. Your task records remain available.");
+                                        None
+                                    }
+                                },
+                                None => None,
+                            }.or_else(|| Some(TaskWorkspaceBookmark::from_detail(&detail, TaskWorkspaceView::Brief)));
+                        }
+                        if let Some(workspace) = page.workspace.as_mut() {
+                            workspace.observe(&detail);
+                        }
                         page.detail = Some(detail);
                         page.loaded_at = Some(Utc::now());
                     }
@@ -172,7 +194,34 @@ impl TaskDetailPage {
         match control {
             Control::Back => cx.emit(TaskDetailEvent::Back),
             Control::Refresh => self.load(cx),
+            Control::Park => {
+                if let Some(workspace) = self.workspace.as_ref() {
+                    let mut next = workspace.clone();
+                    next.parked = !next.parked;
+                    self.save_workspace(next, cx);
+                }
+            }
+            Control::View(view) => {
+                if let Some(workspace) = self.workspace.as_ref() {
+                    let mut next = workspace.clone();
+                    next.view = view;
+                    self.save_workspace(next, cx);
+                }
+            }
         }
+    }
+
+    fn save_workspace(&mut self, next: TaskWorkspaceBookmark, cx: &mut Context<Self>) {
+        self.workspace_error = match (self.state.read(cx).data_dir.as_deref(), &mut self.workspace)
+        {
+            (Some(directory), Some(bookmark)) => {
+                task_workspace::commit(directory, bookmark, next).err().map(
+                    |_| "This view could not be saved on this device. Keep it open and try again.",
+                )
+            }
+            _ => Some("Device storage is unavailable; this view will not survive restart."),
+        };
+        cx.notify();
     }
 
     fn control(
@@ -221,14 +270,17 @@ impl TaskDetailPage {
                         }
                     }))
             })
-            .child(
-                crate::icons::icon(match control {
-                    Control::Back => crate::icons::ARROW_LEFT,
-                    Control::Refresh => crate::icons::REFRESH,
-                })
-                .size(px(14.0))
-                .text_color(theme.text_muted),
-            )
+            .when(matches!(control, Control::Back | Control::Refresh), |el| {
+                el.child(
+                    crate::icons::icon(if matches!(control, Control::Back) {
+                        crate::icons::ARROW_LEFT
+                    } else {
+                        crate::icons::REFRESH
+                    })
+                    .size(px(14.0))
+                    .text_color(theme.text_muted),
+                )
+            })
             .child(label)
             .into_any_element()
     }
@@ -243,6 +295,11 @@ impl TaskDetailPage {
         let (status, status_color) = task_status(&detail.state, &theme);
         let due = detail.due_at.as_deref().and_then(local_date);
         let overdue = due_is_overdue(detail, Utc::now());
+        let view = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.view)
+            .unwrap_or_default();
         let specification = detail
             .specification
             .as_deref()
@@ -259,7 +316,7 @@ impl TaskDetailPage {
                     .text_size(px(14.0))
                     .line_height(px(22.0))
                     .text_color(theme.text_muted)
-                    .child("No instructions have been saved for this task yet.")
+                    .child("No task brief has been saved yet. Success criteria are not available in this record.")
                     .into_any_element()
             });
         let run = match &detail.run {
@@ -285,11 +342,11 @@ impl TaskDetailPage {
                         |el, date| el.child(detail_line("Finished", &date, &theme)),
                     )
                     .child(div().text_size(px(13.0)).line_height(px(20.0)).text_color(theme.text_muted)
-                        .child("Execution status is recorded here. Open the run to inspect the result, checks, and any pending decision."))
+                        .child("A finished run records execution, not proof that your goal was achieved. Compare the saved brief with the delivered work and its checks before accepting the outcome."))
                     .when_some(run.run_id.clone(), |el, run_id| {
                         let key_id = run_id.clone();
                         el.child(div().id("task-open-recorded-run").role(Role::Button).tab_index(0)
-                            .aria_label("Open recorded result and evidence").px(px(12.0)).py(px(9.0)).rounded(px(6.0))
+                            .aria_label("Review recorded run in Workflows").px(px(12.0)).py(px(9.0)).rounded(px(6.0))
                             .bg(theme.element_hover).text_size(px(13.0)).cursor_pointer()
                             .hover(|s| s.bg(theme.element_active)).focus_visible(|s| s.bg(theme.element_active))
                             .on_click(cx.listener(move |_, _, _, cx| cx.emit(TaskDetailEvent::OpenRun(run_id.clone()))))
@@ -297,8 +354,10 @@ impl TaskDetailPage {
                                 if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
                                     cx.stop_propagation(); cx.emit(TaskDetailEvent::OpenRun(key_id.clone()));
                                 }
-                            })).child("Open result & evidence →"))
+                            })).child("Review recorded run →"))
                     })
+                    .when(run.run_id.is_some(), |el| el.child(div().text_size(px(13.0)).line_height(px(20.0)).text_color(theme.text_muted)
+                        .child("Opens this run in Workflows. Use Conversation for recorded messages and Receipts & approvals for evidence references and current approval controls. These records may not include the delivered work or its verification.")))
                     .when(run.run_id.is_none(), |el| el.child(div().text_size(px(12.0)).text_color(theme.text_muted)
                         .child("No run link was supplied for this record.")))
                     .into_any_element()
@@ -307,7 +366,7 @@ impl TaskDetailPage {
                 .text_size(px(14.0))
                 .line_height(px(22.0))
                 .text_color(theme.text_muted)
-                .child("No agent run has been recorded for this task.")
+                .child("No agent run has been recorded for this task. A delivered result and verification are not available here yet.")
                 .into_any_element(),
         };
 
@@ -334,23 +393,54 @@ impl TaskDetailPage {
                     .aria_label("This task is marked for human review")
                     .py(px(12.0)).px(px(14.0)).rounded(px(7.0)).bg(theme.warning.opacity(0.10))
                     .text_size(px(14.0)).line_height(px(21.0)).text_color(theme.text)
-                    .child("This task is marked for human review."))
+                    .child("This task is marked for human review. When a run link is available, review it in Workflows for any current approval; this flag alone does not confirm that an approval is pending."))
             })
             .child(div().flex().flex_wrap().gap(px(20.0)).py(px(18.0)).border_y_1().border_color(theme.border)
                 .child(metadata("Owner", detail.owner.as_deref().unwrap_or("Unassigned"), theme.text, &theme))
                 .child(metadata(if overdue { "Due · overdue" } else { "Due date" }, due.as_deref().unwrap_or("No due date"),
                     if overdue { theme.warning } else { theme.text }, &theme)))
-            .child(div().w_full().min_w_0().flex().flex_col().gap(px(14.0))
-                .child(section_title("Task instructions", &theme))
+            .child(div().flex().flex_wrap().gap(px(8.0))
+                .children(TaskWorkspaceView::ALL.into_iter().map(|tab| {
+                    let id = match tab {
+                        TaskWorkspaceView::Brief => "task-view-brief",
+                        TaskWorkspaceView::Run => "task-view-run",
+                        TaskWorkspaceView::Evidence => "task-view-evidence",
+                    };
+                    div().when(view == tab, |el| el.border_b_2().border_color(theme.accent))
+                        .child(self.control(id, tab.label(), Control::View(tab), cx))
+                })))
+            .when(view == TaskWorkspaceView::Brief, |el| el.child(div().w_full().min_w_0().flex().flex_col().gap(px(14.0))
+                .child(section_title("Saved brief · intended outcome", &theme))
                 .child(specification)
                 .when(detail.specification_truncated, |el| {
                     el.child(div().text_size(px(12.0)).line_height(px(18.0)).text_color(theme.text_muted)
                         .child("Showing the first part of this specification. The complete text remains in Company OS."))
-                }))
-            .child(div().pt(px(22.0)).border_t_1().border_color(theme.border)
+                })))
+            .when(view == TaskWorkspaceView::Run, |el| el.child(div().pt(px(22.0)).border_t_1().border_color(theme.border)
                 .flex().flex_col().gap(px(14.0))
-                .child(section_title("Latest agent run", &theme))
-                .child(run))
+                .child(section_title("Outcome review · latest recorded run", &theme))
+                .child(run)))
+            .when(view == TaskWorkspaceView::Evidence, |el| {
+                el.child(div().flex().flex_col().gap(px(12.0))
+                    .child(section_title("Saved record references", &theme))
+                    .child(detail_line("Task", &detail.task_id, &theme))
+                    .child(detail_line("Company", &detail.company_id, &theme))
+                    .child(div().text_size(px(13.0)).line_height(px(20.0)).text_color(theme.text_muted)
+                        .child("The recorded run opens conversation, receipts, approvals and trace evidence in Workflows. This task record does not supply artifact references for comparison."))
+                    .when_some(self.workspace.as_ref().and_then(|saved| saved.run_id.clone()), |el, run_id| {
+                        let key_id = run_id.clone();
+                        el.child(detail_line("Saved run", &run_id, &theme))
+                            .child(div().id("task-open-saved-run").role(Role::Button).tab_index(0)
+                                .aria_label("Open saved run references").px(px(12.0)).py(px(9.0)).rounded(px(6.0))
+                                .bg(theme.element_hover).cursor_pointer().text_size(px(13.0))
+                                .on_click(cx.listener(move |_, _, _, cx| cx.emit(TaskDetailEvent::OpenRun(run_id.clone()))))
+                                .on_key_down(cx.listener(move |_, event: &KeyDownEvent, _, cx| {
+                                    if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                                        cx.stop_propagation(); cx.emit(TaskDetailEvent::OpenRun(key_id.clone()));
+                                    }
+                                })).child("Open saved run references →"))
+                    }))
+            })
             .child(div().text_size(px(12.0)).text_color(theme.text_muted)
                 .child(SharedString::from(format!("Source: Company OS · {} · Times are local.", detail.task_id))))
             .into_any_element()
@@ -364,7 +454,18 @@ impl Render for TaskDetailPage {
             window.focus(&self.back_focus, cx);
             self.focus_pending = false;
         }
+        let parked = self
+            .workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.parked);
         let body = match &self.detail {
+            Some(_) if parked => div().p(px(24.0)).rounded(px(12.0)).bg(theme.surface)
+                .flex().flex_col().gap(px(12.0))
+                .child(section_title("Task view parked", &theme))
+                .child(div().text_size(px(14.0)).line_height(px(21.0)).text_color(theme.text_muted)
+                    .child("The selected view and record references are saved on this device. Parking changes the view only. The task continues under its existing execution policy."))
+                .child(self.control("task-restore-workspace", "Restore view", Control::Park, cx))
+                .into_any_element(),
             Some(detail) => self.render_detail(detail, window, cx),
             None if self.loading => div()
                 .py(px(28.0))
@@ -409,10 +510,15 @@ impl Render for TaskDetailPage {
             .child(div().flex().items_center().justify_between().gap(px(12.0)).px(px(20.0)).py(px(12.0))
                 .border_b_1().border_color(theme.border)
                 .child(self.control("task-back", self.back_label, Control::Back, cx))
-                .child(self.control("task-refresh", if self.loading { "Refreshing…" } else { "Refresh" }, Control::Refresh, cx)))
+                .child(div().flex().gap(px(8.0))
+                    .when(self.workspace.is_some(), |el| el.child(self.control("task-park-workspace",
+                        if parked { "Restore view" } else { "Park view" }, Control::Park, cx)))
+                    .child(self.control("task-refresh", if self.loading { "Refreshing…" } else { "Refresh" }, Control::Refresh, cx))))
             .child(div().id("task-detail-scroll").flex_1().min_h_0().min_w_0().overflow_y_scroll()
                 .px(px(24.0)).pt(px(24.0)).pb(px(40.0))
                 .child(div().w_full().max_w(px(820.0)).mx_auto().min_w_0().flex().flex_col().gap(px(22.0))
+                    .when_some(self.workspace_error, |el, message| el.child(div().id("task-workspace-error").role(Role::Alert)
+                        .text_size(px(13.0)).text_color(theme.warning).child(message)))
                     .when_some(self.error, |el, error| {
                         el.child(div().id("task-read-error").role(Role::Alert)
                             .aria_label(error.title()).aria_description(error.message())
@@ -428,6 +534,8 @@ impl Render for TaskDetailPage {
                         el.child(div().text_size(px(12.0)).text_color(theme.text_muted)
                             .child(SharedString::from(format!("Updated {}", date.with_timezone(&Local).format("%-I:%M %p")))))
                     })
+                    .child(div().text_size(px(12.0)).line_height(px(18.0)).text_color(theme.text_muted)
+                        .child("Refresh and Try again reload this task record. They do not restart work or submit a decision."))
                     .child(body)))
     }
 }

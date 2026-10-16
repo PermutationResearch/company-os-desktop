@@ -15,6 +15,7 @@ use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, Subscription, Window,
 };
 use model::{PageState, Presentation};
+use std::path::PathBuf;
 gpui::actions!(
     browser,
     [Reload, FocusAddress, NewTab, CloseTab, Back, Forward]
@@ -65,6 +66,10 @@ pub enum BrowserEvent {
     Changed,
     NewTab(Option<String>),
     Close,
+    /// An inline visualization reported a new content height.
+    InlineResized,
+    /// An inline visualization entered (true) or left (false) full view.
+    InlineExpanded(bool),
 }
 
 /// A window/profile's ephemeral website data, allocated on first navigation.
@@ -94,6 +99,10 @@ pub struct BrowserSurface {
     resize_inset: gpui::Pixels,
     #[cfg(target_os = "macos")]
     right_occlusion: gpui::Pixels,
+    /// Bands at the top and bottom of the clipping viewport covered by GPUI
+    /// chrome (titlebar, composer) that the native view must not paint over.
+    #[cfg(target_os = "macos")]
+    vertical_occlusion: (gpui::Pixels, gpui::Pixels),
     _input_sub: Subscription,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     native: Option<native::NativePage>,
@@ -105,9 +114,50 @@ pub struct BrowserSurface {
     favicon_task: Option<gpui::Task<()>>,
     #[cfg(target_os = "macos")]
     favicon_generation: u64,
+    pub(crate) inline_visualization: Option<InlineVisualization>,
+}
+
+pub(crate) struct InlineVisualization {
+    pub source: String,
+    pub host_height: Option<f32>,
+    pub compiled_host: bool,
+    pub is_svg: bool,
+    /// The fence is still streaming into a scriptless draft host (see
+    /// [`crate::html_visualization::draft_document`]).
+    pub draft: bool,
+    /// The fence is still growing in a streaming reply (any kind): its
+    /// header hides Source until the block is complete.
+    pub streaming: bool,
+    /// Fade the host page in on its first load (a visual appearing in a
+    /// streaming reply). Cleared once that load is issued.
+    pub fade_in: bool,
+    document: String,
+    data_dir: Option<PathBuf>,
+    pub expanded: bool,
+    pub show_source: bool,
+    pub saving: bool,
+    pub saved: Option<PathBuf>,
+    pub save_error: Option<String>,
 }
 
 impl EventEmitter<BrowserEvent> for BrowserSurface {}
+
+/// Zero-size element the window root paints last. On macOS it hides inline
+/// visualization WebViews whose transcript rows were not painted this frame.
+pub fn inline_presence_sweep() -> impl gpui::IntoElement {
+    use gpui::Styled as _;
+    gpui::canvas(
+        |_, _, _| (),
+        |_, _, window, _| {
+            #[cfg(target_os = "macos")]
+            window.on_present(native::sweep_inline_hosts);
+            #[cfg(not(target_os = "macos"))]
+            let _ = window;
+        },
+    )
+    .absolute()
+    .size_0()
+}
 impl Focusable for BrowserSurface {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -172,6 +222,8 @@ impl BrowserSurface {
             resize_inset: gpui::px(0.0),
             #[cfg(target_os = "macos")]
             right_occlusion: gpui::px(0.0),
+            #[cfg(target_os = "macos")]
+            vertical_occlusion: (gpui::px(0.0), gpui::px(0.0)),
             _input_sub: input_sub,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             native: None,
@@ -183,7 +235,171 @@ impl BrowserSurface {
             favicon_task: None,
             #[cfg(target_os = "macos")]
             favicon_generation: 0,
+            inline_visualization: None,
         }
+    }
+
+    pub(crate) fn new_inline_visualization(
+        source: String,
+        document: String,
+        data_dir: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut surface = Self::new(BrowserContext::default(), false, window, cx);
+        surface.presentation = Presentation::Live;
+        surface.inline_visualization = Some(InlineVisualization {
+            source,
+            host_height: None,
+            compiled_host: false,
+            is_svg: false,
+            draft: false,
+            streaming: false,
+            fade_in: false,
+            document,
+            data_dir,
+            expanded: false,
+            show_source: false,
+            saving: false,
+            saved: None,
+            save_error: None,
+        });
+        surface
+    }
+
+    pub(crate) fn update_inline_content(
+        &mut self,
+        source: String,
+        document: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(inline) = &mut self.inline_visualization else {
+            return;
+        };
+        if inline.source == source && inline.document == document {
+            return;
+        }
+        inline.source = source;
+        inline.draft = false;
+        let document_changed = inline.document != document;
+        inline.document = document.clone();
+        inline.saved = None;
+        inline.save_error = None;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if document_changed && let Some(native) = &self.native {
+            if let Err(error) = native.load_html(&document) {
+                inline.save_error = Some(format!("Could not refresh preview: {error}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn save_inline_visualization(&mut self, cx: &mut Context<Self>) {
+        let Some(inline) = &mut self.inline_visualization else {
+            return;
+        };
+        if inline.saving || inline.saved.as_ref().is_some_and(|path| path.is_file()) {
+            return;
+        }
+        let Some(data_dir) = inline.data_dir.clone() else {
+            inline.save_error = Some("Local app storage is not ready.".into());
+            cx.notify();
+            return;
+        };
+        // Save the sandboxed host document (CSP, iframe sandbox, inlined
+        // images), so opening the file in a browser keeps the same isolation.
+        let source = inline.document.clone();
+        inline.saving = true;
+        inline.save_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::artifacts::save_visualization(&data_dir, &source) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(inline) = &mut this.inline_visualization {
+                    inline.saving = false;
+                    match result {
+                        Ok(path) => inline.saved = Some(path),
+                        Err(error) => inline.save_error = Some(error),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn ensure_inline_native(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A failed creation is reported once; retrying every render would
+        // spin the frame loop.
+        if self.inline_visualization.is_none() || self.page.error.is_some() {
+            return;
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self.native.is_none() {
+            let inline = self.inline_visualization.as_mut().unwrap();
+            let document = if std::mem::take(&mut inline.fade_in) {
+                crate::html_visualization::with_enter(&inline.document)
+            } else {
+                inline.document.clone()
+            };
+            let presentation = self.native_presentation();
+            match native::NativePage::new(window, &self.context.data, self.native_tx.clone())
+                .and_then(|mut native| {
+                    native.present(presentation);
+                    native.load_html(&document)?;
+                    Ok(native)
+                }) {
+                Ok(native) => {
+                    self.page.url = Some("about:blank".into());
+                    self.page.loading = true;
+                    self.native = Some(native);
+                }
+                Err(error) => {
+                    self.page.error = Some(format!("Could not render this visualization: {error}"));
+                }
+            }
+            cx.notify();
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = window;
+            self.page.error =
+                Some("Interactive visualizations are unavailable on this platform.".into());
+            cx.notify();
+        }
+    }
+
+    /// Stream a still-growing fence into its draft host without reloading the
+    /// page. `script` comes from [`crate::html_visualization::draft_update`]:
+    /// host-owned code carrying the markup as an inert string.
+    pub(crate) fn push_inline_draft(
+        &mut self,
+        source: String,
+        script: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(inline) = &mut self.inline_visualization else {
+            return;
+        };
+        if !inline.draft || inline.source == source {
+            return;
+        }
+        inline.source = source;
+        self.evaluate_js(script);
+        cx.notify();
+    }
+
+    /// Execute host-owned bridge code, never model-authored JavaScript.
+    pub(crate) fn evaluate_js(&self, script: &str) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(native) = &self.native {
+            native.evaluate(script);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let _ = script;
     }
 
     pub fn title(&self) -> gpui::SharedString {
@@ -225,6 +441,24 @@ impl BrowserSurface {
         }
     }
 
+    /// Crop GPUI chrome drawn over the top and bottom of the clipping
+    /// viewport (an inline visualization scrolling under the titlebar or
+    /// composer) out of native painting and hit testing.
+    pub fn set_vertical_occlusion(
+        &mut self,
+        top: gpui::Pixels,
+        bottom: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(target_os = "macos")]
+        if self.vertical_occlusion != (top, bottom) {
+            self.vertical_occlusion = (top, bottom);
+            cx.notify();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (top, bottom, cx);
+    }
+
     /// Crop a GPUI overlay out of both native painting and native hit testing.
     #[cfg(target_os = "macos")]
     pub fn set_right_occlusion(&mut self, width: gpui::Pixels, cx: &mut Context<Self>) {
@@ -240,10 +474,62 @@ impl BrowserSurface {
         }
         self.presentation = presentation;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if let Some(native) = &mut self.native {
-            native.present(presentation);
+        {
+            let presentation = self.native_presentation();
+            if let Some(native) = &mut self.native {
+                native.present(presentation);
+            }
         }
         cx.notify();
+    }
+
+    /// Replace the page state, telling the owner when an inline
+    /// visualization's reported content height changed.
+    pub(crate) fn set_page(&mut self, page: PageState, cx: &mut Context<Self>) {
+        if page == self.page {
+            return;
+        }
+        let resized = self.inline_visualization.is_some()
+            && crate::html_visualization::reported_height(&page.title)
+                != crate::html_visualization::reported_height(&self.page.title);
+        self.page = page;
+        cx.emit(BrowserEvent::Changed);
+        if resized {
+            cx.emit(BrowserEvent::InlineResized);
+        }
+    }
+
+    /// Content height the inline visualization's host page last reported.
+    pub(crate) fn inline_content_height(&self) -> Option<f32> {
+        let inline = self.inline_visualization.as_ref()?;
+        inline
+            .host_height
+            .or_else(|| crate::html_visualization::reported_height(&self.page.title))
+    }
+
+    pub(crate) fn set_inline_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        let Some(inline) = &mut self.inline_visualization else {
+            return;
+        };
+        if inline.expanded != expanded {
+            inline.expanded = expanded;
+            cx.emit(BrowserEvent::InlineExpanded(expanded));
+            cx.notify();
+        }
+    }
+
+    /// The presentation the native page should have: an inline visualization
+    /// showing its source keeps the WebView hidden whatever the surface state.
+    pub(crate) fn native_presentation(&self) -> Presentation {
+        if self
+            .inline_visualization
+            .as_ref()
+            .is_some_and(|inline| inline.show_source)
+        {
+            Presentation::Hidden
+        } else {
+            self.presentation
+        }
     }
 
     #[cfg(feature = "browser-fixture")]
@@ -442,6 +728,7 @@ impl BrowserSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let presentation = self.native_presentation();
         let Some(native) = &mut self.native else {
             return;
         };
@@ -472,18 +759,15 @@ impl BrowserSurface {
                     }
                     self.address_edited = false;
                 }
-                native.present(self.presentation);
+                native.present(presentation);
                 if finished && let Some(url) = &page.url {
                     native.discover_favicon(url.clone());
                 }
-                if page != self.page {
-                    self.page = page;
-                    cx.emit(BrowserEvent::Changed);
-                }
+                self.set_page(page, cx);
                 cx.notify();
             }
             native::NativeEvent::NewTab(url) => {
-                if self.presentation == Presentation::Live {
+                if self.presentation == Presentation::Live && self.inline_visualization.is_none() {
                     cx.emit(BrowserEvent::NewTab(Some(url)));
                 }
             }

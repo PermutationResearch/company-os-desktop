@@ -10,8 +10,11 @@ capability ledger, and may be deleted without a further decision. It must not
 share a renderer process with the shipped shell.
 
 The reusable engine, Company OS projections, RPC, updater, and packaging assets
-in this fork remain behind a typed process boundary. The current
-unauthenticated loopback RPC is feasibility-only and blocks production release.
+in this fork remain behind a typed process boundary. The loopback RPC requires
+the engine-minted token at the WebSocket handshake and rejects browser Origin
+headers. Unix token files use 0600 permissions. Production release still requires
+packaged-install and runtime authentication evidence; implementation alone does
+not establish those release gates.
 
 This repository is a local fork of `zeronsh/comet`, pinned to upstream commit
 `b53a68e09270ac9248995c8dfc8d6e102936ff7a` (Comet/Zeron `0.2.1`, MIT).

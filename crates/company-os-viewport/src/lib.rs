@@ -360,6 +360,9 @@ pub struct GoalProjection {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_goal_id: Option<String>,
+    /// Purpose supplied by the canonical goal ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub cache_only: bool,
 }
 
@@ -386,6 +389,18 @@ pub struct FollowUpProjection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivityProjection {
+    /// Attribution from governance columns; actor text alone does not verify
+    /// that an event belongs to the signed-in user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     pub event_id: String,
     pub kind: String,
     pub status: String,
@@ -1087,6 +1102,11 @@ pub fn project_activity(
     digest: Option<&str>,
 ) -> ActivityProjection {
     ActivityProjection {
+        actor: None,
+        action: None,
+        subject_type: None,
+        subject_id: None,
+        origin: None,
         event_id: sanitize_public_text(event_id),
         kind: sanitize_public_text(kind),
         status: sanitize_public_text(status),

@@ -228,6 +228,41 @@ pub(super) fn render_review_context(
                     ink,
                     cx,
                 ))
+                .when_some(story.run.task_id.clone(), |el, task_id| {
+                    let key_task_id = task_id.clone();
+                    el.child(
+                        div()
+                            .id("workflow-compare-brief")
+                            .role(gpui::Role::Button)
+                            .aria_label("Compare saved brief with this run")
+                            .tab_index(0)
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .text_color(ink)
+                            .hover(|style| style.bg(ink.opacity(0.08)))
+                            .focus_visible(|style| style.bg(ink.opacity(0.08)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.run_checks_open = true;
+                                this.split_task(task_id.clone(), cx);
+                            }))
+                            .on_key_down(cx.listener(
+                                move |this, event: &gpui::KeyDownEvent, _, cx| {
+                                    if matches!(
+                                        event.keystroke.key.as_str(),
+                                        "enter" | "space" | " "
+                                    ) {
+                                        cx.stop_propagation();
+                                        this.run_checks_open = true;
+                                        this.split_task(key_task_id.clone(), cx);
+                                    }
+                                },
+                            ))
+                            .child("Compare saved brief"),
+                    )
+                })
                 .when(recovery, |el| {
                     el.child(review_button(
                         "workflow-review-recovery",

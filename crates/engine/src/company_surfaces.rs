@@ -35,8 +35,10 @@ mod agent_builder;
 mod beads;
 mod connector_sign_in;
 mod desktop_control;
+mod openui;
 mod records;
 mod recurring_overrides;
+mod world;
 
 #[cfg(test)]
 mod connector_sign_in_tests;
@@ -141,6 +143,37 @@ fn env_value(name: &str) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+fn surface_workspace_granted(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
+fn find_surface_node<'a>(tree: &'a Value, key: &str) -> Option<&'a Value> {
+    let mut pending = vec![(tree, 1_usize)];
+    let mut remaining = 128_usize;
+    while let Some((node, depth)) = pending.pop() {
+        if depth > 8 || remaining == 0 {
+            return None;
+        }
+        remaining -= 1;
+        if node.get("key").and_then(Value::as_str) == Some(key) {
+            return Some(node);
+        }
+        if matches!(
+            node.get("type").and_then(Value::as_str),
+            Some("stack" | "row" | "section")
+        ) {
+            pending.extend(
+                node.get("children")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|child| (child, depth + 1)),
+            );
+        }
+    }
+    None
 }
 
 fn first_run_issue_code(error: &str) -> &'static str {
@@ -489,6 +522,14 @@ struct TraceQueryParams {
 #[serde(rename_all = "camelCase")]
 struct RunEvidenceParams {
     run_id: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SurfaceWorkspaceRequestParams {
+    surface_id: String,
+    node_key: String,
+    idempotency_key: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -938,6 +979,157 @@ impl CompanySurfacesClient {
             "run_story",
             "hsm.company_os.run_story.v1",
         )
+    }
+
+    async fn read_run_surfaces(&self, params: &RunEvidenceParams) -> Result<Value, String> {
+        let run_id = parse_debug_uuid(&params.run_id, "run id")?;
+        let run_id_text = run_id.to_string();
+        let value = self
+            .get(&format!("surfaces?runId={run_id}&limit=20"))
+            .await?;
+        let items = value
+            .as_array()
+            .ok_or("Company OS returned an invalid Surface list")?;
+        if items.len() > 20 || value.to_string().len() > 2_800_000 {
+            return Err("Company OS Surface list exceeds desktop bounds".into());
+        }
+        for item in items {
+            if item.get("companyId").and_then(Value::as_str)
+                != Some(self.config.company_id.as_str())
+                || item.pointer("/content/runId").and_then(Value::as_str)
+                    != Some(run_id_text.as_str())
+                || item.pointer("/content/schema").and_then(Value::as_str)
+                    != Some("hsm.company_os.surface.v0")
+                || item
+                    .pointer("/content/tree")
+                    .and_then(Value::as_object)
+                    .is_none()
+            {
+                return Err(
+                    "Company OS Surface has an invalid company, run, or schema binding".into(),
+                );
+            }
+        }
+        Ok(value)
+    }
+
+    async fn activate_surface_workspace_request(
+        &self,
+        params: &SurfaceWorkspaceRequestParams,
+    ) -> Result<Value, String> {
+        let surface_id = uuid::Uuid::parse_str(&params.surface_id)
+            .map_err(|_| "surfaceId must be a UUID".to_owned())?;
+        if params.node_key.is_empty()
+            || params.node_key.len() > 64
+            || !params
+                .node_key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            return Err("nodeKey must be a bounded Surface identity".into());
+        }
+        if params.idempotency_key.trim().is_empty()
+            || params.idempotency_key.len() > 128
+            || params.idempotency_key.chars().any(char::is_control)
+        {
+            return Err("idempotencyKey must be 1–128 printable characters".into());
+        }
+
+        // The rendered list is only a hint. Re-read the tenant-scoped document
+        // at activation time so stale or client-edited node data cannot choose
+        // the operation or its destination.
+        let document = self.get(&format!("surfaces/{surface_id}")).await?;
+        if document.get("id").and_then(Value::as_str) != Some(surface_id.to_string().as_str())
+            || document.get("companyId").and_then(Value::as_str)
+                != Some(self.config.company_id.as_str())
+            || document.get("lifecycle").and_then(Value::as_str) == Some("archived")
+        {
+            return Err("Company OS returned an invalid or unavailable Surface".into());
+        }
+        let revision = document
+            .get("revision")
+            .and_then(Value::as_i64)
+            .filter(|revision| *revision > 0)
+            .ok_or_else(|| "Company OS returned an invalid Surface revision".to_owned())?;
+        let content = document
+            .get("content")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "Company OS returned an invalid Surface document".to_owned())?;
+        if content.get("schema").and_then(Value::as_str) != Some("hsm.company_os.surface.v0") {
+            return Err("Company OS returned an unsupported Surface schema".into());
+        }
+        let tree = content
+            .get("tree")
+            .ok_or_else(|| "Company OS returned a Surface without a tree".to_owned())?;
+        let node = find_surface_node(tree, &params.node_key)
+            .ok_or_else(|| "Surface workspace request node no longer exists".to_owned())?;
+        if node.get("type").and_then(Value::as_str) != Some("workspaceRequest") {
+            return Err("Surface node is not a workspace request".into());
+        }
+        let operation = node
+            .get("operation")
+            .and_then(Value::as_str)
+            .filter(|operation| matches!(*operation, "open" | "split"))
+            .ok_or_else(|| "Surface workspace operation is invalid".to_owned())?;
+        let resource_kind = node
+            .get("resourceKind")
+            .and_then(Value::as_str)
+            .filter(|kind| matches!(*kind, "task" | "run"))
+            .ok_or_else(|| "Surface workspace resource kind is invalid".to_owned())?;
+        let resource_id = node
+            .get("resourceId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Surface workspace resource identity is invalid".to_owned())?;
+        let parsed_resource_id = uuid::Uuid::parse_str(resource_id)
+            .map_err(|_| "Surface workspace resource identity is invalid".to_owned())?;
+        if parsed_resource_id.to_string() != resource_id {
+            return Err("Surface workspace resource identity is not canonical".into());
+        }
+        let linked_resource = match resource_kind {
+            "task" => content.get("taskId").and_then(Value::as_str),
+            "run" => content.get("runId").and_then(Value::as_str),
+            _ => None,
+        };
+        if linked_resource != Some(resource_id) || (operation == "split" && resource_kind != "task")
+        {
+            return Err("Surface workspace request does not match its linked resource".into());
+        }
+        let grant = match operation {
+            "open" => "HSM_COMPANY_SURFACE_WORKSPACE_OPEN",
+            "split" => "HSM_COMPANY_SURFACE_WORKSPACE_SPLIT",
+            _ => return Err("Surface workspace operation is invalid".into()),
+        };
+        if !surface_workspace_granted(env_value(grant).as_deref()) {
+            return Err(format!(
+                "Desktop workspace operation is disabled; set {grant}=1 to grant it locally"
+            ));
+        }
+
+        // The server checks the current revision and records a governed
+        // surface.action before the UI changes workspace layout.
+        let event = self
+            .post_company_json(
+                &format!("surfaces/{surface_id}/events"),
+                serde_json::json!({
+                    "idempotencyKey": params.idempotency_key,
+                    "expectedRevision": revision,
+                    "eventType": "surface.action",
+                    "nodeKey": params.node_key,
+                }),
+            )
+            .await?;
+        if event.get("surfaceId").and_then(Value::as_str) != Some(surface_id.to_string().as_str())
+            || event.get("eventType").and_then(Value::as_str) != Some("surface.action")
+        {
+            return Err("Company OS did not confirm the Surface action".into());
+        }
+        Ok(serde_json::json!({
+            "operation": operation,
+            "resourceKind": resource_kind,
+            "resourceId": resource_id,
+            "surfaceId": surface_id,
+            "revision": event.get("revision").and_then(Value::as_i64),
+        }))
     }
 
     async fn read_run_timeline(&self, params: &RunEvidenceParams) -> Result<Value, String> {
@@ -1881,6 +2073,18 @@ impl CompanySurfacesClient {
             activity: activity_rows,
             memory: None,
         })
+    }
+
+    async fn operational_health(&self) -> Result<Value, String> {
+        let value = self.get("operational-health?window=24h").await?;
+        if value.get("schema").and_then(Value::as_str)
+            != Some("hsm.company_os.operational_health.v1")
+            || value.get("company_id").and_then(Value::as_str)
+                != Some(self.config.company_id.as_str())
+        {
+            return Err("Company OS operational health response is invalid".to_owned());
+        }
+        Ok(value)
     }
 
     async fn pulse(&self, params: &PulseParams) -> Result<CompanyPulseProjection, String> {
@@ -3698,6 +3902,8 @@ fn parse_goals(value: &Value, company_id: &str) -> Vec<GoalProjection> {
                     .or_else(|| row.get("parentGoalId"))
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                description: string_field(row, "description")
+                    .map(|text| sanitize_public_text(&text)),
                 cache_only: true,
             })
         })
@@ -3801,7 +4007,7 @@ fn parse_activity(value: &Value) -> Vec<ActivityProjection> {
                         subject_type.to_ascii_lowercase().as_str(),
                         "blob_artifact" | "evidence_artifact"
                     )
-                    .then_some(subject_id)
+                    .then_some(subject_id.clone())
                     .flatten()
                     .map(|id| sanitize_public_text(&id))
                 });
@@ -3844,8 +4050,11 @@ fn parse_activity(value: &Value) -> Vec<ActivityProjection> {
                     .map(|path| format!("Workspace file updated: {}", sanitize_public_text(path)))
                     .unwrap_or_else(|| "Workspace file updated".into()),
                 "workspace_file_trashed" => "Workspace file moved to recycle".into(),
-                "goal_created" | "goal_updated" => "Company OS goal changed".into(),
-                "task_created" | "task_updated" => "Company OS task changed".into(),
+                "goal_created" => "Company OS goal created".into(),
+                "goal_updated" => "Company OS goal updated".into(),
+                "task_created" => "Company OS task created".into(),
+                "task_updated" => "Company OS task updated".into(),
+                "run_feedback_recorded" => "Feedback recorded for agent run".into(),
                 _ => {
                     if let Some(tool_name) = tool_name.as_deref() {
                         format!("Tool call recorded: {}", sanitize_public_text(tool_name))
@@ -3865,7 +4074,7 @@ fn parse_activity(value: &Value) -> Vec<ActivityProjection> {
                     .get("metadata")
                     .and_then(|metadata| payload_string(metadata, &["digest", "content_digest"]))
             });
-            Some(project_activity(
+            let mut projected = project_activity(
                 &event_id,
                 kind,
                 &status,
@@ -3876,7 +4085,14 @@ fn parse_activity(value: &Value) -> Vec<ActivityProjection> {
                 evidence_id.as_deref(),
                 source_path.as_deref(),
                 digest.as_deref(),
-            ))
+            );
+            projected.actor = string_field(row, "actor").map(|text| sanitize_public_text(&text));
+            projected.action = string_field(row, "action").map(|text| sanitize_public_text(&text));
+            projected.subject_type =
+                string_field(row, "subject_type").map(|text| sanitize_public_text(&text));
+            projected.subject_id = subject_id.map(|text| sanitize_public_text(&text));
+            projected.origin = string_field(row, "origin").map(|text| sanitize_public_text(&text));
+            Some(projected)
         })
         .collect()
 }
@@ -4025,6 +4241,9 @@ impl CompanySurfacesRpc {
         matches!(
             method,
             methods::READ_COMPANY_HOME
+                | methods::READ_OPERATIONAL_HEALTH
+                | methods::READ_COMPANY_WORLD
+                | methods::MUTATE_COMPANY_WORLD
                 | methods::READ_COMPANY_FIRST_RUN
                 | methods::READ_REPOSITORY_BEADS
                 | methods::READ_COMPANY_IDENTITY
@@ -4035,6 +4254,9 @@ impl CompanySurfacesRpc {
                 | methods::QUERY_COMPANY_TRACES
                 | methods::WATCH_COMPANY_TRACES
                 | methods::READ_COMPANY_RUN_STORY
+                | methods::READ_COMPANY_RUN_SURFACES
+                | methods::COMPANY_OPENUI
+                | methods::ACTIVATE_COMPANY_SURFACE_WORKSPACE_REQUEST
                 | methods::READ_COMPANY_RUN_TIMELINE
                 | methods::READ_COMPANY_RUN_DIFF
                 | methods::PREVIEW_COMPANY_RUN_OPERATION
@@ -4148,6 +4370,32 @@ impl RpcService for CompanySurfacesRpc {
         }
         let client = self.resolved_client().map_err(RpcError::Failed)?;
         match method {
+            methods::COMPANY_OPENUI => {
+                RpcReply::value(&client.openui(params).await.map_err(RpcError::Failed)?)
+            }
+            methods::READ_COMPANY_WORLD => {
+                if params != serde_json::json!({}) {
+                    return Err(RpcError::BadParams(
+                        "World read accepts no target override".into(),
+                    ));
+                }
+                RpcReply::value(
+                    &client
+                        .read_world_controls()
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::MUTATE_COMPANY_WORLD => {
+                let action = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .mutate_world_controls(action)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
             methods::READ_COMPANY_IDENTITY => {
                 if !params.as_object().is_some_and(|object| object.is_empty()) {
                     return Err(RpcError::BadParams(
@@ -4204,6 +4452,19 @@ impl RpcService for CompanySurfacesRpc {
                     .map_err(|error| RpcError::BadParams(error.to_string()))?;
                 RpcReply::value(&client.home(&params).await.map_err(RpcError::Failed)?)
             }
+            methods::READ_OPERATIONAL_HEALTH => {
+                if !params.as_object().is_some_and(|object| object.is_empty()) {
+                    return Err(RpcError::BadParams(
+                        "Operational health accepts no company override".into(),
+                    ));
+                }
+                RpcReply::value(
+                    &client
+                        .operational_health()
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
             methods::READ_COMPANY_PULSE => {
                 let params: PulseParams = serde_json::from_value(params)
                     .map_err(|error| RpcError::BadParams(error.to_string()))?;
@@ -4235,6 +4496,26 @@ impl RpcService for CompanySurfacesRpc {
                 RpcReply::value(
                     &client
                         .read_run_story(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::READ_COMPANY_RUN_SURFACES => {
+                let params: RunEvidenceParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .read_run_surfaces(&params)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
+            methods::ACTIVATE_COMPANY_SURFACE_WORKSPACE_REQUEST => {
+                let params: SurfaceWorkspaceRequestParams = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .activate_surface_workspace_request(&params)
                         .await
                         .map_err(RpcError::Failed)?,
                 )
@@ -4683,6 +4964,33 @@ impl RpcService for CompanySurfacesRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surface_workspace_actions_require_an_exact_local_opt_in() {
+        assert!(!surface_workspace_granted(None));
+        assert!(!surface_workspace_granted(Some("true")));
+        assert!(!surface_workspace_granted(Some("1,open")));
+        assert!(surface_workspace_granted(Some("1")));
+        assert!(surface_workspace_granted(Some(" 1 ")));
+    }
+
+    #[test]
+    fn surface_workspace_lookup_is_limited_to_the_closed_tree() {
+        let tree = serde_json::json!({
+            "type":"stack","key":"root","children":[
+                {"type":"section","key":"details","title":"Details","children":[
+                    {"type":"workspaceRequest","key":"open-task","operation":"open"}
+                ]}
+            ]
+        });
+        assert_eq!(
+            find_surface_node(&tree, "open-task")
+                .and_then(|node| node.get("type"))
+                .and_then(Value::as_str),
+            Some("workspaceRequest")
+        );
+        assert!(find_surface_node(&tree, "missing").is_none());
+    }
 
     #[test]
     fn group_summary_lists_roster_agents_and_the_newest_message_time() {
@@ -5585,6 +5893,47 @@ mod tests {
         assert!(!serialized.contains("must-not-cross"));
         assert!(!serialized.contains("access_token"));
         assert!(!serialized.contains("secret"));
+    }
+
+    #[test]
+    fn goal_context_preserves_description_without_inventing_success_criteria() {
+        let goals = parse_goals(
+            &serde_json::json!({"goals": [
+                {"id": "g1", "title": "Launch", "description": "Help operators finish their work"},
+                {"id": "g2", "title": "Older goal"}
+            ]}),
+            "company",
+        );
+        let projected = serde_json::to_value(goals).unwrap();
+        assert_eq!(
+            projected[0]["description"],
+            "Help operators finish their work"
+        );
+        assert!(projected[1].get("description").is_none());
+        assert!(projected[0].get("successCriteria").is_none());
+    }
+
+    #[test]
+    fn contribution_context_uses_governance_columns_only() {
+        let activity = parse_activity(&serde_json::json!({"events": [{
+            "id": "event-1", "actor": "operator-7", "action": "run_feedback_recorded",
+            "origin": "external",
+            "subject_type": "task", "subject_id": "task-3",
+            "payload": {"actor": "forged-actor", "brief": "private brief"}
+        }, {
+            "id": "event-2", "payload": {"actor": "forged-actor", "action": "approved"}
+        }]}));
+        let projected = serde_json::to_value(activity).unwrap();
+        assert_eq!(projected[0]["actor"], "operator-7");
+        assert_eq!(projected[0]["origin"], "external");
+        assert_eq!(projected[0]["action"], "run_feedback_recorded");
+        assert_eq!(projected[0]["summary"], "Feedback recorded for agent run");
+        assert_eq!(projected[0]["subjectType"], "task");
+        assert_eq!(projected[0]["subjectId"], "task-3");
+        assert!(projected[1].get("actor").is_none());
+        assert!(projected[1].get("action").is_none());
+        assert!(!projected.to_string().contains("private brief"));
+        assert!(!projected.to_string().contains("forged-actor"));
     }
 
     #[test]
