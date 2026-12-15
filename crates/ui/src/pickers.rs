@@ -1040,7 +1040,49 @@ impl Pickers {
             return chat.config.as_ref().and_then(|c| c.model.as_deref());
         }
         let harness = self.effective_harness(cx)?;
-        self.defaults.model_for(harness).map(|m| m.id.as_str())
+        let saved = self.defaults.model_for(harness).map(|m| m.id.as_str());
+        if harness != HarnessId::CompanyOs
+            || !self.confirmed_models.contains(&harness)
+            || self.model_refresh_errors.contains_key(&harness)
+            || !self.harnesses.ready().is_some_and(|list| {
+                list.iter()
+                    .any(|d| d.id == harness && zeron_engine::registry::descriptor_run_available(d))
+            })
+        {
+            return saved;
+        }
+        let Some(models) = self.models.get(&harness).and_then(Loadable::ready) else {
+            return saved;
+        };
+
+        // The retired policy is an alias, not a pinned model. Prefer its
+        // replacement whenever usable. Never switch an explicit model.
+        let fallback = match saved {
+            Some("company-os-policy") => {
+                let Some(policy) = models.iter().find(|m| m.id == "openrouter/openrouter/free")
+                else {
+                    return saved;
+                };
+                if policy.readiness.selectable() {
+                    return Some(&policy.id);
+                }
+                Some(policy.id.as_str())
+            }
+            Some(_) => return saved,
+            None => None,
+        };
+        // Company OS runs OMP under its own broker. Only reuse the exact
+        // subscription model confirmed ready by that broker for this host.
+        self.defaults
+            .model_for(HarnessId::Codex)
+            .and_then(|last| {
+                let id = format!("openai-codex/{}", last.id);
+                models
+                    .iter()
+                    .find(|m| m.id == id && matches!(m.readiness, ModelReadiness::Ready))
+            })
+            .map(|m| m.id.as_str())
+            .or(fallback)
     }
 
     /// Effective reasoning — always concrete once the model is known: the
@@ -6511,6 +6553,48 @@ mod tests {
             assert_eq!(pickers.space_target(cx).as_deref(), Some("remote"));
             assert_eq!(pickers.selected_space_index(cx), 0); // empty device
             assert!(pickers.target_generation >= 2);
+        });
+    }
+
+    #[gpui::test]
+    fn company_draft_uses_only_ready_omp_subscription_models(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let state = cx.new(|_| AppState::new());
+        let picker = cx.new(|cx| Pickers::new(state, cx));
+        picker.update(cx, |p, cx| {
+            let company = HarnessId::CompanyOs;
+            p.defaults = ComposerDefaults::default();
+            p.harnesses = Loadable::Ready(vec![descriptor(company, "Company OS")]);
+            p.defaults
+                .remember_model(HarnessId::Codex, "gpt-new".into(), "GPT".into());
+            p.defaults
+                .remember_model(company, "company-os-policy".into(), "Policy".into());
+            let mut policy = bare_model("openrouter/openrouter/free", "Policy");
+            policy.readiness = ModelReadiness::LoginRequired {
+                message: "Sign in".into(),
+            };
+            let mut rows = vec![
+                policy,
+                bare_model("openrouter/paid", "API"),
+                bare_model("openai-codex/gpt-old", "Subscription"),
+            ];
+            p.apply_model_catalog(company, Loadable::Ready(rows.clone()), cx);
+            p.prepare_company_work(cx);
+            assert_eq!(p.resolved(cx).harness, Some(company));
+            assert_eq!(p.resolved(cx).model, Some(rows[0].id.clone()));
+            assert!(p.run_selection_blocked(cx));
+
+            rows.push(bare_model("openai-codex/gpt-new", "Last used"));
+            p.apply_model_catalog(company, Loadable::Ready(rows.clone()), cx);
+            assert_eq!(p.resolved(cx).model, Some(rows[3].id.clone()));
+            assert!(!p.run_selection_blocked(cx));
+            p.apply_model_catalog(company, Loadable::Error("offline".into()), cx);
+            assert_eq!(p.resolved(cx).model.as_deref(), Some("company-os-policy"));
+            rows[0].readiness = ModelReadiness::Ready;
+            p.apply_model_catalog(company, Loadable::Ready(rows.clone()), cx);
+            assert_eq!(p.resolved(cx).model, Some(rows[0].id.clone()));
+            p.pick_model(rows[2].id.clone(), cx);
+            assert_eq!(p.resolved(cx).model, Some(rows[2].id.clone()));
         });
     }
 

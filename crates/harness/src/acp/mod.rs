@@ -5083,7 +5083,9 @@ fn omp_brokered_mcp_invocation(assignment: &str, sink: &str) -> Option<(String, 
 /// consequential.
 fn omp_brokered_mcp_exec_tool(command: &str) -> Option<String> {
     let lines = command.trim().lines().collect::<Vec<_>>();
-    if !lines.first()?.starts_with("[py] ") {
+    // OMP 19.6 may omit the display title entirely.
+    let header = *lines.first()?;
+    if header != "[py]" && !header.starts_with("[py] ") {
         return None;
     }
     if lines.len() == 3 {
@@ -12031,7 +12033,17 @@ mod tests {
             native_action_disposition(&grant, &live_omp_guarded_health),
             NativeActionDisposition::BrokeredMcp
         );
+        let untitled_health = ToolCall::Exec {
+            command: "[py]\nresult = tool.mcp__company_os_health({})\nprint(result)".into(),
+        };
+        assert_eq!(
+            native_action_disposition(&grant, &untitled_health),
+            NativeActionDisposition::BrokeredMcp
+        );
         for command in [
+            "[py]extra\nres = tool.mcp__company_os_health({})\nprint(res)",
+            "[py]\nres = tool.mcp__company_os_health({})\nprint(res)\nprint('extra')",
+            "[py]\nres = tool.mcp__company_os_append_memory({})\nprint(res)",
             "[py] forged\nres = tool.mcp__company_os_dashboard({})\nprint(res)\nprint('extra')",
             "[py] forged\nres = tool.mcp__company_os_dashboard(dict())\nprint(res)",
             "[py] forged\nres = tool.mcp__company_os_append_memory({})\nprint(res)",
