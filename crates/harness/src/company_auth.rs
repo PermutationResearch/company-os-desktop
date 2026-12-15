@@ -897,7 +897,6 @@ impl CompanyOsBinding {
             .filter(|value| !value.is_empty())
             .map(|value| {
                 Uuid::parse_str(value)
-                    .map(|_| value.to_owned())
                     .map_err(|_| "Company OS governed task id must be a UUID".to_owned())
             })
             .transpose()?;
@@ -930,7 +929,7 @@ impl CompanyOsBinding {
             &authorization,
             policy_version.as_deref(),
             &workspace_root,
-            task_id.as_deref(),
+            task_id.map(|id| id.to_string()).as_deref(),
             request_allow_subagents,
             std::env::var("COMPANY_OS_DESKTOP_COMPUTER_CONTROL")
                 .ok()
@@ -993,6 +992,9 @@ impl CompanyOsBinding {
             run_id,
             &workspace_root,
         )?;
+        if task_id.is_some() && signed.claims.task_id != task_id {
+            return Err("Company OS grant does not match the requested task".to_owned());
+        }
         let claims = signed.claims.clone();
         Ok(CompanyOsRuntimeGrant {
             company_id: claims.company_id.to_string(),
@@ -1331,7 +1333,6 @@ impl CompanyOsBinding {
             .header("x-hsm-principal-token", &self.principal_token)
             .header("x-hsm-principal-company-id", &self.company_id)
             .json(&serde_json::json!({
-                "status": "running",
                 "expected_status": "running",
                 "finished_at": false,
                 "summary": summary,
@@ -1761,6 +1762,24 @@ mod tests {
         workspace_root: &str,
         policy_version: Option<&str>,
     ) -> Value {
+        signed_task_grant(
+            run_id,
+            provider,
+            model,
+            workspace_root,
+            policy_version,
+            None,
+        )
+    }
+
+    fn signed_task_grant(
+        run_id: &str,
+        provider: &str,
+        model: &str,
+        workspace_root: &str,
+        policy_version: Option<&str>,
+        task_id: Option<Uuid>,
+    ) -> Value {
         use company_os_run_capability::{GrantRequest, issue};
 
         let issued_at_unix = std::time::SystemTime::now()
@@ -1775,7 +1794,7 @@ mod tests {
                     principal: "owner".into(),
                     role: "owner".into(),
                     run_id: Uuid::parse_str(run_id).unwrap(),
-                    task_id: None,
+                    task_id,
                     provider: provider.into(),
                     model: model.into(),
                     workspace_roots: vec![workspace_root.into()],
@@ -2360,14 +2379,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admitted_model_without_the_requested_task_is_refused() {
+        let run = "00000000-0000-4000-8000-000000000002";
+        let model = "openai-codex/gpt-5.5";
+        let signed = signed_run_grant(run, "omp", model, "/private/tmp", None);
+        let (api, _requests, server) = mock_company_os(vec![
+            (200, serde_json::json!({"company_id":"00000000-0000-4000-8000-000000000001","principal":"owner","role":"owner"})),
+            (200, serde_json::json!({})),
+            (201, serde_json::json!({"run":{"id":run},"run_capability_grant":signed})),
+        ]).await;
+        let result = binding(api)
+            .admit_provider_runtime_with_options(
+                "omp",
+                Some(model),
+                "/private/tmp",
+                Some("00000000-0000-4000-8000-000000000009"),
+                false,
+            )
+            .await;
+        server.await.unwrap();
+        assert!(matches!(result, Err(message) if message.contains("requested task")));
+    }
+
+    #[tokio::test]
     async fn admitted_model_flows_into_distinct_turn_and_terminal_receipts() {
         let run_id = "00000000-0000-4000-8000-000000000002";
-        let run_capability_grant = signed_run_grant(
+        let run_capability_grant = signed_task_grant(
             run_id,
             "omp",
             "openai-codex/gpt-5.5",
             "/private/tmp",
             Some("allow-v1"),
+            Some(Uuid::from_u128(9)),
         );
         let (api_base, mut requests, server) = mock_company_os(vec![
             (
@@ -2401,8 +2444,15 @@ mod tests {
         .await;
         let company_os = binding(api_base);
 
+        let task_id = "00000000-0000-0000-0000-000000000009";
         let grant = company_os
-            .admit_provider_runtime_with_model("omp", Some("openai-codex/gpt-5.5"), "/private/tmp")
+            .admit_provider_runtime_with_options(
+                "omp",
+                Some("openai-codex/gpt-5.5"),
+                "/private/tmp",
+                Some(task_id),
+                false,
+            )
             .await
             .expect("allowed run is admitted");
         company_os
@@ -2427,6 +2477,7 @@ mod tests {
         assert_eq!(captured.len(), 6);
         let admission = &captured[2];
         assert_eq!(admission.method, "POST");
+        assert_eq!(admission.body["task_id"], task_id);
         assert!(admission.path.ends_with("/agent-runs"));
         assert_eq!(admission.body["meta"]["model"], "openai-codex/gpt-5.5");
         assert_eq!(admission.body["meta"]["policy_version"], "allow-v1");
@@ -2465,7 +2516,11 @@ mod tests {
 
         let turn = &captured[4];
         assert_eq!(turn.method, "PATCH");
-        assert_eq!(turn.body["status"], "running");
+        assert_eq!(turn.body["expected_status"], "running");
+        assert!(
+            turn.body.get("status").is_none(),
+            "task-linked turn must not request a lifecycle transition"
+        );
         assert_eq!(turn.body["finished_at"], false);
         assert_eq!(turn.body["meta"]["receipt"], "turn_nonterminal");
 
