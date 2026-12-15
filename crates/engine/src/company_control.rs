@@ -14,6 +14,7 @@ use zeron_rpc::{RpcError, RpcReply, methods};
 
 const MAX_OUTPUT: u64 = 2 * 1024 * 1024;
 
+#[derive(Clone)]
 pub struct CompanyControlRpc {
     repository: Option<PathBuf>,
     allow_local_control: bool,

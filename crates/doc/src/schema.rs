@@ -538,6 +538,12 @@ impl SessionDoc {
         )?;
         map.insert("issuedBy", entry.issued_by.as_str())?;
         map.insert("issuedAt", entry.issued_at)?;
+        if let Some(restriction) = &entry.outside_agent {
+            map.insert(
+                "outsideAgent",
+                loro_value_from_json(&serde_json::to_value(restriction)?),
+            )?;
+        }
         if let Some(based_on) = &entry.based_on {
             map.insert(
                 "basedOn",
@@ -2069,6 +2075,7 @@ mod tests {
                 prompt: "focus".into(),
                 message_id: None,
             },
+            outside_agent: None,
             issued_by: "dev-b".into(),
             issued_at: 10,
             based_on: None,

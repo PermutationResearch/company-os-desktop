@@ -93,6 +93,7 @@ async fn execution_lease_outlives_dropped_run_and_title_streams_until_child_is_r
 
 fn request(prompt: &str) -> RunRequest {
     RunRequest {
+        execution_ceiling: None,
         mcp: None,
         prompt: prompt.into(),
         harness: None,
@@ -1446,6 +1447,47 @@ async fn title_run_preserves_read_only_and_replaces_coding_instructions() {
             }
         )),
         "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn outside_agent_run_preserves_sandbox_disables_mcp_and_declines_escalation() {
+    let (controls, _steer, token) = controls("Yes");
+    let mut req = request("scenario:outside-agent");
+    req.auto_approve = false;
+    req.execution_ceiling = Some(zeron_proto::ExecutionCeiling::OutsideAgentWorkspaceWrite);
+    let mut stream = harness().run(req, controls).await.unwrap();
+    let events = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            let event = event.unwrap();
+            let done = matches!(event, AgentEvent::Done { .. });
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+        events
+    })
+    .await
+    .unwrap();
+    token.cancel();
+    assert!(events.iter().any(|event| matches!(event, AgentEvent::TextDelta {text} if text == "Outside agent remained restricted")), "{events:?}");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Done {
+                status: DoneStatus::Completed,
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::InputRequested { .. })),
+        "outside agent escalation reached human input"
     );
 }
 

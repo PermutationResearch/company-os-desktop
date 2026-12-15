@@ -428,6 +428,26 @@ fn last_pending_input(messages: &[RenderedMessage]) -> Option<Value> {
 // ---- dispatch ----------------------------------------------------------------
 
 impl Tools {
+    pub async fn outside_agent_ready(&self) -> Result<(), String> {
+        if let Some(grant) = self.zeron.outside_agent() {
+            let capability = self
+                .zeron
+                .call(zeron_rpc::methods::OUTSIDE_AGENT_CAPABILITIES, json!({}))
+                .await
+                .map_err(|_| {
+                    "Outside agents require an updated, running local desktop engine".to_owned()
+                })?;
+            if capability["version"] != 1
+                || capability["localDeviceId"].as_str() != Some(grant.device_id.as_str())
+            {
+                return Err(
+                    "Outside agents require the guarded local engine on their approved device"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
     pub fn new(zeron: Arc<Zeron>) -> Self {
         Self {
             zeron,
@@ -436,16 +456,58 @@ impl Tools {
     }
 
     pub fn list(&self) -> Vec<ToolDef> {
-        catalog()
+        let mut tools = catalog();
+        if let Some(grant) = self.zeron.outside_agent() {
+            tools.retain(|tool| grant.allows_tool(tool.name));
+            for tool in &mut tools {
+                if tool.name == "create_chat" {
+                    tool.description = "Create a standalone chat in an approved project, with at most workspace-write permissions. Optionally send its first prompt.";
+                    let props = tool.input_schema["properties"].as_object_mut().unwrap();
+                    for key in ["cwd", "branch", "parent"] {
+                        props.remove(key);
+                    }
+                    props.insert("kind".into(), json!({"type":"string","enum":["chat"]}));
+                    props.insert(
+                        "sandbox".into(),
+                        json!({"type":"string","enum":["read-only","workspace-write"]}),
+                    );
+                    tool.input_schema["required"] = json!(["project"]);
+                }
+                if tool.name == "send_message" {
+                    tool.description = "Send an attributed message as a bounded turn. A stronger live runtime is refused.";
+                    tool.input_schema["properties"]["mode"] =
+                        json!({"type":"string","enum":["auto","run"]});
+                }
+                tool.input_schema["additionalProperties"] = json!(false);
+            }
+        }
+        tools
     }
 
     pub fn has(&self, name: &str) -> bool {
-        catalog().iter().any(|t| t.name == name)
+        self.list().iter().any(|t| t.name == name)
     }
 
     /// `Ok` is the tool's structured result; `Err` is a message the model
     /// should read (surfaced as `isError`, never as a protocol error).
-    pub async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
+    pub async fn call(&self, name: &str, mut args: Value) -> Result<Value, String> {
+        if let Some(grant) = self.zeron.outside_agent() {
+            let tool = self
+                .list()
+                .into_iter()
+                .find(|tool| tool.name == name)
+                .ok_or_else(|| "tool is not permitted by the outside agent grant".to_owned())?;
+            let object = args
+                .as_object()
+                .ok_or_else(|| "arguments must be an object".to_owned())?;
+            let properties = tool.input_schema["properties"].as_object().unwrap();
+            if object.keys().any(|key| !properties.contains_key(key)) {
+                return Err("outside agent arguments contain unsupported fields".into());
+            }
+            grant
+                .constrain_args(name, &mut args)
+                .map_err(|error| error.to_string())?;
+        }
         let result = match name {
             "whoami" => self.whoami().await,
             "list_devices" => self.list_devices().await,
@@ -567,7 +629,10 @@ impl Tools {
             Some(key) => Some(self.zeron.resolve_device_id(Some(key)).await?),
             None => None,
         };
-        let harnesses = self.zeron.harnesses_on(device.as_deref()).await?;
+        let mut harnesses = self.zeron.harnesses_on(device.as_deref()).await?;
+        if self.zeron.outside_agent().is_some() {
+            harnesses.retain(|h| h.id == HarnessId::Codex);
+        }
         Ok(json!({
             "harnesses": harnesses.iter().map(|h| json!({
                 "id": h.id,
@@ -704,7 +769,22 @@ impl Tools {
             .zeron
             .resolve_target(args.project.as_deref(), args.device.as_deref())
             .await?;
+        if let Some(grant) = self.zeron.outside_agent() {
+            anyhow::ensure!(
+                space
+                    .as_ref()
+                    .is_some_and(|space| grant.allows_space(space))
+                    && device_id == grant.device_id,
+                "project is outside the approved scope"
+            );
+        }
         let harnesses = self.zeron.harnesses_on(Some(&device_id)).await?;
+        if self.zeron.outside_agent().is_some() {
+            anyhow::ensure!(
+                args.harness.as_deref().is_none_or(|id| id == "codex"),
+                "outside agents can execute only the sandboxed Codex harness"
+            );
+        }
         let harness = match args.harness.as_deref() {
             Some(raw) => {
                 let id: HarnessId = parse_enum("harness", raw).map_err(anyhow::Error::msg)?;
@@ -713,6 +793,15 @@ impl Tools {
                     "harness {raw} is not available on device {device_id} (see list_harnesses with device)"
                 );
                 id
+            }
+            None if self.zeron.outside_agent().is_some() => {
+                anyhow::ensure!(
+                    harnesses
+                        .iter()
+                        .any(|h| h.id == HarnessId::Codex && h.available()),
+                    "sandboxed Codex is not available on this device"
+                );
+                HarnessId::Codex
             }
             None => default_harness(&harnesses).with_context(|| format!("device {device_id}"))?,
         };
@@ -911,6 +1000,10 @@ impl Tools {
             .as_deref()
             .and_then(|id| spaces.iter().find(|s| s.id == id));
         let baseline = session_for(&sessions, &chat);
+        if self.zeron.outside_agent().is_some() && baseline.as_ref().is_some_and(|session|
+            matches!(session.status, SessionStatus::Working | SessionStatus::AwaitingInput)) {
+            anyhow::bail!("outside agents must wait for the current turn to finish before sending");
+        }
         let mode = args.mode.as_deref().unwrap_or("auto");
         let message_ids = self
             .zeron
@@ -967,6 +1060,9 @@ impl Tools {
 
     async fn archive_chat(&self, args: ArchiveArgs) -> anyhow::Result<Value> {
         let chat = self.zeron.resolve_chat(&args.chat).await?;
+        if let Some(grant) = self.zeron.outside_agent() {
+            grant.check_write(&chat)?;
+        }
         let archived = args.archived.unwrap_or(true);
         self.zeron
             .mutate(json!({ "op": "setChatArchived", "chatId": chat.id, "archived": archived }))
@@ -976,6 +1072,9 @@ impl Tools {
 
     async fn interrupt_chat(&self, args: ChatArgs) -> anyhow::Result<Value> {
         let chat = self.zeron.resolve_chat(&args.chat).await?;
+        if let Some(grant) = self.zeron.outside_agent() {
+            grant.check_write(&chat)?;
+        }
         let command_id = self
             .zeron
             .queue_command(&chat.id, &SessionCommandPayload::Interrupt {})
@@ -1035,6 +1134,12 @@ impl Tools {
     /// an agent-to-agent message from a typed one. Reply instructions always
     /// use the full id: display prefixes need not uniquely identify a chat.
     async fn attribute(&self, target: &Chat, text: &str) -> String {
+        if let Some(grant) = self.zeron.outside_agent() {
+            return format!(
+                "[Outside agent {} · grant {}]\n\n{text}",
+                grant.client_id, grant.id
+            );
+        }
         let Some(origin_id) = self.zeron.origin().chat_id.as_deref() else {
             return text.to_owned();
         };
@@ -1067,6 +1172,15 @@ impl Tools {
         text: String,
         mode: &str,
     ) -> anyhow::Result<Value> {
+        if let Some(grant) = self.zeron.outside_agent() {
+            grant.check_write(chat)?;
+            anyhow::ensure!(
+                chat.config
+                    .as_ref()
+                    .is_some_and(|config| config.harness == HarnessId::Codex),
+                "outside agents can execute only the sandboxed Codex harness"
+            );
+        }
         let harness = chat
             .config
             .as_ref()
@@ -1097,6 +1211,7 @@ impl Tools {
                     .or_else(|| space.map(|s| s.path.clone()))
                     .unwrap_or_else(|| "~".into());
                 let request = RunRequest {
+                    execution_ceiling: None,
                     mcp: None,
                     prompt: text,
                     harness: Some(harness),
@@ -1274,6 +1389,8 @@ mod tests {
         dispatch_barrier: Option<tokio::sync::Barrier>,
         beta_parent: Option<String>,
         beta_remote: bool,
+        outside_codex: bool,
+        outside_engine_missing: bool,
         extra_chats: Vec<Value>,
         catalog_error: Option<&'static str>,
         reads: Mutex<Vec<(String, Value)>>,
@@ -1297,6 +1414,12 @@ mod tests {
             }
             let remote = params["targetDeviceId"] == "dev-remote";
             Ok(match method {
+                methods::OUTSIDE_AGENT_CAPABILITIES if self.outside_engine_missing => {
+                    return Err(RpcError::UnknownMethod(method.into()));
+                }
+                methods::OUTSIDE_AGENT_CAPABILITIES => {
+                    RpcReply::Value(json!({"version":1,"localDeviceId":"dev-local"}))
+                }
                 methods::LOCAL_DEVICE => RpcReply::Value(json!({ "deviceId": "dev-local" })),
                 methods::ENGINE_INFO => RpcReply::Value(json!({
                     "deviceId": "dev-local", "workspaceScope": "local"
@@ -1320,7 +1443,7 @@ mod tests {
                     {
                         "id": "chat-alpha-1", "deviceId": "dev-local", "title": "Alpha",
                         "archived": false, "spaceId": "space-1",
-                        "config": { "harness": "claude-code", "model": "opus", "reasoning": null, "sandbox": "workspace-write" },
+                        "config": { "harness": if self.outside_codex { "codex" } else { "claude-code" }, "model": "opus", "reasoning": null, "sandbox": "workspace-write" },
                         "createdAt": "2026-09-01T00:00:00Z"
                     },
                     {
@@ -1345,7 +1468,7 @@ mod tests {
                     { "id": "claude-code", "name": "Claude Code", "supportsSteering": true,
                       "steeringMode": "step-boundary", "reasoningLevels": [], "installed": true, "enabled": true },
                     { "id": "codex", "name": "Codex", "supportsSteering": true,
-                      "steeringMode": "turn-boundary", "reasoningLevels": [], "installed": false, "enabled": true }
+                      "steeringMode": "turn-boundary", "reasoningLevels": [], "installed": self.outside_codex, "enabled": true }
                 ])),
                 methods::LIST_MODELS if remote => RpcReply::Value(json!([
                     {"id":"remote-model", "label":"Remote model"}
@@ -1382,6 +1505,184 @@ mod tests {
     fn tools(world: Arc<World>, origin: Origin) -> Tools {
         let client = memory_client(world);
         Tools::new(Arc::new(Zeron::with_client(client, origin)))
+    }
+
+    fn outside_tools(world: Arc<World>, mode: &str) -> Tools {
+        let grant = crate::OutsideAgentGrant::parse(&json!({
+            "id":"grant-1", "company_id":"company-1", "client_id":"client-1",
+            "mode":mode, "project_ids":["space-1"], "device_id":"dev-local", "sandbox":"workspace-write"
+        }).to_string()).unwrap();
+        Tools::new(Arc::new(
+            Zeron::with_client(memory_client(world), Origin::default())
+                .with_outside_agent(Some(grant)),
+        ))
+    }
+
+    #[tokio::test]
+    async fn outside_read_only_denies_writes_and_hidden_tools_before_dispatch() {
+        let world = Arc::new(World::default());
+        let tools = outside_tools(world.clone(), "read_only");
+        for name in [
+            "create_chat",
+            "send_message",
+            "interrupt_chat",
+            "archive_chat",
+            "respond_to_input",
+            "create_chats",
+            "whoami",
+        ] {
+            assert!(!tools.has(name), "forbidden tool advertised: {name}");
+            assert!(
+                tools
+                    .call(name, json!({"project":"space-1", "chat":"alpha"}))
+                    .await
+                    .is_err(),
+                "forbidden tool dispatched: {name}"
+            );
+        }
+        assert!(world.writes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn outside_writes_fail_closed_with_an_older_engine() {
+        let world = Arc::new(World {
+            outside_codex: true,
+            outside_engine_missing: true,
+            ..Default::default()
+        });
+        let tools = outside_tools(world.clone(), "manage_chats");
+        assert!(
+            tools
+                .call("create_chat", json!({"project":"space-1"}))
+                .await
+                .is_err()
+        );
+        assert!(
+            tools
+                .call("send_message", json!({"chat":"alpha","text":"hello"}))
+                .await
+                .is_err()
+        );
+        assert!(world.writes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn outside_scope_filters_before_resolution_and_pins_catalog_device() {
+        let world = Arc::new(World {
+            extra_chats: vec![json!({
+                "id":"secret-chat", "title":"Secret", "deviceId":"dev-remote", "spaceId":"space-remote",
+                "archived":false, "createdAt":"2026-09-01T00:00:00Z"
+            })],
+            ..Default::default()
+        });
+        let tools = outside_tools(world.clone(), "manage_chats");
+        let devices = tools.call("list_devices", json!({})).await.unwrap();
+        assert_eq!(devices["devices"].as_array().unwrap().len(), 1);
+        let projects = tools.call("list_projects", json!({})).await.unwrap();
+        assert_eq!(projects["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(projects["projects"][0]["id"], "space-1");
+        let chats = tools.call("list_chats", json!({})).await.unwrap();
+        assert_eq!(chats["total"], 2);
+        let error = tools
+            .call("read_chat", json!({"chat":"Secret"}))
+            .await
+            .unwrap_err();
+        assert!(
+            !error.contains("secret-chat"),
+            "forbidden chat metadata leaked: {error}"
+        );
+        assert!(
+            tools
+                .call(
+                    "list_models",
+                    json!({"harness":"codex", "device":"dev-remote"})
+                )
+                .await
+                .is_err()
+        );
+        tools
+            .call("list_models", json!({"harness":"claude-code"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            world.reads.lock().unwrap().last().unwrap().1["targetDeviceId"],
+            "dev-local"
+        );
+    }
+
+    #[tokio::test]
+    async fn outside_create_denies_scope_and_permission_overrides() {
+        let world = Arc::new(World {
+            outside_codex: true,
+            ..Default::default()
+        });
+        let tools = outside_tools(world.clone(), "manage_chats");
+        for args in [
+            json!({}),
+            json!({"project":"space-remote"}),
+            json!({"project":"space-1", "cwd":"/escape"}),
+            json!({"project":"space-1", "sandbox":"danger-full-access"}),
+            json!({"project":"space-1", "kind":"side"}),
+            json!({"project":"space-1", "auto_approve":true}),
+        ] {
+            assert!(
+                tools.call("create_chat", args.clone()).await.is_err(),
+                "unsafe create accepted: {args}"
+            );
+        }
+        assert!(world.writes.lock().unwrap().is_empty());
+        let created = tools
+            .call("create_chat", json!({"project":"space-1"}))
+            .await
+            .unwrap();
+        assert_eq!(created["kind"], "chat");
+        assert!(created["parentChatId"].is_null());
+    }
+
+    #[tokio::test]
+    async fn outside_send_carries_immutable_ceiling_and_refuses_stronger_chats() {
+        let world = Arc::new(World {
+            outside_codex: true,
+            extra_chats: vec![json!({
+                "id":"unsafe-chat", "title":"Unsafe", "deviceId":"dev-local", "spaceId":"space-1",
+                "archived":false, "createdAt":"2026-09-01T00:00:00Z",
+                "config":{"harness":"claude-code","sandbox":"danger-full-access"}
+            })],
+            ..Default::default()
+        });
+        let tools = outside_tools(world.clone(), "manage_chats");
+        assert!(
+            tools
+                .call("send_message", json!({"chat":"Unsafe", "text":"no"}))
+                .await
+                .is_err()
+        );
+        assert!(
+            tools
+                .call(
+                    "send_message",
+                    json!({"chat":"alpha", "text":"no", "mode":"queue"})
+                )
+                .await
+                .is_err()
+        );
+        assert!(world.writes.lock().unwrap().is_empty());
+        tools
+            .call("send_message", json!({"chat":"alpha", "text":"hello"}))
+            .await
+            .unwrap();
+        let writes = world.writes.lock().unwrap();
+        let command = &writes.last().unwrap().1;
+        assert_eq!(command["outsideAgent"]["projectId"], "space-1");
+        assert_eq!(command["outsideAgent"]["deviceId"], "dev-local");
+        assert_eq!(command["command"]["request"]["sandbox"], "workspace-write");
+        assert_eq!(command["command"]["request"]["autoApprove"], false);
+        assert!(
+            command["command"]["request"]["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("Outside agent client-1")
+        );
     }
 
     #[tokio::test]

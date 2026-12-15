@@ -111,6 +111,9 @@ impl CompanyHomePage {
         {
             return;
         }
+        self.workspace_visible = true;
+        self.overview_open = true;
+        self.memory_details_open = true;
         if self.state.read(cx).workspace_scope == Some(zeron_proto::WorkspaceScope::Synced) {
             self.control.error =
                 Some("Workspace control is available only on a device-local workspace".to_owned());

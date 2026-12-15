@@ -55,7 +55,7 @@ pub struct BotChatSeed {
 }
 
 impl BotChatSeed {
-    fn from_agent(agent: &CompanyAgentProjection) -> Self {
+    pub(super) fn from_agent(agent: &CompanyAgentProjection) -> Self {
         let text = |value: &Option<String>| {
             value
                 .as_deref()
@@ -495,10 +495,39 @@ impl CompanyAgentGroupsPage {
         };
         let agent_ids = self.selected_agents.iter().cloned().collect::<Vec<_>>();
         self.busy = true;
-        self.status = Some("Creating the group…".into());
+        let direct = self.opening_agent.clone();
+        self.status = Some(
+            if direct.is_some() {
+                "Opening conversation…"
+            } else {
+                "Creating the group…"
+            }
+            .into(),
+        );
         self.request = Some(cx.spawn(async move |this, cx| {
             let client = engine.client();
             let result = async {
+                // A Home shortcut can arrive before the Bots directory has loaded.
+                // Check existing rooms before creating a one-person conversation.
+                if let Some((id, _)) = direct {
+                    let directory = client
+                        .call(methods::LIST_COMPANY_AGENT_GROUPS, json!({}))
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let groups = directory["groups"]
+                        .as_array()
+                        .ok_or("Couldn’t load conversations")?;
+                    if let Some(group_id) = single_bot_room(groups, &id) {
+                        let room = client
+                            .call(
+                                methods::READ_COMPANY_AGENT_GROUP,
+                                json!({"groupId": group_id}),
+                            )
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        return Ok((group_id, groups.clone(), room));
+                    }
+                }
                 let created = client
                     .call(
                         methods::CREATE_COMPANY_AGENT_GROUP,
@@ -531,6 +560,7 @@ impl CompanyAgentGroupsPage {
             .await;
             this.update(cx, |page, cx| {
                 page.busy = false;
+                page.opening_agent = None;
                 match result {
                     Ok((group_id, groups, room)) => {
                         page.groups = groups;
@@ -607,6 +637,11 @@ impl CompanyAgentGroupsPage {
         if self.busy {
             return;
         }
+        if self.state.read(cx).engine().is_none() {
+            self.status = Some("Reconnect to Company OS to open a conversation.".into());
+            cx.notify();
+            return;
+        }
         let Some(agent) = self
             .agents
             .iter()
@@ -617,11 +652,21 @@ impl CompanyAgentGroupsPage {
             return;
         };
         let name = agent.name.clone();
+        if self.current_id.is_some() && !self.message_input.read(cx).text().trim().is_empty() {
+            self.status =
+                Some("Finish or clear the draft in this conversation before switching.".into());
+            cx.notify();
+            return;
+        }
         if let Some(group_id) = single_bot_room(&self.groups, &agent_id) {
             self.open(group_id, cx);
             return;
         }
         self.selected_agents.clear();
+        self.current = None;
+        self.current_id = None;
+        self.poll = None;
+        self.opening_agent = Some((agent_id.clone(), name.clone()));
         self.selected_agents.insert(agent_id);
         self.title_input
             .update(cx, |input, cx| input.set_text(name, cx));
@@ -676,6 +721,10 @@ impl CompanyAgentGroupsPage {
     }
 
     fn close_current(&mut self, cx: &mut Context<Self>) {
+        if self.opening_agent.is_some() {
+            self.request = None;
+            self.busy = false;
+        }
         self.current = None;
         self.current_id = None;
         self.opening_agent = None;
@@ -1029,6 +1078,9 @@ impl CompanyAgentGroupsPage {
                     .text_color(theme.danger)
                     .child(status),
             );
+        }
+        if self.opening_agent.is_some() {
+            return root.into_any_element();
         }
         let focus_input = self.message_input.clone();
         let send = div()

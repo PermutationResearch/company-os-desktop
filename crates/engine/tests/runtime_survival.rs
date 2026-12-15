@@ -63,6 +63,7 @@ fn done(status: DoneStatus) -> AgentEvent {
         result: None,
         error: None,
         session_id: Some("provider-session".into()),
+        error_class: None,
     }
 }
 
@@ -232,6 +233,7 @@ fn rig_full(adopts_config: bool, turn_boundary: bool) -> Rig {
 
 fn request(prompt: &str) -> RunRequest {
     RunRequest {
+        execution_ceiling: None,
         mcp: None,
         prompt: prompt.into(),
         harness: Some(HarnessId::Mock),

@@ -303,6 +303,16 @@ pub struct RunRequest {
     /// no Zeron tools; title runs never carry it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpServer>,
+    /// Host-stamped restriction that survives queued turns and startup retries.
+    /// Restricted runs must not inherit native MCP or a stronger warm runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_ceiling: Option<ExecutionCeiling>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExecutionCeiling {
+    OutsideAgentWorkspaceWrite,
 }
 
 /// A stdio MCP server the harness should add to the agent's session, on top

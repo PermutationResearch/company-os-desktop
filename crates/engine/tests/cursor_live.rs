@@ -73,6 +73,7 @@ fn start(core: &EngineCore, cwd: &std::path::Path, prompt: String) {
             SessionCommandPayload::Run {
                 message_id: uuid::Uuid::new_v4().to_string(),
                 request: RunRequest {
+                    execution_ceiling: None,
                     mcp: None,
                     prompt,
                     harness: Some(HarnessId::Cursor),
@@ -133,6 +134,7 @@ async fn remote_steer_batch_reaches_real_muse_with_every_message() {
         handle.doc().queue_command(&zeron_doc::SessionCommandEntry {
             id: format!("remote-{i}"),
             payload: SessionCommandPayload::Steer {prompt: format!("Remember {token}. Reply with the immediately previous user token and this token. Do not use tools."), message_id: Some(format!("message-{i}"))},
+            outside_agent: None,
             issued_by: "remote-viewer".into(), issued_at: now + i as i64,
             based_on: None, expires_at: None, status: zeron_doc::SessionCommandStatus::Pending, resolution: None,
         }).unwrap();

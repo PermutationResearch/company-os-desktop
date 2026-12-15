@@ -40,6 +40,7 @@ async fn quiet_acp_prompt_stays_working_until_response() {
         doc.queue_command(&SessionCommandEntry {
             id: id.into(),
             payload,
+            outside_agent: None,
             issued_by: "viewer".into(),
             issued_at: chrono::Utc::now().timestamp_millis(),
             based_on: None,
@@ -54,6 +55,7 @@ async fn quiet_acp_prompt_stays_working_until_response() {
         SessionCommandPayload::Run {
             message_id: "first-user".into(),
             request: RunRequest {
+                execution_ceiling: None,
                 mcp: None,
                 prompt: "tools".into(),
                 harness: None,

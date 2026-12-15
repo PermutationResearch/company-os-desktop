@@ -148,6 +148,8 @@ struct SetHarnessUpdatePolicyParams {
 struct QueueCommandParams {
     chat_id: String,
     command: SessionCommandPayload,
+    #[serde(default)]
+    outside_agent: Option<zeron_doc::OutsideAgentCommand>,
     /// Queued attachments (bytes already committed locally as `pending://`
     /// refs) the engine delivers to a remote host AFTER the command is
     /// durably queued — never as a gate in front of it.
@@ -621,7 +623,8 @@ enum MutateParams {
 pub struct EngineRpc {
     company_control: CompanyControlRpc,
     company_extensions: CompanyExtensionsRpc,
-    company_surfaces: CompanySurfacesRpc,
+    company_surfaces: std::sync::Arc<CompanySurfacesRpc>,
+    voice: crate::voice::VoiceManager,
     sessions: SessionsEngine,
     doc_host: DocHost,
     workspace: WorkspaceHost,
@@ -671,7 +674,10 @@ impl EngineRpc {
         Self {
             company_control: CompanyControlRpc::from_env(workspace_scope),
             company_extensions: CompanyExtensionsRpc::from_env(),
-            company_surfaces: CompanySurfacesRpc::from_env(),
+            company_surfaces: std::sync::Arc::new(
+                CompanySurfacesRpc::from_env().with_registry(registry.clone()),
+            ),
+            voice: sessions.voice_manager(),
             sessions,
             doc_host,
             workspace,
@@ -1861,6 +1867,9 @@ impl RpcService for EngineRpc {
         }
         match method {
             methods::ENGINE_INFO => RpcReply::value(&self.engine_info),
+            methods::OUTSIDE_AGENT_CAPABILITIES => RpcReply::value(&serde_json::json!({
+                "version": 1, "localDeviceId": self.doc_host.device_id(),
+            })),
             methods::ENGINE_READY => RpcReply::value(&serde_json::json!({ "ready": true })),
             methods::LIST_HARNESSES => RpcReply::value(&self.registry.descriptors()),
             methods::INSTALL_HARNESS => {
@@ -1902,6 +1911,10 @@ impl RpcService for EngineRpc {
                     .registry
                     .resolve(p.harness)
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
+                let company = (harness.execution_lane()
+                    == zeron_harness::HarnessExecutionLane::CompanyOsBroker)
+                    .then(crate::company_surfaces::live_models::active_company)
+                    .flatten();
                 let models = crate::model_catalogs::list_with_lease(
                     self.repos.data_dir(),
                     harness,
@@ -1910,6 +1923,10 @@ impl RpcService for EngineRpc {
                 )
                 .await
                 .map_err(|e| RpcError::Failed(e.to_string()))?;
+                if let Some(company) = company {
+                    self.company_surfaces
+                        .observe_picker(&company, p.harness, &models);
+                }
                 RpcReply::value(&models)
             }
             methods::LIST_SKILLS => {
@@ -1972,7 +1989,7 @@ impl RpcService for EngineRpc {
                 let p: QueueCommandParams = parse_params(params)?;
                 let command_id = self
                     .doc_host
-                    .queue_command_with_transfers(&p.chat_id, p.command, p.transfers)
+                    .queue_command_with_context(&p.chat_id, p.command, p.transfers, p.outside_agent)
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&serde_json::json!({ "commandId": command_id }))
             }

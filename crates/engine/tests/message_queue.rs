@@ -142,7 +142,7 @@ impl Harness for HeldHarness {
                     steer = steering.recv() => match steer {
                         Some(message) => {
                             prompts.lock().unwrap().push(message.prompt);
-                            (AgentEvent::Steered { assistant_message_id: None, next_assistant_message_id: Some(uuid::Uuid::new_v4().to_string()) }, false)
+                            (AgentEvent::Steered { assistant_message_id: None, next_assistant_message_id: Some(uuid::Uuid::new_v4().to_string()), }, false)
                         }
                         None => (AgentEvent::Done { status: DoneStatus::Completed, result: None, error: None, session_id: Some("sess-queue".into()), error_class: None }, true),
                     }
@@ -703,6 +703,7 @@ async fn batched_remote_steers_preserve_every_message_in_order_exactly_once() {
                     prompt: prompt.clone(),
                     message_id: Some(format!("remote-message-{i}")),
                 },
+                outside_agent: None,
                 issued_by: "remote-device".into(),
                 issued_at: now + i as i64,
                 based_on: None,

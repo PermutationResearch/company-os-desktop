@@ -9,6 +9,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::OutsideAgentGrant;
 use anyhow::{Context, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -107,6 +108,7 @@ pub enum TurnOutcome {
 pub struct Zeron {
     url: String,
     origin: Origin,
+    outside_agent: Option<OutsideAgentGrant>,
     rpc: Mutex<Option<Arc<RpcClient>>>,
 }
 
@@ -117,6 +119,7 @@ impl Zeron {
         Self {
             url,
             origin,
+            outside_agent: None,
             rpc: Mutex::new(None),
         }
     }
@@ -126,12 +129,25 @@ impl Zeron {
         Self {
             url: String::new(),
             origin,
+            outside_agent: None,
             rpc: Mutex::new(Some(Arc::new(client))),
         }
     }
 
     pub fn origin(&self) -> &Origin {
         &self.origin
+    }
+
+    pub fn with_outside_agent(mut self, grant: Option<OutsideAgentGrant>) -> Self {
+        if grant.is_some() {
+            self.origin = Origin::default();
+        }
+        self.outside_agent = grant;
+        self
+    }
+
+    pub fn outside_agent(&self) -> Option<&OutsideAgentGrant> {
+        self.outside_agent.as_ref()
     }
 
     async fn client(&self) -> anyhow::Result<Arc<RpcClient>> {
@@ -161,17 +177,46 @@ impl Zeron {
     /// restarted underneath a long-lived agent session).
     pub async fn call(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         let client = self.client().await?;
-        match client.call(method, params.clone()).await {
+        match self.guarded_call(&client, method, params.clone()).await {
             Err(RpcError::Closed) => {
                 self.forget_client().await;
                 let client = self.client().await?;
-                client
-                    .call(method, params)
+                self.guarded_call(&client, method, params)
                     .await
                     .map_err(|e| anyhow!("{method}: {e}"))
             }
             other => other.map_err(|e| anyhow!("{method}: {e}")),
         }
+    }
+
+    async fn guarded_call(
+        &self,
+        client: &RpcClient,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        if let Some(grant) = self.outside_agent()
+            && matches!(
+                method,
+                methods::MUTATE | methods::QUEUE_COMMAND | methods::QUEUE_MESSAGE
+            )
+        {
+            // Attest the same connection that accepts the write. A reconnect
+            // repeats this check, so an older restarted engine cannot silently
+            // discard unknown restriction fields and run with full authority.
+            let capability = client
+                .call(methods::OUTSIDE_AGENT_CAPABILITIES, json!({}))
+                .await?;
+            if capability["version"] != 1
+                || capability["localDeviceId"].as_str() != Some(grant.device_id.as_str())
+            {
+                return Err(RpcError::Failed(
+                    "outside agents require the guarded local engine on their approved device"
+                        .into(),
+                ));
+            }
+        }
+        client.call(method, params).await
     }
 
     /// Open a watch stream (reconnecting once if the socket is gone).
@@ -215,6 +260,9 @@ impl Zeron {
     // ---- reads -------------------------------------------------------------
 
     pub async fn local_device_id(&self) -> anyhow::Result<String> {
+        if let Some(grant) = self.outside_agent() {
+            return Ok(grant.device_id.clone());
+        }
         let value = self.call(methods::LOCAL_DEVICE, json!({})).await?;
         value
             .get("deviceId")
@@ -228,15 +276,27 @@ impl Zeron {
     }
 
     pub async fn devices(&self) -> anyhow::Result<Vec<Device>> {
-        self.snapshot_as(methods::WATCH_DEVICES, json!({})).await
+        let mut rows: Vec<Device> = self.snapshot_as(methods::WATCH_DEVICES, json!({})).await?;
+        if let Some(grant) = self.outside_agent() {
+            rows.retain(|row| row.id == grant.device_id);
+        }
+        Ok(rows)
     }
 
     pub async fn spaces(&self) -> anyhow::Result<Vec<Space>> {
-        self.snapshot_as(methods::WATCH_SPACES, json!({})).await
+        let mut rows: Vec<Space> = self.snapshot_as(methods::WATCH_SPACES, json!({})).await?;
+        if let Some(grant) = self.outside_agent() {
+            rows.retain(|row| grant.allows_space(row));
+        }
+        Ok(rows)
     }
 
     pub async fn chats(&self) -> anyhow::Result<Vec<Chat>> {
-        self.snapshot_as(methods::WATCH_CHATS, json!({})).await
+        let mut rows: Vec<Chat> = self.snapshot_as(methods::WATCH_CHATS, json!({})).await?;
+        if let Some(grant) = self.outside_agent() {
+            rows.retain(|row| grant.allows_chat(row));
+        }
+        Ok(rows)
     }
 
     pub async fn sessions(&self) -> anyhow::Result<Vec<Session>> {
@@ -248,6 +308,7 @@ impl Zeron {
     }
 
     pub async fn harnesses_on(&self, device: Option<&str>) -> anyhow::Result<Vec<HarnessInfo>> {
+        let device = self.bound_device(device)?;
         let mut params = json!({});
         if let Some(device) = device {
             params["targetDeviceId"] = json!(device);
@@ -273,6 +334,7 @@ impl Zeron {
         harness: HarnessId,
         device: Option<&str>,
     ) -> anyhow::Result<Vec<Model>> {
+        let device = self.bound_device(device)?;
         let mut params = json!({ "harness": harness });
         if let Some(device) = device {
             params["targetDeviceId"] = json!(device);
@@ -299,6 +361,10 @@ impl Zeron {
         chat_id: &str,
         device: Option<&str>,
     ) -> anyhow::Result<Vec<SessionMessageEntry>> {
+        let device = self.bound_device(device)?;
+        if self.outside_agent().is_some() {
+            self.resolve_chat(chat_id).await?;
+        }
         let mut params = json!({ "chatId": chat_id });
         if let Some(device) = device {
             params["targetDeviceId"] = json!(device);
@@ -345,12 +411,12 @@ impl Zeron {
         payload: &SessionCommandPayload,
     ) -> anyhow::Result<String> {
         let command = serde_json::to_value(payload).context("serialize command")?;
-        let reply = self
-            .call(
-                methods::QUEUE_COMMAND,
-                json!({ "chatId": chat_id, "command": command }),
-            )
-            .await?;
+        let mut params = json!({ "chatId": chat_id, "command": command });
+        if let Some(grant) = self.outside_agent() {
+            let chat = self.resolve_chat(chat_id).await?;
+            params["outsideAgent"] = serde_json::to_value(grant.command(&chat)?)?;
+        }
+        let reply = self.call(methods::QUEUE_COMMAND, params).await?;
         Ok(reply
             .get("commandId")
             .and_then(Value::as_str)
@@ -361,6 +427,10 @@ impl Zeron {
     /// Queue-row send for a busy chat whose harness cannot steer mid-turn:
     /// the host promotes it when the live turn ends.
     pub async fn queue_message(&self, chat_id: &str, text: &str) -> anyhow::Result<String> {
+        anyhow::ensure!(
+            self.outside_agent().is_none(),
+            "outside agents cannot enqueue unbounded messages"
+        );
         let reply = self
             .call(
                 methods::QUEUE_MESSAGE,
@@ -375,6 +445,17 @@ impl Zeron {
     }
 
     // ---- resolution --------------------------------------------------------
+
+    fn bound_device<'a>(&'a self, device: Option<&'a str>) -> anyhow::Result<Option<&'a str>> {
+        let Some(grant) = self.outside_agent() else {
+            return Ok(device);
+        };
+        anyhow::ensure!(
+            device.is_none_or(|id| id == grant.device_id),
+            "device is outside the approved scope"
+        );
+        Ok(Some(&grant.device_id))
+    }
 
     /// Full id, unique id prefix, or exact (case-insensitive) title.
     pub async fn resolve_chat(&self, key: &str) -> anyhow::Result<Chat> {

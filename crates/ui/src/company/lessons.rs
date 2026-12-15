@@ -1,4 +1,4 @@
-//! A compact, read-only view of recurring human decision choices.
+//! Reviewed shared memory and a read-only view of recurring human decisions.
 //!
 //! This page is deliberately not a policy editor. It makes repeated choices
 //! inspectable in the same native workspace where the decisions are made, but
@@ -15,20 +15,27 @@ use zeron_rpc::{
 use crate::state::AppState;
 use crate::theme::Theme;
 
-/// Native read-only projection of repeated enacted human choices.
+mod memory;
+
+/// Company memory and the evidence behind recurring choices.
 pub struct LessonsPage {
     state: Entity<AppState>,
     lessons: Option<CompanyRecurringOverridesProjection>,
+    memory: Entity<memory::MemoryPane>,
+    show_memory: bool,
     expanded_pattern: Option<String>,
     error: Option<SharedString>,
     access_denied: bool,
     loading: bool,
     load_task: Option<Task<()>>,
+    pending_engine: Option<gpui::Subscription>,
 }
 
 impl LessonsPage {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let mut page = Self {
+            memory: cx.new(|cx| memory::MemoryPane::new(state.clone(), cx)),
+            show_memory: true,
             state,
             lessons: None,
             expanded_pattern: None,
@@ -36,25 +43,34 @@ impl LessonsPage {
             access_denied: false,
             loading: false,
             load_task: None,
+            pending_engine: None,
         };
         page.load(cx);
         page
     }
 
-    fn load(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn load(&mut self, cx: &mut Context<Self>) {
+        if self.state.read(cx).engine().is_some() {
+            self.memory.update(cx, |pane, cx| pane.load(cx));
+        }
         if self.loading {
             return;
         }
         self.access_denied = false;
+        self.loading = true;
+        self.error = None;
         let Some(engine) = self.state.read(cx).engine().cloned() else {
-            self.error =
-                Some("Company OS is not connected yet. Retry when it is available.".into());
+            self.pending_engine = Some(cx.observe(&self.state, |page, state, cx| {
+                if state.read(cx).engine().is_some() {
+                    page.pending_engine = None;
+                    page.loading = false;
+                    page.load(cx);
+                }
+            }));
             cx.notify();
             return;
         };
 
-        self.loading = true;
-        self.error = None;
         let task = cx.spawn(async move |this, cx| {
             let mut result = None;
             for attempt in 0..4 {
@@ -92,9 +108,10 @@ impl LessonsPage {
                     Err(error)
                         if error.to_string() == COMPANY_RECURRING_OVERRIDES_ACCESS_DENIED =>
                     {
+                        page.lessons = None;
                         page.access_denied = true;
                     }
-                    Err(error) => page.error = Some(SharedString::from(error.to_string())),
+                    Err(_) => page.error = Some("Couldn’t refresh lessons. Try again.".into()),
                 }
                 cx.notify();
             });
@@ -298,6 +315,39 @@ impl Render for LessonsPage {
             .map(|pattern| self.render_pattern(pattern, &theme, cx))
             .collect();
         let refresh = cx.listener(|this, _, _, cx| this.load(cx));
+        let tabs =
+            [("Shared memory", true), ("Recurring choices", false)].map(|(title, active)| {
+                let selected = active == self.show_memory;
+                div()
+                    .id(title)
+                    .role(gpui::Role::Button)
+                    .aria_label(title)
+                    .tab_index(0)
+                    .px(px(12.))
+                    .py(px(9.))
+                    .rounded(px(7.))
+                    .text_size(px(13.))
+                    .cursor_pointer()
+                    .text_color(if selected {
+                        theme.text
+                    } else {
+                        theme.text_muted
+                    })
+                    .when(selected, |el| el.bg(theme.surface_card))
+                    .hover(|s| s.bg(theme.surface_card))
+                    .focus_visible(|s| s.border_1().border_color(theme.accent))
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        page.show_memory = active;
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(move |page, e: &gpui::KeyDownEvent, _, cx| {
+                        if matches!(e.keystroke.key.as_str(), "enter" | "space" | " ") {
+                            cx.stop_propagation();
+                            page.show_memory = active;
+                            cx.notify();
+                        }
+                    }))
+            });
 
         div()
             .id("company-os-lessons")
@@ -339,18 +389,10 @@ impl Render for LessonsPage {
                                             .text_size(px(13.0))
                                             .line_height(px(20.0))
                                             .text_color(theme.text_muted)
-                                            .child("Repeated choices made by your team, with the decision context that explains them."),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt(px(5.0))
-                                            .text_size(px(12.0))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme.accent)
-                                            .child("Nothing changes automatically."),
+                                            .child(if self.show_memory { "Inspect recent company knowledge, check its source and review a correction before submitting." } else { "See where your team repeatedly chose a different approach. Your settings stay the same." }),
                                     ),
                             )
-                            .child(
+                            .when(!self.show_memory, |el| el.child(
                                 div()
                                     .id("company-lessons-refresh")
                                     .role(gpui::Role::Button)
@@ -367,16 +409,19 @@ impl Render for LessonsPage {
                                     .on_click(refresh)
                                     .text_size(px(12.0))
                                     .text_color(theme.text_muted)
-                                    .child(if self.loading {
+                                    .child(if self.loading && self.lessons.is_some() {
                                         "Refreshing…"
                                     } else if self.error.is_some() || self.access_denied {
                                         "Retry"
                                     } else {
                                         "Refresh"
                                     }),
-                            ),
+                            )),
                     )
-                    .when_some(self.error.clone(), |element, error| {
+                    .child(div().mb(px(14.)).flex().flex_wrap().gap(px(4.)).children(tabs))
+                    .when(self.show_memory, |el| el.child(self.memory.clone()))
+                    .when(!self.show_memory, |el| el
+                    .when_some(self.error.clone().filter(|_| !pattern_rows.is_empty()), |element, error| {
                         element.child(
                             div()
                                 .mb(px(16.0))
@@ -406,6 +451,10 @@ impl Render for LessonsPage {
                                             .text_size(px(14.0))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(theme.text)
+                                            .debug_selector({
+                                                let pending = self.loading;
+                                                move || if pending { "lessons-pending" } else { "lessons-empty" }.to_owned()
+                                            })
                                             .child(if self.loading {
                                                 "Looking for recurring choices…"
                                             } else if self.access_denied {
@@ -422,20 +471,20 @@ impl Render for LessonsPage {
                                             .line_height(px(18.0))
                                             .text_color(theme.text_muted)
                                             .child(if self.loading {
-                                                "Company OS is reading recorded decision episodes."
+                                                "Comparing your team’s decisions with the original recommendations."
                                             } else if self.access_denied {
                                                 "Ask your Company OS administrator to grant access, then retry."
                                             } else if self.error.is_some() {
-                                                "Reconnect to Company OS and retry to load the recorded decisions."
+                                                "Choose Retry to check again."
                                             } else {
-                                                "When the team makes the same different choice in at least two decisions, it will appear here with its recorded context."
+                                                "Once your team chooses the same alternative twice, you’ll see both decisions here."
                                             }),
                                     )
                                     .into_any_element()]
                             } else {
                                 pattern_rows
                             }),
-                    ),
+                    )),
             )
     }
 }
@@ -472,6 +521,19 @@ fn format_opened_at(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn opening_lessons_before_attachment_waits_for_records(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let state = cx.new(|_| AppState::new());
+            LessonsPage::new(state, cx)
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("lessons-pending").is_some());
+        assert!(cx.debug_bounds("lessons-empty").is_none());
+    }
 
     fn pattern(
         count: usize,

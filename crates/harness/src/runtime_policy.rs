@@ -427,6 +427,21 @@ pub fn canonical_omp_model(model: &str) -> String {
     model.to_owned()
 }
 
+/// The old desktop composer default named a policy, not a catalog model.
+const LEGACY_COMPANY_OS_POLICY_MODEL: &str = "company-os-policy";
+/// Catalog model that replaces the retired policy id; the first static row of
+/// the Company OS governed catalog.
+const LEGACY_COMPANY_OS_POLICY_REPLACEMENT: &str = "openrouter/openrouter/free";
+
+/// Map a retired saved model id to its catalog replacement. Every consumer of
+/// the selection (admission, `session/new`, config options) must see the same
+/// id, so callers apply this before the request fans out.
+pub fn migrate_legacy_model(harness: HarnessId, model: Option<&str>) -> Option<String> {
+    let selected = model?.trim();
+    (harness == HarnessId::CompanyOs && selected == LEGACY_COMPANY_OS_POLICY_MODEL)
+        .then(|| LEGACY_COMPANY_OS_POLICY_REPLACEMENT.to_owned())
+}
+
 /// Resolve the exact model identity admitted for a governed composition.
 /// Empty and `default` selections are refused because neither can be proven
 /// to match the model eventually selected by a multi-provider harness.
@@ -439,7 +454,11 @@ pub fn canonical_governed_model(harness: HarnessId, model: Option<&str>) -> Resu
             "Company OS governed execution requires an exact selected model".to_owned()
         })?;
     // Company OS runs on the governed OMP runtime, so it shares OMP's ids.
-    let canonical = if matches!(harness, HarnessId::Omp | HarnessId::CompanyOs) {
+    // Resolve a retired id before admission so the grant and receipts record
+    // the real catalog id.
+    let canonical = if let Some(replacement) = migrate_legacy_model(harness, Some(selected)) {
+        replacement
+    } else if matches!(harness, HarnessId::Omp | HarnessId::CompanyOs) {
         canonical_omp_model(selected)
     } else {
         selected.to_owned()
@@ -572,6 +591,39 @@ mod tests {
         assert_eq!(canonical_omp_model("gpt-5.5"), "openai-codex/gpt-5.5");
         assert_eq!(
             canonical_omp_model("openai-codex/gpt-5.5"),
+            "openai-codex/gpt-5.5"
+        );
+    }
+
+    #[test]
+    fn legacy_model_migration_rewrites_only_the_retired_company_os_id() {
+        assert_eq!(
+            migrate_legacy_model(HarnessId::CompanyOs, Some(" company-os-policy ")).as_deref(),
+            Some("openrouter/openrouter/free")
+        );
+        assert_eq!(
+            migrate_legacy_model(HarnessId::Omp, Some("company-os-policy")),
+            None
+        );
+        assert_eq!(
+            migrate_legacy_model(HarnessId::CompanyOs, Some("openai-codex/gpt-5.5")),
+            None
+        );
+        assert_eq!(migrate_legacy_model(HarnessId::CompanyOs, None), None);
+    }
+
+    #[test]
+    fn legacy_company_policy_model_resolves_to_a_catalog_identity_only_for_company_os() {
+        assert_eq!(
+            canonical_governed_model(HarnessId::CompanyOs, Some("company-os-policy")).unwrap(),
+            "openrouter/openrouter/free"
+        );
+        assert_eq!(
+            canonical_governed_model(HarnessId::Omp, Some("company-os-policy")).unwrap(),
+            "company-os-policy"
+        );
+        assert_eq!(
+            canonical_governed_model(HarnessId::CompanyOs, Some("openai-codex/gpt-5.5")).unwrap(),
             "openai-codex/gpt-5.5"
         );
     }

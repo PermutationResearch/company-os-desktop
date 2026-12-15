@@ -188,7 +188,7 @@ fn prepare_session_prompt(
         )
     {
         return format!(
-            "Company OS tool-name bridge for Oh My Pi: every governed server tool named `company_os_<suffix>` is exposed in this session as `mcp__company_os_<suffix>`. In particular, `company_os_health` -> `mcp__company_os_health`. Invoke the exposed `mcp__company_os_*` tool when the operator names its canonical `company_os_*` form; do not report the canonical name missing solely because OMP namespaces it.\n\n{prompt}"
+            "Company OS tool-name bridge for Oh My Pi: `company_os_health` -> `mcp__company_os_health`. Use the authorized MCP tool directly when listed. In Python eval use exactly two lines, e.g. for company_os_health:\nresult = await company_os.health({{}})\nprint(result)\nUse only an admitted tool and its JSON object arguments. Preserve all approvals.\n\n{prompt}"
         );
     }
     prompt
@@ -1619,6 +1619,7 @@ fn company_tenant_context_requires_login(error: &str) -> bool {
         " is not configured",
         " must be ",
         "rejected the principal authorization",
+        "This device is no longer authorized for the selected company",
         "returned invalid authorization metadata",
         "mismatched principal authorization",
         "principal has no active role",
@@ -1837,6 +1838,7 @@ pub struct AcpHarness {
 fn broker_environment(
     grant: &CompanyOsRuntimeGrant,
     run_capability_verifying_key: &[u8],
+    device_issued_task_binding: bool,
 ) -> Vec<(String, String)> {
     let mut environment = vec![
         (
@@ -1906,6 +1908,12 @@ fn broker_environment(
             grant.host_model_binding.effective_model.clone(),
         ),
     ];
+    if device_issued_task_binding {
+        environment.push((
+            "COMPANY_OS_BROKER_DESKTOP_AGENT_PRINCIPAL".to_owned(),
+            grant.principal.clone(),
+        ));
+    }
     if let Some(version) = grant.policy_version.as_deref().filter(|v| !v.is_empty()) {
         environment.push((
             "COMPANY_OS_BROKER_POLICY_VERSION".to_owned(),
@@ -1965,10 +1973,230 @@ fn company_os_environment(launch: &CompanyOsLaunch) -> Vec<(String, String)> {
 /// broker environment.
 struct GovernedRuntime {
     binding: CompanyOsBinding,
+    device_issued_task_binding: bool,
+    grant_file: Option<crate::run_grant_file::RunGrantFile>,
+    // Shared receipt code borrows this runtime across awaits. The mutex makes
+    // the container Sync; polling uses exclusive get_mut, never a lock guard.
+    renewal: Option<
+        std::sync::Mutex<
+            BoxFuture<'static, Result<(CompanyOsBinding, CompanyOsRuntimeGrant), String>>,
+        >,
+    >,
+    renewal_retry_at: Option<tokio::time::Instant>,
     grant: CompanyOsRuntimeGrant,
     /// Absolute path to the same broker that launched the admitted provider.
     /// Standard ACP adapters use it for the run-scoped Company OS MCP sidecar.
     broker_executable: PathBuf,
+}
+
+impl GovernedRuntime {
+    fn renewal_deadline(&self) -> Option<tokio::time::Instant> {
+        self.grant_file.as_ref()?;
+        if self.renewal.is_some() {
+            return None;
+        }
+        if let Some(retry) = self.renewal_retry_at {
+            return Some(retry);
+        }
+        let remaining = self
+            .grant
+            .expires_at_unix
+            .saturating_sub(runtime_epoch()?)
+            .saturating_sub(120)
+            .max(0);
+        Some(tokio::time::Instant::now() + Duration::from_secs(remaining.min(3600) as u64))
+    }
+
+    fn start_renewal_if_due(&mut self) {
+        if self.grant_file.is_none()
+            || self.renewal.is_some()
+            || self
+                .renewal_retry_at
+                .is_some_and(|deadline| deadline > tokio::time::Instant::now())
+            || runtime_epoch().is_some_and(|now| self.grant.expires_at_unix > now + 120)
+        {
+            return;
+        }
+        let previous = self.grant.clone();
+        let expected_device_issued = self.device_issued_task_binding;
+        self.renewal = Some(std::sync::Mutex::new(Box::pin(async move {
+            let selected = CompanyOsBinding::from_environment()?;
+            if selected.company_id != previous.company_id {
+                return Err("The selected company changed; start a new turn to reconnect".into());
+            }
+            let (binding, device_issued) = selected.for_task_runtime().await?;
+            if device_issued != expected_device_issued {
+                return Err(
+                    "Company OS runtime renewal changed the admitted authorization source".into(),
+                );
+            }
+            let grant = binding.renew_provider_runtime(&previous).await?;
+            Ok((binding, grant))
+        })));
+    }
+
+    fn finish_renewal(
+        &mut self,
+        result: Result<(CompanyOsBinding, CompanyOsRuntimeGrant), String>,
+    ) -> Result<(), String> {
+        self.renewal = None;
+        if runtime_epoch().is_none_or(|now| self.grant.expires_at_unix <= now) {
+            return Err("Company OS run authority expired while renewal was unavailable; reconnect when Company OS is available".into());
+        }
+        match result {
+            Ok((binding, grant)) => {
+                self.grant_file
+                    .as_ref()
+                    .ok_or("Company OS private run authority is unavailable")?
+                    .write(&grant)?;
+                self.binding = binding;
+                self.grant = grant;
+                self.renewal_retry_at = None;
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(delay) = runtime_renewal_retry_after(
+                    &error,
+                    self.grant.expires_at_unix,
+                    runtime_epoch().unwrap_or(i64::MAX),
+                ) {
+                    tracing::warn!(%error, "Company OS renewal will retry while the existing grant remains valid");
+                    self.renewal_retry_at = Some(tokio::time::Instant::now() + delay);
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    async fn renew_if_due(&mut self) -> Result<(), String> {
+        self.start_renewal_if_due();
+        if let Some(renewal) = self.renewal.take() {
+            let result = renewal
+                .into_inner()
+                .map_err(|_| "Company OS renewal state is unavailable")?
+                .await;
+            self.finish_renewal(result)?;
+        }
+        if runtime_epoch().is_none_or(|now| self.grant.expires_at_unix <= now) {
+            return Err("Company OS run authority expired while renewal was unavailable; reconnect when Company OS is available".into());
+        }
+        Ok(())
+    }
+}
+
+fn runtime_epoch() -> Option<i64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_secs() as i64)
+}
+
+fn runtime_renewal_retry_after(error: &str, expires_at: i64, now: i64) -> Option<Duration> {
+    let remaining = expires_at.saturating_sub(now);
+    (remaining > 0 && temporary_runtime_renewal_failure(error))
+        .then(|| Duration::from_secs(remaining.min(15) as u64))
+}
+
+fn temporary_runtime_renewal_failure(error: &str) -> bool {
+    error == "Company OS runtime renewal is temporarily unavailable"
+        || error.starts_with("Company OS access renewal is temporarily unavailable")
+        || error.starts_with("Company OS device key is temporarily unavailable")
+        || error.starts_with("Company OS authorization check failed:")
+        || error
+            .strip_prefix("Company OS authorization check returned HTTP ")
+            .and_then(|status| status.parse::<u16>().ok())
+            .is_some_and(|status| status == 429 || (500..600).contains(&status))
+}
+
+fn runtime_broker_environment(
+    runtime: &GovernedRuntime,
+) -> Result<Vec<(String, String)>, HarnessError> {
+    let mut environment = broker_environment(
+        &runtime.grant,
+        &runtime.binding.run_capability_verifying_key,
+        runtime.device_issued_task_binding,
+    );
+    if let Some(file) = &runtime.grant_file {
+        let path = file.path().to_str().ok_or_else(|| {
+            HarnessError::Protocol("Company OS run authority path is not valid UTF-8".into())
+        })?;
+        environment.push(("COMPANY_OS_BROKER_RUN_GRANT_FILE".into(), path.into()));
+    }
+    Ok(environment)
+}
+
+async fn ensure_current_runtime(
+    runtime: Option<&mut GovernedRuntime>,
+    event_tx: &mpsc::Sender<Result<AgentEvent, HarnessError>>,
+    session_id: &str,
+    interrupt: &CancellationToken,
+) -> Result<(), &'static str> {
+    let Some(runtime) = runtime else {
+        return Ok(());
+    };
+    let remaining = runtime
+        .grant
+        .expires_at_unix
+        .saturating_sub(runtime_epoch().unwrap_or(i64::MAX))
+        .max(0) as u64;
+    match crate::run_renewal::wait_for_renewal(
+        runtime.renew_if_due(),
+        Duration::from_secs(remaining.min(120)),
+        interrupt,
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(crate::run_renewal::RenewalStopped::Cancelled) => {
+            let _ = send(
+                event_tx,
+                AgentEvent::Done {
+                    status: DoneStatus::Interrupted,
+                    result: None,
+                    error: None,
+                    session_id: Some(session_id.into()),
+                    error_class: None,
+                },
+            )
+            .await;
+            Err("cancelled")
+        }
+        Err(stopped) => {
+            let error = match stopped {
+                crate::run_renewal::RenewalStopped::Refused(error) => error,
+                _ => "Company OS run authority expired while renewal was unavailable; reconnect when Company OS is available".into(),
+            };
+            runtime_renewal_error(event_tx, session_id, error).await;
+            Err("authorization_error")
+        }
+    }
+}
+
+async fn runtime_renewal_error(
+    event_tx: &mpsc::Sender<Result<AgentEvent, HarnessError>>,
+    session_id: &str,
+    error: String,
+) {
+    let _ = send(
+        event_tx,
+        AgentEvent::Error {
+            message: error.clone(),
+        },
+    )
+    .await;
+    let _ = send(
+        event_tx,
+        AgentEvent::Done {
+            status: DoneStatus::Errored,
+            result: None,
+            error: Some(error),
+            session_id: Some(session_id.into()),
+            error_class: None,
+        },
+    )
+    .await;
 }
 
 /// Build the protocol-defined stdio MCP descriptor for an admitted provider.
@@ -1988,13 +2216,10 @@ fn governed_mcp_servers(runtime: Option<&GovernedRuntime>) -> Result<Vec<Value>,
     let command = runtime.broker_executable.to_str().ok_or_else(|| {
         HarnessError::Protocol("Company OS provider broker path is not valid UTF-8".into())
     })?;
-    let env = broker_environment(
-        &runtime.grant,
-        &runtime.binding.run_capability_verifying_key,
-    )
-    .into_iter()
-    .map(|(name, value)| json!({ "name": name, "value": value }))
-    .collect::<Vec<_>>();
+    let env = runtime_broker_environment(runtime)?
+        .into_iter()
+        .map(|(name, value)| json!({ "name": name, "value": value }))
+        .collect::<Vec<_>>();
     let desktop = desktop_control::descriptor(runtime, command, &env);
     let mut descriptors = vec![json!({
         "name": "company-os",
@@ -2559,7 +2784,11 @@ impl AcpHarness {
         let provider = crate::runtime_policy::broker_provider_name(provider)
             .ok_or_else(|| HarnessError::Protocol("unsupported governed provider".into()))?;
         let broker_executable = self.launch_program()?;
-        let binding = CompanyOsBinding::from_environment().map_err(HarnessError::Protocol)?;
+        let (binding, device_issued_task_binding) = CompanyOsBinding::from_environment()
+            .map_err(HarnessError::Protocol)?
+            .for_task_runtime()
+            .await
+            .map_err(HarnessError::Protocol)?;
         let grant = binding
             .admit_provider_runtime_with_options(
                 provider,
@@ -2570,8 +2799,24 @@ impl AcpHarness {
             )
             .await
             .map_err(HarnessError::Protocol)?;
+        let grant_file = match crate::run_grant_file::RunGrantFile::for_run(&grant, &binding) {
+            Ok(file) => file,
+            Err(error) => {
+                if let Err(settlement) = binding
+                    .settle_runtime_run(&grant, "error", Some(&error))
+                    .await
+                {
+                    tracing::warn!(%settlement,"could not settle a run whose private authority file failed");
+                }
+                return Err(HarnessError::Protocol(error));
+            }
+        };
         Ok(Some(GovernedRuntime {
             binding,
+            device_issued_task_binding,
+            grant_file: Some(grant_file),
+            renewal: None,
+            renewal_retry_at: None,
             grant,
             broker_executable,
         }))
@@ -2892,9 +3137,7 @@ impl AcpHarness {
             // desktop's ambient credentials. Rebuild its environment from the
             // server-owned grant only.
             cmd.env_clear();
-            for (name, value) in
-                broker_environment(grant, &runtime.binding.run_capability_verifying_key)
-            {
+            for (name, value) in runtime_broker_environment(runtime)? {
                 cmd.env(name, value);
             }
             cmd.env("HSM_COMPANY_DESKTOP_API_BASE", &runtime.binding.api_base);
@@ -3459,38 +3702,19 @@ impl Harness for AcpHarness {
         (self.spec.models)()
     }
     async fn model_catalog(&self, force: bool) -> Result<crate::ModelCatalog, HarnessError> {
-        self.model_context()?.unwrap().log();
-        self.models_cache
-            .get_with_timeout(
-                force,
-                self.model_discovery_timeout * 3 + Duration::from_secs(1),
-                || self.model_context().map(|c| c.unwrap().key()),
-                || async {
-                    if self.id() == HarnessId::Devin {
-                        let (exe, _) = self.resolve_program(false).await?;
-                        self.devin_models
-                            .refresh(&exe, self.model_discovery_timeout)
-                            .await
-                    } else {
-                        self.discover_models().await
-                    }
-                },
-            )
-            .await
-    }
-    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
-        let launch = match self.resolve_launch()? {
-            Launch::Program(program, _) | Launch::Archive { entry: program, .. } => program,
-            Launch::Managed { .. } => {
-                return Err(HarnessError::Protocol(
-                    "governed providers must launch through the Company OS provider broker".into(),
-                ));
-            }
-        };
         // Provider discovery is not a governed run. Do not mint a durable
         // Company OS agent_run merely to populate a picker; the broker's
         // runtime grant is created only by `run` below.
         if let Some(provider) = self.governed_provider {
+            let launch = match self.resolve_launch()? {
+                Launch::Program(program, _) | Launch::Archive { entry: program, .. } => program,
+                Launch::Managed { .. } => {
+                    return Err(HarnessError::Protocol(
+                        "governed providers must launch through the Company OS provider broker"
+                            .into(),
+                    ));
+                }
+            };
             let models = if !matches!(
                 self.spec.id,
                 HarnessId::OpenRouter | HarnessId::Pi | HarnessId::Omp | HarnessId::CompanyOs
@@ -3502,7 +3726,7 @@ impl Harness for AcpHarness {
                 // durable free-model router is retained.
                 self.models_cache
                     .get_with_timeout(
-                        false,
+                        force,
                         self.model_discovery_timeout * 3 + Duration::from_secs(1),
                         || self.model_context().map(|c| c.unwrap().key()),
                         || async {
@@ -3557,7 +3781,9 @@ impl Harness for AcpHarness {
             let provider_readiness =
                 crate::runtime_policy::decorate_model_readiness(&launch, provider, models);
             let company_context = async {
-                let binding = CompanyOsBinding::from_environment()?;
+                let binding = CompanyOsBinding::from_environment()?
+                    .ensure_current()
+                    .await?;
                 binding.verified_company_context().await
             };
             let (models, company_context) = tokio::join!(provider_readiness, company_context);
@@ -3569,7 +3795,38 @@ impl Harness for AcpHarness {
                     .await
                     .map_err(HarnessError::Protocol)?;
             }
-            return Ok(decorate_company_tenant_context(models, company_context));
+            return Ok(crate::ModelCatalog {
+                models: decorate_company_tenant_context(models, company_context),
+                source: "live",
+            });
+        }
+        self.model_context()?.unwrap().log();
+        self.models_cache
+            .get_with_timeout(
+                force,
+                self.model_discovery_timeout * 3 + Duration::from_secs(1),
+                || self.model_context().map(|c| c.unwrap().key()),
+                || async {
+                    if self.id() == HarnessId::Devin {
+                        let (exe, _) = self.resolve_program(false).await?;
+                        self.devin_models
+                            .refresh(&exe, self.model_discovery_timeout)
+                            .await
+                    } else {
+                        self.discover_models().await
+                    }
+                },
+            )
+            .await
+    }
+    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+        // The picker and admission use the same catalog. A failed policy or
+        // tenant check must never fall back to unrestricted static rows.
+        if self.governed_provider.is_some() {
+            return self
+                .model_catalog(false)
+                .await
+                .map(|catalog| catalog.models);
         }
         self.resolve_launch()?;
         match self.model_catalog(true).await {
@@ -3652,6 +3909,12 @@ impl Harness for AcpHarness {
         request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        let mut request = request;
+        if let Some(model) =
+            crate::runtime_policy::migrate_legacy_model(self.spec.id, request.model.as_deref())
+        {
+            request.model = Some(model);
+        }
         let company_os_task_id = request
             .model_options
             .get("company_os_task_id")
@@ -3831,14 +4094,6 @@ impl DevinCatalog {
             .selection(&self.exe, self.timeout, model, options)
             .await
     }
-}
-
-/// How a session selects a run's model, effort and model options.
-#[derive(Clone, Copy)]
-struct ConfigRules {
-    harness: HarnessId,
-    effort_in_model_id: bool,
-    effort_values: fn(Option<ReasoningLevel>, Option<&str>) -> Vec<&'static str>,
 }
 
 fn initialize_params(harness: HarnessId) -> Value {
@@ -4649,30 +4904,26 @@ async fn governed_turn_outcome(
         return (status, error, false);
     };
     let mut evidence = evidence.clone();
-    if status == DoneStatus::Completed {
-        if let Some(native_actions) = native_actions
-            && let Err(native_error) = ensure_native_actions_resolved(native_actions)
-        {
-            return (
-                DoneStatus::Errored,
-                Some(format!(
-                    "Company OS native action evidence failed: {native_error}"
-                )),
-                true,
-            );
+    // Consume the audit on failures too. A later turn cannot reuse its entries.
+    let audit = mcp_audit.map(|cursor| cursor.observe(&mut evidence));
+    let validation = || -> Result<(), String> {
+        if let Some(actions) = native_actions {
+            ensure_native_actions_resolved(actions)
+                .map_err(|e| format!("Company OS native action evidence failed: {e}"))?;
         }
-        if let Some(mcp_audit) = mcp_audit
-            && let Err(audit_error) = mcp_audit.observe(&mut evidence)
-        {
-            return (
-                DoneStatus::Errored,
-                Some(format!(
-                    "Company OS MCP receipt evidence failed: {audit_error}"
-                )),
-                true,
-            );
+        if let Some(result) = audit {
+            result.map_err(|e| format!("Company OS MCP receipt evidence failed: {e}"))?;
         }
-    }
+        if runtime.grant.provider == "omp" {
+            evidence.verify_company_calls()?;
+        }
+        Ok(())
+    };
+    let (status, error, evidence_failed) = match validation() {
+        Err(reason) if status == DoneStatus::Completed => (DoneStatus::Errored, Some(reason), true),
+        Err(_) => (status, error, true),
+        Ok(()) => (status, error, false),
+    };
     let summary = evidence.summary();
     let outcome = match status {
         DoneStatus::Completed => "completed",
@@ -4683,6 +4934,10 @@ async fn governed_turn_outcome(
         input_tokens: evidence.input_tokens,
         output_tokens: evidence.output_tokens,
         tool_calls: evidence.mcp_tools.iter().cloned().collect(),
+        duration_ms: evidence
+            .started
+            .map(|start| start.elapsed().as_millis().min(i32::MAX as u128) as i32),
+        cost_usd: evidence.cost_usd,
     };
     match runtime
         .binding
@@ -4698,7 +4953,7 @@ async fn governed_turn_outcome(
     {
         Ok(()) => {
             *turn_sequence = (*turn_sequence).saturating_add(1);
-            (status, error, false)
+            (status, error, evidence_failed)
         }
         Err(receipt_error) => (
             DoneStatus::Errored,
@@ -4748,12 +5003,16 @@ struct AuthorizedNativeAction {
     action_id: uuid::Uuid,
     binding_digest: String,
     call: ToolCall,
+    /// Settlement belongs to the original authorization, even after the
+    /// surrounding session renews its execution grant.
+    grant: Option<CompanyOsRuntimeGrant>,
 }
 
 #[derive(Clone, Debug)]
 struct ObservedNativeAction {
     disposition: NativeActionDisposition,
     call: ToolCall,
+    grant: Option<CompanyOsRuntimeGrant>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -5002,7 +5261,11 @@ fn native_action_disposition_for_contract(
 }
 
 fn omp_brokered_mcp_invocation(assignment: &str, sink: &str) -> Option<(String, String)> {
-    let (variable, invocation) = assignment.split_once(" = tool.")?;
+    let (variable, invocation) = assignment.split_once(" = ")?;
+    let (invocation, namespaced) = match invocation.strip_prefix("await company_os.") {
+        Some(call) => (call, true),
+        None => (invocation.strip_prefix("tool.")?, false),
+    };
     if variable.is_empty()
         || !variable.bytes().enumerate().all(|(index, byte)| {
             byte.is_ascii_alphabetic() || byte == b'_' || (index > 0 && byte.is_ascii_digit())
@@ -5028,7 +5291,13 @@ fn omp_brokered_mcp_invocation(assignment: &str, sink: &str) -> Option<(String, 
     {
         return None;
     }
-    let canonical = if let Some(suffix) = tool
+    let canonical = if namespaced {
+        if !tool.as_bytes()[0].is_ascii_lowercase() || tool.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            return None;
+        }
+        format!("company_os_{tool}")
+    } else if let Some(suffix) = tool
         .strip_prefix("company_os_")
         .filter(|suffix| !suffix.is_empty())
     {
@@ -5054,7 +5323,9 @@ fn omp_brokered_mcp_invocation(assignment: &str, sink: &str) -> Option<(String, 
 /// consequential.
 fn omp_brokered_mcp_exec_tool(command: &str) -> Option<String> {
     let lines = command.trim().lines().collect::<Vec<_>>();
-    if !lines.first()?.starts_with("[py] ") {
+    // OMP 19.6 may omit the display title entirely.
+    let header = *lines.first()?;
+    if header != "[py]" && !header.starts_with("[py] ") {
         return None;
     }
     if lines.len() == 3 {
@@ -5169,7 +5440,11 @@ fn record_observed_native_action(
             // authorized/settled states below, not mid-stream refinement.
             ledger.insert(
                 tool_call_id.to_owned(),
-                NativeActionState::Observed(ObservedNativeAction { disposition, call }),
+                NativeActionState::Observed(ObservedNativeAction {
+                    disposition,
+                    call,
+                    grant: Some(grant.clone()),
+                }),
             );
             return Ok(());
         }
@@ -5182,7 +5457,11 @@ fn record_observed_native_action(
     }
     ledger.insert(
         tool_call_id.to_owned(),
-        NativeActionState::Observed(ObservedNativeAction { disposition, call }),
+        NativeActionState::Observed(ObservedNativeAction {
+            disposition,
+            call,
+            grant: Some(grant.clone()),
+        }),
     );
     Ok(())
 }
@@ -5671,6 +5950,7 @@ fn handle_governed_permission_request(
                                     action_id: decision.action_id,
                                     binding_digest: decision.binding_digest,
                                     call: call.clone(),
+                                    grant: Some(grant.clone()),
                                 }),
                             );
                             Ok(())
@@ -5772,7 +6052,15 @@ async fn settle_authorized_native_action(
     {
         let status = runtime
             .binding
-            .runtime_action_status(&runtime.grant, reference.action_id)
+            .runtime_action_status(
+                match &state {
+                    NativeActionState::Observed(observed) => {
+                        observed.grant.as_ref().unwrap_or(&runtime.grant)
+                    }
+                    _ => &runtime.grant,
+                },
+                reference.action_id,
+            )
             .await?;
         verify_native_action_denial(&runtime.grant, &reference, &status, state_call(&state))?;
         let mut ledger = native_actions
@@ -5802,7 +6090,7 @@ async fn settle_authorized_native_action(
     runtime
         .binding
         .settle_runtime_action(
-            &runtime.grant,
+            authorized.grant.as_ref().unwrap_or(&runtime.grant),
             authorized.action_id,
             &authorized.binding_digest,
             outcome,
@@ -6557,6 +6845,7 @@ impl McpCallAuditCursor {
             evidence
                 .mcp_tools
                 .insert(format!("company-os:{}", record.tool));
+            *evidence.audited.entry(record.tool).or_default() += 1;
         }
         self.offset = reader.stream_position().map_err(|error| {
             HarnessError::Protocol(format!("Company OS MCP audit position failed: {error}"))
@@ -6567,10 +6856,15 @@ impl McpCallAuditCursor {
 
 #[derive(Clone, Debug, Default)]
 struct TurnReceiptEvidence {
+    started: Option<std::time::Instant>,
+    company_calls: std::collections::BTreeMap<String, String>,
+    successful_results: std::collections::BTreeSet<String>,
+    audited: std::collections::BTreeMap<String, usize>,
     mcp_tools: std::collections::BTreeSet<String>,
     input_tokens: u64,
     output_tokens: u64,
     cost: Option<Value>,
+    cost_usd: Option<f64>,
     /// The turn produced something the user can see (text or tool activity).
     /// A "completed" turn without it is an empty provider response and must
     /// surface as an error, never as a silent green end.
@@ -6578,19 +6872,59 @@ struct TurnReceiptEvidence {
 }
 
 impl TurnReceiptEvidence {
+    fn start() -> Self {
+        Self {
+            started: Some(std::time::Instant::now()),
+            ..Self::default()
+        }
+    }
+
+    fn verify_company_calls(&self) -> Result<(), String> {
+        let mut remaining = self.audited.clone();
+        for (id, name) in &self.company_calls {
+            if !self.successful_results.contains(id) {
+                return Err(format!("Company OS tool {name} has no successful result"));
+            }
+            let count = remaining.entry(name.clone()).or_default();
+            if *count == 0 {
+                return Err(format!("Company OS tool {name} has no matching MCP audit"));
+            }
+            *count -= 1;
+        }
+        Ok(())
+    }
+
     fn observe_event(&mut self, event: &AgentEvent) {
         match event {
             AgentEvent::TextDelta { text } if !text.is_empty() => {
                 self.saw_output = true;
             }
-            AgentEvent::ToolResult { .. } => {
+            AgentEvent::ToolResult { id, is_error, .. } => {
                 self.saw_output = true;
+                if *is_error {
+                    self.successful_results.remove(id);
+                } else {
+                    self.successful_results.insert(id.clone());
+                }
+            }
+            AgentEvent::ToolCall {
+                id,
+                call: ToolCall::Exec { command },
+            } => {
+                self.saw_output = true;
+                if let Some(tool) = omp_brokered_mcp_exec_tool(command) {
+                    self.company_calls.insert(id.clone(), tool);
+                }
             }
             AgentEvent::ToolCall {
                 call: ToolCall::Mcp { server, tool, .. },
-                ..
+                id,
             } => {
                 self.saw_output = true;
+                if desktop_control::is_company_tool(server, tool) {
+                    self.company_calls.insert(id.clone(), tool.clone());
+                    return;
+                }
                 let name = format!("{server}:{tool}");
                 if name.len() <= 256 {
                     self.mcp_tools.insert(name);
@@ -6634,6 +6968,16 @@ impl TurnReceiptEvidence {
         }
         if let Some(cost) = update.get("cost") {
             let valid = match cost {
+                Value::Object(_) => {
+                    if cost.get("currency").and_then(Value::as_str) == Some("USD")
+                        && let Some(amount) = cost.get("amount").and_then(Value::as_f64)
+                        && amount.is_finite()
+                        && amount >= 0.0
+                    {
+                        self.cost_usd = Some(amount);
+                    }
+                    false
+                }
                 Value::Number(_) | Value::Bool(_) => true,
                 Value::String(value) => value.len() <= 128 && !value.chars().any(char::is_control),
                 _ => false,
@@ -6678,14 +7022,19 @@ fn steering_call_future(
 /// turn, the steering mailbox, the interrupt token, and consumer liveness.
 async fn run_session(mut session: Session) {
     let terminal_tx = session.event_tx.clone();
-    let governed_runtime = session.governed_runtime.take();
-    let termination = run_session_inner(session, governed_runtime.as_ref()).await;
+    let mut governed_runtime = session.governed_runtime.take();
+    let termination = run_session_inner(session, governed_runtime.as_mut()).await;
+    let settlement_status = if termination == "authorization_error" {
+        "error"
+    } else {
+        termination
+    };
     if let Some(runtime) = governed_runtime.as_ref()
         && let Err(error) = runtime
             .binding
             .settle_runtime_run(
                 &runtime.grant,
-                termination,
+                settlement_status,
                 Some("desktop ACP session ended"),
             )
             .await
@@ -6696,8 +7045,13 @@ async fn run_session(mut session: Session) {
             status = termination,
             "Company OS runtime settlement failed"
         );
-        for event in terminal_settlement_failure_events(termination, &error) {
-            let _ = terminal_tx.send(Ok(event)).await;
+        // The precise renewal/refusal already reached the transcript. A
+        // revoked token cannot settle a run; retain the diagnostic in logs
+        // without replacing that explanation with another generic auth error.
+        if termination != "authorization_error" {
+            for event in terminal_settlement_failure_events(termination, &error) {
+                let _ = terminal_tx.send(Ok(event)).await;
+            }
         }
     }
 }
@@ -6720,7 +7074,7 @@ fn terminal_settlement_failure_events(termination: &str, error: &str) -> Vec<Age
 
 async fn run_session_inner(
     session: Session,
-    governed_runtime: Option<&GovernedRuntime>,
+    mut governed_runtime: Option<&mut GovernedRuntime>,
 ) -> &'static str {
     let Session {
         // Locals drop in reverse binding order: reap the child before cleanup.
@@ -6735,8 +7089,8 @@ async fn run_session_inner(
         agent_name,
         prompt_complete_extension,
         preempt_steers,
-        devin_selection,
-        devin_catalog,
+        devin_selection: _,
+        devin_catalog: _,
         resend_unstarted,
         prompt_stall,
         stall_hint,
@@ -6761,7 +7115,7 @@ async fn run_session_inner(
         turn: turn_control,
     } = controls;
     let request_input = std::sync::Arc::new(request_input);
-    let mut mcp_audit = match McpCallAuditCursor::for_runtime(governed_runtime) {
+    let mut mcp_audit = match McpCallAuditCursor::for_runtime(governed_runtime.as_deref()) {
         Ok(cursor) => cursor,
         Err(error) => {
             shutdown_child(&mut child, kill_grace).await;
@@ -6787,7 +7141,7 @@ async fn run_session_inner(
         let init_commands = scan_available_commands(&init);
 
         let mcp_servers = if governed_runtime.is_some() {
-            governed_mcp_servers(governed_runtime)?
+            governed_mcp_servers(governed_runtime.as_deref())?
         } else {
             acp_mcp_servers(request.mcp.as_ref())
         };
@@ -6848,6 +7202,39 @@ async fn run_session_inner(
                 "session/new returned no sessionId".into(),
             ));
         }
+        let requested_model: Option<String> = match request.model.as_deref() {
+            Some(model) if effort_in_model_id => Some(effort_variant_id(
+                &session_response,
+                model,
+                request.reasoning,
+            )),
+            model => model.map(str::to_owned),
+        };
+        if harness == HarnessId::Antigravity {
+            validate_config_model_selection(
+                &session_response,
+                requested_model.as_deref(),
+                &request.model_options,
+            )?;
+        }
+        if let Some(model) =
+            first_class_model_change(&session_response, requested_model.as_deref())?
+        {
+            request_draining(
+                &client,
+                &mut incoming,
+                "session/set_model",
+                json!({
+                    "sessionId": session_id,
+                    "modelId": model,
+                }),
+            )
+            .await
+            .map_err(|error| {
+                HarnessError::Protocol(format!("agent rejected model switch to {model}: {error}"))
+            })?;
+        }
+        let efforts = effort_values(request.reasoning, request.model.as_deref());
         let session_commands = scan_available_commands(&session_response);
         let init_commands = if session_commands.is_empty() {
             init_commands
@@ -6899,7 +7286,8 @@ async fn run_session_inner(
                         }
                     }
                     Err(e) => {
-                        if matches!(harness, HarnessId::Antigravity | HarnessId::Devin)
+                        if (governed_runtime.is_some()
+                            || matches!(harness, HarnessId::Antigravity | HarnessId::Devin))
                             && requested_model.is_some()
                             && is_model_config_option(&options_snapshot, &config_id)
                         {
@@ -7069,6 +7457,17 @@ async fn run_session_inner(
     // The text of the prompt in flight (re-sent by a preempt when the agent
     // drops an unstarted cancelled prompt).
     let mut current_prompt_text = prompt_transform(request.reasoning, &request.prompt);
+    if let Err(termination) = ensure_current_runtime(
+        governed_runtime.as_deref_mut(),
+        &event_tx,
+        &session_id,
+        &interrupt,
+    )
+    .await
+    {
+        child.shutdown(kill_grace).await;
+        return termination;
+    }
     let mut turn: Option<BoxFuture<'static, Result<Value, HarnessError>>> = Some({
         prompt_turn(
             client.clone(),
@@ -7106,7 +7505,7 @@ async fn run_session_inner(
     // A turn stop (`TurnControl::stop_turn`) in flight: `session/cancel`
     // ends the prompt and the session stays up for the next one.
     let mut stopping = false;
-    let mut done_current = false;
+    let mut turn_status = None;
     let mut done_after_interrupt = false;
     let mut escalation_target = None;
     let mut escalation_deadline = None;
@@ -7152,7 +7551,7 @@ async fn run_session_inner(
     // own the outstanding ACP prompt.
     let mut last_update_at = tokio::time::Instant::now();
     let mut open_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut turn_receipt = TurnReceiptEvidence::default();
+    let mut turn_receipt = TurnReceiptEvidence::start();
     let open_questions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let native_actions: NativeActionLedger =
         std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
@@ -7176,32 +7575,63 @@ async fn run_session_inner(
     // internal error).
     const OWN_TAIL: Duration = Duration::from_millis(500);
     let mut prompt_settled_at: Option<tokio::time::Instant> = None;
-    // Messages that change the model, effort or options: the session takes a
-    // change only between turns, so one sent mid-turn waits here — and the
-    // messages after it in the mailbox wait behind it — until the session is
-    // quiet. `released` hands the next one to the steering branch.
-    let mut deferred: VecDeque<crate::SteerMessage> = VecDeque::new();
-    let mut released: Option<crate::SteerMessage> = None;
-    macro_rules! quiet {
-        () => {
-            turn.is_none()
-                && cancel_flush_deadline.is_none()
-                && queued_steers.is_empty()
-                && steering_call.is_none()
-                && steer_backlog.is_empty()
-                && open_tools.is_empty()
-                && !(last_update_at.elapsed() < BUSY_RECENT
-                    && prompt_settled_at.is_none_or(|settled| last_update_at > settled + OWN_TAIL))
-        };
-    }
-
     let mut child_exit = None;
     let mut exit_drain_deadline = None;
+    let mut authorization_termination = None;
     'main: loop {
+        if let Some(runtime) = governed_runtime.as_deref_mut() {
+            runtime.start_renewal_if_due();
+        }
+        let renewal_pending = governed_runtime
+            .as_deref()
+            .is_some_and(|runtime| runtime.renewal.is_some());
+        let authority_expiry = governed_runtime
+            .as_deref()
+            .filter(|runtime| runtime.grant_file.is_some())
+            .map(|runtime| {
+                tokio::time::Instant::now()
+                    + Duration::from_secs(
+                        runtime
+                            .grant
+                            .expires_at_unix
+                            .saturating_sub(runtime_epoch().unwrap_or(i64::MAX))
+                            .max(0) as u64,
+                    )
+            });
+        let renewal_deadline = governed_runtime
+            .as_deref()
+            .and_then(GovernedRuntime::renewal_deadline);
         tokio::select! {
+            result = async {
+                governed_runtime.as_deref_mut().expect("guarded runtime").renewal.as_mut().expect("guarded renewal").get_mut().expect("exclusively owned renewal").await
+            }, if renewal_pending => {
+                if let Err(error) = governed_runtime.as_deref_mut().expect("guarded runtime").finish_renewal(result) {
+                    runtime_renewal_error(&event_tx, &session_id, error).await;
+                    authorization_termination = Some("authorization_error");
+                    turn_status = Some(DoneStatus::Errored);
+                    break 'main;
+                }
+            },
+            _ = async {
+                match authority_expiry {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                runtime_renewal_error(&event_tx, &session_id, "Company OS run authority expired while renewal was unavailable; reconnect when Company OS is available".into()).await;
+                authorization_termination = Some("authorization_error");
+                turn_status = Some(DoneStatus::Errored);
+                break 'main;
+            },
+            _ = async {
+                match renewal_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => continue 'main,
             _ = sign_in_prompted.cancelled() => {
-                if !interrupted && !done_current {
-                    done_current = true;
+                if !interrupted && turn_status.is_none() {
+                    turn_status = Some(DoneStatus::Errored);
                     let _ = send(&event_tx, AgentEvent::Done {
                         status: DoneStatus::Errored,
                         result: None,
@@ -7298,7 +7728,7 @@ async fn run_session_inner(
                     match inc {
                         Incoming::Notification { method, params } => {
                             if let Err(error) = settle_authorized_native_action(
-                                governed_runtime,
+                                governed_runtime.as_deref(),
                                 native_action_contract,
                                 &native_actions,
                                 &method,
@@ -7348,7 +7778,7 @@ async fn run_session_inner(
                                 &params,
                                 &request_input,
                                 &open_questions,
-                                governed_runtime,
+                                governed_runtime.as_deref(),
                                 &native_actions,
                                 &event_tx,
                                 &session_id,
@@ -7379,10 +7809,11 @@ async fn run_session_inner(
                 }
                 // Per-turn token usage, when the adapter settles the prompt
                 // with it (claude-agent-acp and codex-acp both do).
-                if let Some(usage) = usage_from_response(&res)
-                    && !send(&event_tx, usage).await
-                {
-                    break 'main;
+                if let Some(usage) = usage_from_response(&res) {
+                    turn_receipt.observe_event(&usage);
+                    if !send(&event_tx, usage).await {
+                        break 'main;
+                    }
                 }
                 // A steer preempted this turn: the session lives on and the
                 // steers continue it below, so there is no turn end to report.
@@ -7406,7 +7837,18 @@ async fn run_session_inner(
                     {
                         error = Some(not_signed_in(agent_name));
                     }
-                    done_current = true;
+                    let (status, error, receipt_failed) = governed_turn_outcome(
+                        governed_runtime.as_deref(),
+                        status,
+                        error,
+                        &mut governed_turn_sequence,
+                        &turn_receipt,
+                        mcp_audit.as_mut(),
+                        Some(&native_actions),
+                    )
+                    .await;
+                    governed_receipt_failed |= receipt_failed;
+                    turn_status = Some(status);
                     if interrupted {
                         done_after_interrupt = true;
                     }
@@ -7425,7 +7867,7 @@ async fn run_session_inner(
                     {
                         break 'main;
                     }
-                    if interrupted || (res.is_err() && !stopped) {
+                    if receipt_failed || interrupted || (res.is_err() && !stopped) {
                         break 'main;
                     }
                 }
@@ -7453,9 +7895,9 @@ async fn run_session_inner(
                         }
                         texts.push(text);
                     }
-                    done_current = false;
+                    turn_status = None;
                     open_tools.clear();
-                    turn_receipt = TurnReceiptEvidence::default();
+                    turn_receipt = TurnReceiptEvidence::start();
                     last_update_at = tokio::time::Instant::now();
                     prompt_seq += 1;
                     current_prompt_id =
@@ -7463,6 +7905,11 @@ async fn run_session_inner(
                     prompt_stall_deadline =
                         prompt_stall.map(|d| tokio::time::Instant::now() + d);
                     current_prompt_text = texts.join("\n\n");
+                    if let Err(termination) = ensure_current_runtime(governed_runtime.as_deref_mut(), &event_tx, &session_id, &interrupt).await {
+                        authorization_termination = Some(termination);
+                        turn_status = Some(DoneStatus::Errored);
+                        break 'main;
+                    }
                     turn = Some(prompt_turn(
                         client.clone(),
                         session_id.clone(),
@@ -7480,7 +7927,7 @@ async fn run_session_inner(
                         continue;
                     }
                     if let Err(error) = settle_authorized_native_action(
-                        governed_runtime,
+                        governed_runtime.as_deref(),
                         native_action_contract,
                         &native_actions,
                         &method,
@@ -7612,7 +8059,7 @@ async fn run_session_inner(
                         {
                             let (checked_status, checked_error, receipt_failed) =
                                 governed_turn_outcome(
-                                    governed_runtime,
+                                    governed_runtime.as_deref(),
                                     *status,
                                     error.take(),
                                     &mut governed_turn_sequence,
@@ -7621,6 +8068,7 @@ async fn run_session_inner(
                                     Some(&native_actions),
                                 )
                                 .await;
+                            turn_status = Some(checked_status);
                             *status = checked_status;
                             *error = checked_error;
                             governed_receipt_failed |= receipt_failed;
@@ -7656,7 +8104,7 @@ async fn run_session_inner(
                         &params,
                         &request_input,
                         &open_questions,
-                        governed_runtime,
+                        governed_runtime.as_deref(),
                         &native_actions,
                         &event_tx,
                         &session_id,
@@ -7696,7 +8144,7 @@ async fn run_session_inner(
                             governed_runtime.is_some(),
                         );
                         let (status, error, receipt_failed) = governed_turn_outcome(
-                            governed_runtime,
+                            governed_runtime.as_deref(),
                             status,
                             error,
                             &mut governed_turn_sequence,
@@ -7706,7 +8154,7 @@ async fn run_session_inner(
                         )
                         .await;
                         governed_receipt_failed |= receipt_failed;
-                        done_current = true;
+                        turn_status = Some(status);
                         if interrupted {
                             done_after_interrupt = true;
                         }
@@ -7793,7 +8241,7 @@ async fn run_session_inner(
                                         &params,
                                         &request_input,
                                         &open_questions,
-                                        governed_runtime,
+                                        governed_runtime.as_deref(),
                                         &native_actions,
                                         &event_tx,
                                         &session_id,
@@ -7866,9 +8314,9 @@ async fn run_session_inner(
                     {
                         break 'main;
                     }
-                    done_current = false;
+                    turn_status = None;
                     open_tools.clear();
-                    turn_receipt = TurnReceiptEvidence::default();
+                    turn_receipt = TurnReceiptEvidence::start();
                     last_update_at = tokio::time::Instant::now();
                     prompt_seq += 1;
                     current_prompt_id =
@@ -7876,6 +8324,11 @@ async fn run_session_inner(
                     prompt_stall_deadline =
                         prompt_stall.map(|d| tokio::time::Instant::now() + d);
                     current_prompt_text = text.clone();
+                    if let Err(termination) = ensure_current_runtime(governed_runtime.as_deref_mut(), &event_tx, &session_id, &interrupt).await {
+                        authorization_termination = Some(termination);
+                        turn_status = Some(DoneStatus::Errored);
+                        break 'main;
+                    }
                     turn = Some(prompt_turn(
                         client.clone(),
                         session_id.clone(),
@@ -7917,9 +8370,9 @@ async fn run_session_inner(
                     {
                         break 'main;
                     }
-                    done_current = false;
+                    turn_status = None;
                     open_tools.clear();
-                    turn_receipt = TurnReceiptEvidence::default();
+                    turn_receipt = TurnReceiptEvidence::start();
                     last_update_at = tokio::time::Instant::now();
                     prompt_seq += 1;
                     current_prompt_id =
@@ -7927,6 +8380,11 @@ async fn run_session_inner(
                     prompt_stall_deadline =
                         prompt_stall.map(|d| tokio::time::Instant::now() + d);
                     current_prompt_text = text.clone();
+                    if let Err(termination) = ensure_current_runtime(governed_runtime.as_deref_mut(), &event_tx, &session_id, &interrupt).await {
+                        authorization_termination = Some(termination);
+                        turn_status = Some(DoneStatus::Errored);
+                        break 'main;
+                    }
                     turn = Some(prompt_turn(
                         client.clone(),
                         session_id.clone(),
@@ -7965,7 +8423,7 @@ async fn run_session_inner(
                     break 'main;
                 }
                 let (status, error, receipt_failed) = governed_turn_outcome(
-                    governed_runtime,
+                    governed_runtime.as_deref(),
                     DoneStatus::Completed,
                     None,
                     &mut governed_turn_sequence,
@@ -7975,7 +8433,7 @@ async fn run_session_inner(
                 )
                 .await;
                 governed_receipt_failed |= receipt_failed;
-                done_current = true;
+                turn_status = Some(status);
                 if !send(
                     &event_tx,
                     AgentEvent::Done {
@@ -8006,9 +8464,9 @@ async fn run_session_inner(
                     {
                         break 'main;
                     }
-                    done_current = false;
+                    turn_status = None;
                     open_tools.clear();
-                    turn_receipt = TurnReceiptEvidence::default();
+                    turn_receipt = TurnReceiptEvidence::start();
                     last_update_at = tokio::time::Instant::now();
                     prompt_seq += 1;
                     current_prompt_id =
@@ -8016,6 +8474,11 @@ async fn run_session_inner(
                     prompt_stall_deadline =
                         prompt_stall.map(|d| tokio::time::Instant::now() + d);
                     current_prompt_text = text.clone();
+                    if let Err(termination) = ensure_current_runtime(governed_runtime.as_deref_mut(), &event_tx, &session_id, &interrupt).await {
+                        authorization_termination = Some(termination);
+                        turn_status = Some(DoneStatus::Errored);
+                        break 'main;
+                    }
                     turn = Some(prompt_turn(
                         client.clone(),
                         session_id.clone(),
@@ -8029,70 +8492,8 @@ async fn run_session_inner(
                 }
             },
 
-            _ = tokio::time::sleep(Duration::from_millis(100)),
-                if released.is_none() && !deferred.is_empty() && !interrupted && quiet!() =>
-            {
-                released = deferred.pop_front();
-            },
-
-            steer = async {
-                match released.take() {
-                    Some(msg) => Some(msg),
-                    None => steering.recv().await,
-                }
-            }, if (released.is_some() || (steering_open && deferred.is_empty())) && !interrupted => match steer {
+            steer = steering.recv(), if steering_open && !interrupted => match steer {
                 Some(msg) => {
-                    if msg.config.is_some() && !quiet!() {
-                        deferred.push_back(msg);
-                        continue 'main;
-                    }
-                    if let Some(next) = msg.config.as_deref() {
-                        let selection = match (&devin_catalog, next.model.as_deref()) {
-                            (Some(devin), Some(model)) => {
-                                devin.selection(model, &next.model_options).await
-                            }
-                            _ => None,
-                        };
-                        match select_session_config(
-                            &client,
-                            &mut incoming,
-                            rules,
-                            &session_id,
-                            session_options.clone(),
-                            next,
-                            selection,
-                        )
-                        .await
-                        {
-                            Ok(options) => {
-                                session_options = options;
-                                request.model = next.model.clone();
-                                request.reasoning = next.reasoning;
-                                request.model_options = next.model_options.clone();
-                            }
-                            Err(e) => {
-                                // The message cannot run as it was sent.
-                                let (prev, next) = rotate(&mut assistant_message_id);
-                                let message = e.to_string();
-                                done_current = true;
-                                if !send(&event_tx, AgentEvent::Steered {
-                                    assistant_message_id: Some(prev),
-                                    next_assistant_message_id: Some(next),
-                                }).await
-                                    || !send(&event_tx, AgentEvent::Error { message: message.clone() }).await
-                                    || !send(&event_tx, AgentEvent::Done {
-                                        status: DoneStatus::Errored,
-                                        result: None,
-                                        error: Some(message),
-                                        session_id: Some(session_id.clone()),
-                                    }).await
-                                {
-                                    break 'main;
-                                }
-                                continue 'main;
-                            }
-                        }
-                    }
                     // Same transform as the initial prompt: Claude's
                     // Ultrathink prefix rides every steer too.
                     let text = prepare_session_prompt(
@@ -8141,9 +8542,9 @@ async fn run_session_inner(
                         {
                             break 'main;
                         }
-                        done_current = false;
+                        turn_status = None;
                         open_tools.clear();
-                        turn_receipt = TurnReceiptEvidence::default();
+                        turn_receipt = TurnReceiptEvidence::start();
                         last_update_at = tokio::time::Instant::now();
                         prompt_seq += 1;
                     current_prompt_id =
@@ -8151,6 +8552,11 @@ async fn run_session_inner(
                     prompt_stall_deadline =
                         prompt_stall.map(|d| tokio::time::Instant::now() + d);
                     current_prompt_text = text.clone();
+                    if let Err(termination) = ensure_current_runtime(governed_runtime.as_deref_mut(), &event_tx, &session_id, &interrupt).await {
+                        authorization_termination = Some(termination);
+                        turn_status = Some(DoneStatus::Errored);
+                        break 'main;
+                    }
                     turn = Some(prompt_turn(
                         client.clone(),
                         session_id.clone(),
@@ -8204,8 +8610,6 @@ async fn run_session_inner(
                 // (promptRequired, once the turn is cancelled) would queue it
                 // again and run the cancelled message after all.
                 steering_call = None;
-                deferred.clear();
-                released = None;
                 preempt_pending = false;
                 if turn.is_some() {
                     stopping = true;
@@ -8215,12 +8619,13 @@ async fn run_session_inner(
                 } else {
                     // Between turns: nothing to cancel. Settle the stop so the
                     // host sees the turn over.
-                    done_current = true;
+                    turn_status = Some(DoneStatus::Interrupted);
                     if !send(&event_tx, AgentEvent::Done {
                         status: DoneStatus::Interrupted,
                         result: None,
                         error: None,
                         session_id: Some(session_id.clone()),
+                        error_class: None,
                     }).await {
                         break 'main;
                     }
@@ -8266,7 +8671,7 @@ async fn run_session_inner(
                     },
                 )
                 .await;
-                done_current = true;
+                turn_status = Some(DoneStatus::Errored);
                 let _ = send(
                     &event_tx,
                     AgentEvent::Done {
@@ -8332,7 +8737,7 @@ async fn run_session_inner(
                     error_class: None,
                 }))
                 .await;
-        } else if !interrupted && !done_current {
+        } else if !interrupted && turn_status.is_none() {
             // A child killed mid-turn must not read as a silent success.
             let status = match child_exit {
                 Some(status) => status,
@@ -8356,11 +8761,15 @@ async fn run_session_inner(
     }
 
     child.shutdown(kill_grace).await;
-    if governed_receipt_failed {
+    if let Some(termination) = authorization_termination {
+        termination
+    } else if governed_receipt_failed {
         "error"
     } else if interrupted {
         "cancelled"
-    } else if done_current {
+    } else if turn_status == Some(DoneStatus::Interrupted) {
+        "cancelled"
+    } else if turn_status == Some(DoneStatus::Completed) {
         "success"
     } else {
         "error"
@@ -8946,6 +9355,7 @@ mod tests {
         assert!(prompt.starts_with("Company OS tool-name bridge for Oh My Pi:"));
         assert!(prompt.contains("`company_os_health` -> `mcp__company_os_health`"));
         assert!(prompt.contains("Call company_os_health exactly once."));
+        assert!(prompt.contains("result = await company_os.health({})\nprint(result)"));
     }
 
     #[test]
@@ -9100,7 +9510,7 @@ mod tests {
             risk_ceiling: 0.65,
             expires_at_unix: i64::MAX,
         };
-        let names: Vec<_> = broker_environment(&grant, &[7; 32])
+        let names: Vec<_> = broker_environment(&grant, &[7; 32], false)
             .into_iter()
             .map(|(name, _)| name)
             .collect();
@@ -9108,6 +9518,16 @@ mod tests {
         assert!(names.contains(&"COMPANY_OS_BROKER_RUN_ID".to_owned()));
         assert!(names.contains(&"COMPANY_OS_BROKER_MODEL".to_owned()));
         assert!(names.contains(&"HSM_RUN_CAPABILITY_VERIFYING_KEY".to_owned()));
+        assert!(!names.contains(&"COMPANY_OS_BROKER_DESKTOP_AGENT_PRINCIPAL".to_owned()));
+        let device_environment = broker_environment(&grant, &[7; 32], true);
+        assert_eq!(
+            device_environment
+                .iter()
+                .find(|(name, _)| name == "COMPANY_OS_BROKER_DESKTOP_AGENT_PRINCIPAL")
+                .map(|(_, value)| value.as_str()),
+            Some(grant.principal.as_str()),
+            "only a device-issued binding selects the separate task sidecar cache"
+        );
         assert!(names.iter().all(|name| {
             if name == "HSM_RUN_CAPABILITY_VERIFYING_KEY" {
                 return true;
@@ -9122,6 +9542,10 @@ mod tests {
     fn every_standard_acp_governed_lane_gets_one_secret_free_company_os_mcp_descriptor() {
         for provider in ["claude-code", "codex", "omp"] {
             let runtime = GovernedRuntime {
+                device_issued_task_binding: false,
+                grant_file: None,
+                renewal: None,
+                renewal_retry_at: None,
                 binding: CompanyOsBinding {
                     api_base: "http://127.0.0.1:3847".into(),
                     company_id: "00000000-0000-4000-8000-000000000001".into(),
@@ -9174,6 +9598,10 @@ mod tests {
     fn direct_lanes_get_no_company_os_mcp_and_openrouter_does_not_get_a_duplicate() {
         assert!(governed_mcp_servers(None).unwrap().is_empty());
         let runtime = GovernedRuntime {
+            device_issued_task_binding: false,
+            grant_file: None,
+            renewal: None,
+            renewal_retry_at: None,
             binding: CompanyOsBinding {
                 api_base: "http://127.0.0.1:3847".into(),
                 company_id: "00000000-0000-4000-8000-000000000001".into(),
@@ -9418,6 +9846,10 @@ mod tests {
     #[tokio::test]
     async fn governed_turn_withholds_completion_when_its_receipt_cannot_be_written() {
         let runtime = GovernedRuntime {
+            device_issued_task_binding: false,
+            grant_file: None,
+            renewal: None,
+            renewal_retry_at: None,
             binding: CompanyOsBinding {
                 api_base: "http://127.0.0.1:0".into(),
                 company_id: "00000000-0000-4000-8000-000000000001".into(),
@@ -9605,6 +10037,46 @@ mod tests {
             exact_model_config_warrant(&variant_only, "claude-nova-1", &no_options).is_none(),
             "an unadvertised model must still be refused"
         );
+    }
+
+    #[test]
+    fn live_run_renewal_retries_transient_failures_only_before_expiry() {
+        for temporary in [
+            "Company OS runtime renewal is temporarily unavailable",
+            "Company OS authorization check failed: connection refused",
+            "Company OS authorization check returned HTTP 503",
+            "Company OS access renewal is temporarily unavailable (HTTP 429)",
+            "Company OS device key is temporarily unavailable; unlock this Mac and retry",
+        ] {
+            assert_eq!(
+                runtime_renewal_retry_after(temporary, 900, 780),
+                Some(Duration::from_secs(15)),
+                "temporary outage must preserve live authority"
+            );
+            assert_eq!(
+                runtime_renewal_retry_after(temporary, 900, 897),
+                Some(Duration::from_secs(3)),
+                "retry cannot extend past the signed expiry"
+            );
+            assert_eq!(
+                runtime_renewal_retry_after(temporary, 900, 900),
+                None,
+                "expired authority must fail closed"
+            );
+        }
+        for refusal in [
+            "This device is no longer authorized for the selected company",
+            "Company OS rejected the principal authorization",
+            "Company OS authorization check returned HTTP 403",
+            "Company OS runtime renewal contradicts the admitted run",
+            "Update and restart Company OS to renew desktop run authority",
+        ] {
+            assert_eq!(
+                runtime_renewal_retry_after(refusal, 900, 780),
+                None,
+                "revocation or incompatible authority must never be retried"
+            );
+        }
     }
 
     #[test]
@@ -10194,11 +10666,13 @@ mod tests {
                     items: vec![
                         TodoItem {
                             text: "Set up project".into(),
-                            done: true
+                            done: true,
+                            status: None,
                         },
                         TodoItem {
                             text: "Add auth".into(),
-                            done: false
+                            done: false,
+                            status: None,
                         },
                     ]
                 },
@@ -10567,6 +11041,27 @@ mod tests {
                 .as_deref()
                 .is_some_and(|value| value.contains("temporarily unavailable"))
         );
+    }
+
+    #[test]
+    fn governed_picker_requires_authorization_for_a_revoked_device() {
+        let model = Model {
+            id: "openai-codex/gpt-5.6-sol".into(),
+            label: "GPT-5.6-Sol".into(),
+            description: None,
+            reasoning_levels: Vec::new(),
+            options: Vec::new(),
+            readiness: ModelReadiness::Ready,
+        };
+        let models = decorate_company_tenant_context(
+            vec![model],
+            Err("This device is no longer authorized for the selected company".into()),
+        );
+        assert!(
+            matches!(models[0].readiness, ModelReadiness::LoginRequired { .. }),
+            "a revoked device needs authorization rather than a temporary retry"
+        );
+        assert!(!models[0].readiness.selectable());
     }
 
     #[test]
@@ -11042,6 +11537,7 @@ mod tests {
         let authorized = NativeActionState::Authorized(AuthorizedNativeAction {
             action_id: uuid::Uuid::new_v4(),
             binding_digest: format!("sha256:{}", "a".repeat(64)),
+            grant: None,
             call: ToolCall::Exec {
                 command: "git status --short".into(),
             },
@@ -11057,6 +11553,7 @@ mod tests {
             call: ToolCall::Exec {
                 command: "git status --short".into(),
             },
+            grant: None,
         });
         assert!(terminal_native_action(&unpermissioned, "success").is_err());
         assert!(terminal_native_action(&unpermissioned, "error").is_err());
@@ -11130,6 +11627,7 @@ mod tests {
         let state = NativeActionState::Observed(ObservedNativeAction {
             disposition: NativeActionDisposition::ReadOnly,
             call,
+            grant: None,
         });
         assert!(terminal_native_action(&state, "success").unwrap().is_none());
 
@@ -11147,6 +11645,7 @@ mod tests {
         let state = NativeActionState::Observed(ObservedNativeAction {
             disposition: NativeActionDisposition::Consequential,
             call: unverified,
+            grant: None,
         });
         assert!(terminal_native_action(&state, "success").is_err());
     }
@@ -11376,6 +11875,10 @@ mod tests {
                 .unwrap();
         });
         let runtime = GovernedRuntime {
+            device_issued_task_binding: false,
+            grant_file: None,
+            renewal: None,
+            renewal_retry_at: None,
             binding: CompanyOsBinding {
                 api_base,
                 company_id: "00000000-0000-4000-8000-000000000001".into(),
@@ -11409,6 +11912,7 @@ mod tests {
             NativeActionState::Observed(ObservedNativeAction {
                 disposition: NativeActionDisposition::Consequential,
                 call,
+                grant: None,
             }),
         );
         let denial_ref = json!({
@@ -11758,6 +12262,7 @@ mod tests {
                 tool: "company_os_call_tool".into(),
                 input: Some(json!({})),
             },
+            grant: None,
         });
         assert!(terminal_native_action(&state, "error").is_err());
     }
@@ -11855,6 +12360,31 @@ mod tests {
             ),
             NativeActionDisposition::BrokeredMcp
         );
+        for (expression, expected) in [
+            (
+                "await company_os.health({})",
+                NativeActionDisposition::BrokeredMcp,
+            ),
+            (
+                "await company_os.not_granted({})",
+                NativeActionDisposition::Consequential,
+            ),
+            (
+                "await company_os.health(foo())",
+                NativeActionDisposition::Consequential,
+            ),
+            (
+                "await company_os.health({}); extra()",
+                NativeActionDisposition::Consequential,
+            ),
+        ] {
+            let command = format!("[py]\nresult = {expression}\nprint(result)");
+            assert_eq!(
+                native_action_disposition(&grant, &ToolCall::Exec { command }),
+                expected,
+                "{expression}",
+            );
+        }
         let omp_dashboard = ToolCall::Exec {
             command: concat!(
                 "[py] governed READY smoke: company_os_dashboard\n",
@@ -11906,7 +12436,17 @@ mod tests {
             native_action_disposition(&grant, &live_omp_guarded_health),
             NativeActionDisposition::BrokeredMcp
         );
+        let untitled_health = ToolCall::Exec {
+            command: "[py]\nresult = tool.mcp__company_os_health({})\nprint(result)".into(),
+        };
+        assert_eq!(
+            native_action_disposition(&grant, &untitled_health),
+            NativeActionDisposition::BrokeredMcp
+        );
         for command in [
+            "[py]extra\nres = tool.mcp__company_os_health({})\nprint(res)",
+            "[py]\nres = tool.mcp__company_os_health({})\nprint(res)\nprint('extra')",
+            "[py]\nres = tool.mcp__company_os_append_memory({})\nprint(res)",
             "[py] forged\nres = tool.mcp__company_os_dashboard({})\nprint(res)\nprint('extra')",
             "[py] forged\nres = tool.mcp__company_os_dashboard(dict())\nprint(res)",
             "[py] forged\nres = tool.mcp__company_os_append_memory({})\nprint(res)",

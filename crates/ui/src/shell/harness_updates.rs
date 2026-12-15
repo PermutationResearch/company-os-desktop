@@ -20,9 +20,6 @@ pub(super) fn notification_key(device: &str, status: &HarnessUpdateStatus) -> Op
 }
 
 const CHIP_HEIGHT: f32 = 38.0;
-/// The summary row inside the card's 1px border, top and bottom. A row as
-/// tall as the whole card overflows the border box and sits a point low.
-const SUMMARY_HEIGHT: f32 = CHIP_HEIGHT - 2.0;
 const ROW_HEIGHT: f32 = 64.0;
 const MAX_VISIBLE_ROWS: f32 = 3.5;
 const LIST_FADE_BAND: f32 = 32.0;
@@ -519,7 +516,7 @@ impl Shell {
         let list_bottom_radius = (radius - 1.0).max(0.0);
         let summary = div()
             .id("home-harness-update-summary")
-            .h(px(SUMMARY_HEIGHT))
+            .h(px(CHIP_HEIGHT))
             .w_full()
             .flex_none()
             .pl(px(12.0))
@@ -730,13 +727,12 @@ impl Shell {
             div()
                 .id("home-harness-update-list-host")
                 .absolute()
-                .top(px(SUMMARY_HEIGHT))
+                .top(px(CHIP_HEIGHT))
                 // Keep the final layout centered as the shell widens, so
                 // neither edge appears attached to a moving clipping boundary.
-                // Absolute offsets start inside the card's border already.
-                .left(px((size[0] - list_width) * 0.5))
+                .left(px((size[0] - list_width) * 0.5 + 1.0))
                 .w(px((list_width - 2.0).max(0.0)))
-                .h(px((list_height - SUMMARY_HEIGHT - 1.0).max(0.0)))
+                .h(px((list_height - CHIP_HEIGHT - 1.0).max(0.0)))
                 .rounded_bl(px(list_bottom_radius))
                 .rounded_br(px(list_bottom_radius))
                 .overflow_hidden()
@@ -789,7 +785,7 @@ impl Shell {
                 el.child(
                     div()
                         .absolute()
-                        .top(px(SUMMARY_HEIGHT))
+                        .top(px(CHIP_HEIGHT))
                         .left(px(0.0))
                         .right(px(0.0))
                         .h(px(1.0))
@@ -911,7 +907,7 @@ impl Shell {
                     && !matches!(&error, zeron_rpc::RpcError::Failed(message)
                         if method == methods::APPLY_HARNESS_UPDATE && message == "update cancelled")
                 {
-                    shell.show_notice(crate::toast::ToastKind::Error, format!("Agent update ({device}): {error}"), cx);
+                    shell.sidebar_notice = Some(format!("Agent update ({device}): {error}").into());
                 }
                 cx.notify();
             })

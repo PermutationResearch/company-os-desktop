@@ -571,20 +571,7 @@ impl CompanyHomePage {
 
     fn render_work_composer(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).clone();
-        let suggestions = [
-            (
-                "Weekly update",
-                "Prepare this week's company update using our current tasks and records.",
-            ),
-            (
-                "Maintenance follow-up",
-                "Review available maintenance requests and identify unanswered requests. Prepare a follow-up plan and message drafts with a source, owner, and next step for each request. Use only accessible records; if the required account or records are unavailable, explain what is missing and stop. Do not send messages or change external records. Separate checked facts from assumptions and leave drafts for my review.",
-            ),
-            (
-                "Financial summary",
-                "Prepare a financial summary from the available company records.",
-            ),
-        ];
+        let suggestions = self.agent_chat_panel.read(cx).starters.items.clone();
         let empty = !self.composer.read(cx).has_draft(cx);
         div()
             .flex()
@@ -600,15 +587,9 @@ impl CompanyHomePage {
                         .items_center()
                         .gap(px(8.0))
                         .children(suggestions.into_iter().enumerate().map(
-                            |(index, (label, prompt))| {
+                            |(index, starters::Starter { label, prompt, .. })| {
                                 let composer = self.composer.clone();
                                 let key_composer = composer.clone();
-                                let company = self
-                                    .company_name
-                                    .as_deref()
-                                    .unwrap_or("the company")
-                                    .to_owned();
-                                let prompt = format!("For {company}: {prompt}");
                                 let key_prompt = prompt.clone();
                                 div()
                                     .id(("company-work-suggestion", index))
@@ -740,7 +721,11 @@ impl CompanyHomePage {
         )
     }
 
-    fn task_row(&self, task: &TaskSessionProjection, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn task_row(
+        &self,
+        task: &TaskSessionProjection,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::of(cx).clone();
         let task_id = task.task_id.clone();
         let key_task_id = task_id.clone();
@@ -1058,7 +1043,100 @@ impl CompanyHomePage {
             .into_any_element()
     }
 
-    fn render_first_run(
+    pub(super) fn workspace_switch(&self, back: bool, cx: &Context<Self>) -> AnyElement {
+        let theme = Theme::of(cx);
+        let (id, label) = if back {
+            ("workspace-back-to-chat", "Back to chat")
+        } else {
+            ("chat-open-workspace", "Workspace")
+        };
+        let switch = move |this: &mut Self, window: &mut gpui::Window, cx: &mut Context<Self>| {
+            if back {
+                this.show_chat_home(cx);
+                cx.emit(CompanyHomeEvent::ReturnToChat);
+                window.focus(&this.composer.focus_handle(cx), cx);
+            } else {
+                this.select_home_tab("home-recent-tab", cx);
+            }
+        };
+        div()
+            .id(id)
+            .debug_selector(move || id.to_owned())
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .tab_index(0)
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .px(px(11.))
+            .py(px(7.))
+            .rounded(px(8.))
+            .text_size(px(13.))
+            .text_color(theme.text_muted)
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.element_hover).text_color(theme.text))
+            .focus_visible(|s| s.bg(theme.element_active).text_color(theme.text))
+            .on_click(cx.listener(move |this, _, w, cx| switch(this, w, cx)))
+            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, w, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    cx.stop_propagation();
+                    switch(this, w, cx);
+                }
+            }))
+            .child(
+                crate::icons::icon(if back {
+                    crate::icons::ARROW_LEFT
+                } else {
+                    crate::icons::USERS_GROUP
+                })
+                .size(px(15.)),
+            )
+            .child(label)
+            .into_any_element()
+    }
+
+    pub(crate) fn workspace_access(
+        &mut self,
+        title: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(evidence) = self.first_run.clone() {
+            return self.render_workspace_connection(evidence, cx);
+        }
+        let theme = Theme::of(cx).clone();
+        div()
+            .id("company-workspace-loading")
+            .size_full()
+            .bg(theme.bg)
+            .pt(px(Theme::TITLEBAR_HEIGHT + 24.))
+            .px(px(28.))
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .text_color(theme.text)
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .max_w(px(560.))
+                    .w_full()
+                    .child(crate::popover::skeleton_menu_rows(
+                        "company-skeleton",
+                        &theme,
+                        4,
+                        cx.entity_id(),
+                        cx,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn render_workspace_connection(
         &mut self,
         evidence: first_run::FirstRunEvidence,
         cx: &mut Context<Self>,
@@ -1068,145 +1146,73 @@ impl CompanyHomePage {
         const WORKSPACE_START: &str = "http://127.0.0.1:3050/workspace/start";
         const DOCKER_DESKTOP: &str = "https://www.docker.com/products/docker-desktop/";
         let theme = Theme::of(cx).clone();
-        let control = self.render_control(cx);
-        let stage = evidence.stage();
-        let recovery = evidence
-            .issue_code
-            .as_deref()
-            .map(recovery::failure_from_issue_code)
-            .map(recovery::FirstRunFailure::card);
-        let startup_repair = matches!(
-            evidence.issue_code.as_deref(),
-            Some(
-                "docker_missing" | "installer_failed" | "api_unavailable" | "database_unavailable"
+        let new_company = evidence.issue_code.as_deref() == Some("company_required");
+        let card = recovery::failure_from_issue_code(
+            evidence.issue_code.as_deref().unwrap_or("api_unavailable"),
+        )
+        .card();
+        let (title, message) = if new_company {
+            (
+                "Set up your Company Passport",
+                "Describe your work and choose your priorities. Once you confirm the plan, your team’s tasks and workflows will appear here.",
             )
-        );
-        let step_rows = ["Company", "Identity", "Model", "Proof task", "Receipt"]
-            .into_iter()
-            .enumerate()
-            .map(|(index, label)| {
-                let complete = index < stage.rank();
-                let current = index == stage.rank();
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .py(px(8.0))
-                    .child(
-                        div()
-                            .size(px(22.0))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(if complete {
-                                theme.success
-                            } else {
-                                theme.surface_card
-                            })
-                            .text_color(if complete {
-                                theme.on_solid
-                            } else {
-                                theme.text_muted
-                            })
-                            .text_size(px(11.0))
-                            .child(if complete {
-                                "✓".to_owned()
-                            } else {
-                                (index + 1).to_string()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(14.0))
-                            .font_weight(if current {
-                                gpui::FontWeight::SEMIBOLD
-                            } else {
-                                gpui::FontWeight::NORMAL
-                            })
-                            .text_color(if current || complete {
-                                theme.text
-                            } else {
-                                theme.text_muted
-                            })
-                            .child(label),
-                    )
-            });
-        let recovery_actions = recovery
-            .as_ref()
-            .map(|card| card.actions)
-            .unwrap_or(&[RecoveryAction::Retry]);
+        } else {
+            (card.title, card.message)
+        };
+        let recovery_actions = card.actions;
         let action_buttons = recovery_actions
             .iter()
             .copied()
             .enumerate()
             .map(|(index, action)| {
+                let label = match action {
+                    RecoveryAction::SignInAgain if new_company => "Open Company Passport",
+                    RecoveryAction::ContactSupport => "Open workspace",
+                    RecoveryAction::Retry if self.loading => "Checking…",
+                    _ => action.label(),
+                };
+                let run = move |page: &mut Self, cx: &mut Context<Self>| match action {
+                    RecoveryAction::RestartRuntime => {
+                        if !relaunch_installed_desktop(cx) {
+                            page.load(cx);
+                        }
+                    }
+                    RecoveryAction::Retry
+                    | RecoveryAction::RefreshReceipt
+                    | RecoveryAction::RetryModelTest
+                    | RecoveryAction::RetryProof
+                    | RecoveryAction::ContinueWaiting => page.load(cx),
+                    RecoveryAction::OpenDocker => cx.open_url(DOCKER_DESKTOP),
+                    _ => cx.open_url(WORKSPACE_START),
+                };
                 div()
                     .id(("first-run-recovery-action", index))
                     .role(gpui::Role::Button)
-                    .aria_label(action.label())
+                    .aria_label(label)
                     .tab_index(0)
-                    .px(px(13.0))
-                    .py(px(9.0))
-                    .rounded(px(7.0))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(7.))
                     .border_1()
                     .border_color(theme.border)
                     .cursor_pointer()
-                    .hover(|style| style.bg(theme.element_hover))
-                    .on_click(cx.listener(move |this, _, _, cx| match action {
-                        RecoveryAction::Retry if startup_repair => {
-                            if !relaunch_installed_desktop(cx) {
-                                this.load(cx);
-                            }
-                        }
-                        RecoveryAction::RestartRuntime => {
-                            if !relaunch_installed_desktop(cx) {
-                                this.load(cx);
-                            }
-                        }
-                        RecoveryAction::Retry
-                        | RecoveryAction::RetryModelTest
-                        | RecoveryAction::RetryProof
-                        | RecoveryAction::RefreshReceipt
-                        | RecoveryAction::ContinueWaiting => this.load(cx),
-                        RecoveryAction::OpenDocker => cx.open_url(DOCKER_DESKTOP),
-                        RecoveryAction::SignInAgain | RecoveryAction::RequestAccess => {
-                            cx.open_url(WORKSPACE_START)
-                        }
-                        _ => cx.open_url(WORKSPACE_START),
-                    }))
-                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                    .when(index == 0, |el| {
+                        el.bg(theme.solid).text_color(theme.on_solid)
+                    })
+                    .hover(|style| style.opacity(0.82))
+                    .focus_visible(|style| style.border_color(theme.accent))
+                    .on_click(cx.listener(move |page, _, _, cx| run(page, cx)))
+                    .on_key_down(cx.listener(move |page, event: &gpui::KeyDownEvent, _, cx| {
                         if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
                             cx.stop_propagation();
-                            match action {
-                                RecoveryAction::Retry if startup_repair => {
-                                    if !relaunch_installed_desktop(cx) {
-                                        this.load(cx);
-                                    }
-                                }
-                                RecoveryAction::RestartRuntime => {
-                                    if !relaunch_installed_desktop(cx) {
-                                        this.load(cx);
-                                    }
-                                }
-                                RecoveryAction::Retry
-                                | RecoveryAction::RetryModelTest
-                                | RecoveryAction::RetryProof
-                                | RecoveryAction::RefreshReceipt
-                                | RecoveryAction::ContinueWaiting => this.load(cx),
-                                RecoveryAction::OpenDocker => cx.open_url(DOCKER_DESKTOP),
-                                RecoveryAction::SignInAgain | RecoveryAction::RequestAccess => {
-                                    cx.open_url(WORKSPACE_START)
-                                }
-                                _ => cx.open_url(WORKSPACE_START),
-                            }
+                            run(page, cx);
                         }
                     }))
-                    .child(action.label())
+                    .child(label)
             });
 
         div()
-            .id("company-os-first-run")
+            .id("company-workspace-connection")
             .size_full()
             .overflow_y_scroll()
             .bg(theme.bg)
@@ -1216,34 +1222,32 @@ impl CompanyHomePage {
             .pb(px(40.0))
             .child(
                 div()
-                    .max_w(px(760.0))
+                    .max_w(px(540.))
                     .mx_auto()
                     .flex()
                     .flex_col()
-                    .gap(px(24.0))
-                    .child(control)
-                    .child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.accent).child("GUIDED FIRST RUN"))
-                    .child(div().text_size(px(30.0)).line_height(px(38.0)).font_weight(gpui::FontWeight::MEDIUM).child("Choose work that matters. See what it achieves."))
-                    .child(div().text_size(px(14.0)).line_height(px(21.0)).text_color(theme.text_muted).child("The guided setup opens in your browser while this desktop watches protected Company OS records. Return here at any time; progress refreshes automatically."))
-                    .when_some(evidence.company_name, |element, company_name| element.child(div().text_size(px(13.0)).text_color(theme.text_muted).child(SharedString::from(format!("Active company: {company_name}")))))
-                    .child(div().rounded(px(12.0)).border_1().border_color(theme.border).p(px(18.0)).flex().flex_col().children(step_rows))
-                    .when_some(recovery, |element, card| element.child(
-                        div().rounded(px(12.0)).bg(theme.surface_card).p(px(18.0)).flex().flex_col().gap(px(7.0))
-                            .child(div().text_size(px(15.0)).font_weight(gpui::FontWeight::SEMIBOLD).child(card.title))
-                            .child(div().text_size(px(13.0)).line_height(px(20.0)).text_color(theme.text_muted).child(card.message))
-                    ))
-                    .child(div().flex().flex_wrap().gap(px(10.0)).children(action_buttons))
+                    .gap(px(16.))
+                    .child(div().flex().child(self.workspace_switch(true, cx)))
                     .child(
-                        div().id("first-run-open-guided-setup").role(gpui::Role::Button).aria_label("Open guided setup").tab_index(0)
-                            .px(px(16.0)).py(px(11.0)).rounded(px(8.0)).bg(theme.solid).text_color(theme.on_solid).cursor_pointer()
-                            .on_click(cx.listener(|_, _, _, cx| cx.open_url(WORKSPACE_START)))
-                            .on_key_down(cx.listener(|_, event: &gpui::KeyDownEvent, _, cx| {
-                                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
-                                    cx.stop_propagation();
-                                    cx.open_url(WORKSPACE_START);
-                                }
-                            }))
-                            .child("Open guided setup")
+                        div()
+                            .mt(px(20.))
+                            .text_size(px(22.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .line_height(px(21.))
+                            .text_color(theme.text_muted)
+                            .child(message),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(10.))
+                            .children(action_buttons),
                     ),
             )
             .into_any_element()
@@ -1254,10 +1258,41 @@ impl CompanyHomePage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if let Some(first_run) = self.first_run.clone()
-            && !first_run.has_authorized_company()
+        if !self.workspace_visible {
+            let theme = Theme::of(cx).clone();
+            return div()
+                .id("company-os-home")
+                .size_full()
+                .flex()
+                .flex_col()
+                .pt(px(Theme::TITLEBAR_HEIGHT))
+                .bg(theme.bg)
+                .text_color(theme.text)
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .px(px(18.))
+                        .gap(px(8.))
+                        .when(self.authorized_id().is_some(), |el| {
+                            el.child(self.passport_button(cx))
+                        })
+                        .child(self.workspace_switch(false, cx)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.agent_chat_panel.clone()),
+                )
+                .into_any_element();
+        }
+        // The local Bots tabs and composer stay usable during engine attachment.
+        // A verified denial always goes to access recovery.
+        if self.authorized_id().is_none()
+            && (self.bots_section.is_none() || self.first_run.is_some())
         {
-            return self.render_first_run(first_run, cx);
+            return self.workspace_access("Workspace", cx);
         }
         let theme = Theme::of(cx).clone();
         if let Some(section) = self.bots_section {
@@ -1265,6 +1300,9 @@ impl CompanyHomePage {
         }
         if let Some(detail) = &self.task_detail {
             return detail.clone().into_any_element();
+        }
+        if self.desk.inbox || self.desk.draft.is_some() {
+            return self.render_desk(cx);
         }
         if self.work_details_open {
             return self.render_work_detail(cx);
@@ -1648,6 +1686,7 @@ impl CompanyHomePage {
             .pt(px(Theme::TITLEBAR_HEIGHT + 20.0)).px(px(32.0)).pb(px(40.0))
             .child(div().max_w(px(920.0)).mx_auto().flex().flex_col()
                 .child(div().flex().items_center().gap(px(12.0))
+                    .child(self.workspace_switch(true, cx))
                     .child(div().flex_1().min_w_0().text_size(px(13.0)).font_weight(gpui::FontWeight::MEDIUM).child(title))
                     .when_some(team_count, |el, count| el.child(div().id("home-team-count").text_size(px(12.0)).text_color(theme.text_muted).cursor_pointer()
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(CompanyHomeEvent::OpenAgents))).child(SharedString::from(format!("{count} active agents")))))
@@ -1658,7 +1697,7 @@ impl CompanyHomePage {
                         .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                             if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") { cx.stop_propagation(); this.invoke_control_action("cockpit.refresh", cx); }
                         })).child(if self.loading { "…" } else { "↻" })))
-                .child(self.render_control(cx))
+                .when(self.memory_details_open && self.overview_open, |el| el.child(self.render_control(cx)))
                 .when_some(self.error.clone(), |el, error| el.child(div().mt(px(20.0)).text_size(px(13.0)).text_color(theme.danger).child(error)))
                 .child(div().pt(px(28.0)).pb(px(20.0)).flex().flex_col().gap(px(8.0))
                     .child(div().text_size(px(28.0)).line_height(px(36.0)).font_weight(gpui::FontWeight::MEDIUM).child("What needs you today?"))
@@ -1684,7 +1723,7 @@ impl CompanyHomePage {
                     } else if self.overview_open { overview.into_any_element() } else {
                         div().flex().flex_col().gap(px(28.0)).child(company_work)
                             .child(div().border_t_1().border_color(theme.border).pt(px(24.0)).flex().flex_col().gap(px(14.0))
-                                .child(section(&theme, "Start new work", "Describe the result you need, or prepare a maintenance follow-up for review."))
+                                .child(section(&theme, "Start new work", "Describe the result you need or choose a suggestion to edit."))
                                 .child(div().id("home-connect-account").role(gpui::Role::Button).aria_label("Open accounts and connectors").tab_index(0)
                                     .text_size(px(12.0)).text_color(theme.text_muted).cursor_pointer().focus_visible(|s| s.bg(theme.element_active))
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(CompanyHomeEvent::OpenConnectors)))
@@ -1739,7 +1778,7 @@ impl CompanyHomePage {
                 .pb(px(BOTS_DOCK_CLEARANCE))
                 .flex()
                 .flex_col()
-                .when_some(self.agent_chat_panel.clone(), |el, panel| el.child(panel))
+                .child(self.agent_chat_panel.clone())
                 .into_any_element(),
             BotsSection::Tasks => {
                 let page = match &self.task_detail {

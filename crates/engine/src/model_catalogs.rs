@@ -115,6 +115,17 @@ async fn list_inner(
             .await
             .map(|catalog| catalog.models);
     };
+    // Broker rows include the current tenant, permissions and quota. The
+    // binary cache key cannot distinguish companies sharing the same broker.
+    if harness.execution_lane() == zeron_harness::HarnessExecutionLane::CompanyOsBroker {
+        let catalog = harness.model_catalog(force).await?;
+        if !unchanged(harness.as_ref(), &context) {
+            return Err(HarnessError::Protocol(
+                "model discovery context changed; retry".into(),
+            ));
+        }
+        return Ok(catalog.models);
+    }
     let path = location(root, harness.as_ref(), &context);
     let disk = read(&path, &context);
     // The refresh owns its lifetime; returning disk early must not cancel it.

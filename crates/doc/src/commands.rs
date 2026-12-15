@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use zeron_proto::{RunRequest, UserInputAnswer};
+use zeron_proto::{Chat, RunRequest, SandboxLevel, UserInputAnswer};
 
 use crate::constants::COMMAND_DEFAULT_TTL_MS;
 
@@ -74,11 +74,67 @@ pub struct CommandBasedOn {
     pub frontier: Option<String>,
 }
 
+/// A restriction attached immutably to a command by the outside-agent bridge.
+/// It grants no authority on its own: it can only further restrict execution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OutsideAgentCommand {
+    pub grant_id: String,
+    pub company_id: String,
+    pub client_id: String,
+    pub device_id: String,
+    pub project_id: String,
+    pub sandbox: SandboxLevel,
+}
+
+impl OutsideAgentCommand {
+    pub fn validate(&self, chat: &Chat, payload: &SessionCommandPayload) -> Result<(), String> {
+        if self.sandbox != SandboxLevel::WorkspaceWrite
+            || [
+                &self.grant_id,
+                &self.company_id,
+                &self.client_id,
+                &self.device_id,
+                &self.project_id,
+            ]
+            .iter()
+            .any(|id| id.trim().is_empty())
+            || chat.device_id != self.device_id
+            || chat.space_id.as_deref() != Some(self.project_id.as_str())
+            || !chat
+                .config
+                .as_ref()
+                .is_some_and(|config| config.sandbox != SandboxLevel::DangerFullAccess)
+        {
+            return Err("outside agent command no longer matches the approved chat scope".into());
+        }
+        match payload {
+            SessionCommandPayload::Run { request, .. }
+                if request.sandbox != SandboxLevel::DangerFullAccess
+                    && !request.auto_approve
+                    && request.harness == Some(zeron_proto::HarnessId::Codex)
+                    && chat
+                        .config
+                        .as_ref()
+                        .is_some_and(|config| config.harness == zeron_proto::HarnessId::Codex)
+                    && request.worktree.is_none()
+                    && request.mcp.is_none() =>
+            {
+                Ok(())
+            }
+            SessionCommandPayload::Interrupt {} => Ok(()),
+            _ => Err("outside agent command exceeds its execution ceiling".into()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionCommandEntry {
     pub id: String,
     pub payload: SessionCommandPayload,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_agent: Option<OutsideAgentCommand>,
     pub issued_by: String,
     /// Epoch millis.
     pub issued_at: i64,
@@ -180,6 +236,7 @@ mod tests {
         SessionCommandEntry {
             id: id.into(),
             payload,
+            outside_agent: None,
             issued_by: "device-a".into(),
             issued_at,
             based_on: None,
@@ -349,6 +406,7 @@ mod tests {
 
     fn run_request() -> RunRequest {
         RunRequest {
+            execution_ceiling: None,
             mcp: None,
             prompt: "hello".into(),
             harness: None,

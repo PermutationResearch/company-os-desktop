@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use base64::Engine as _;
+
 use company_os_run_capability::{
     SignedGrant as SignedRunCapabilityGrant, VerificationTime, decode_base64_key_material,
     verify_signed,
@@ -234,6 +236,31 @@ pub struct CompanyOsRuntimeGrant {
     pub expires_at_unix: i64,
 }
 
+fn runtime_grant(
+    signed: SignedRunCapabilityGrant,
+    host_model_binding: HostModelBinding,
+) -> CompanyOsRuntimeGrant {
+    let claims = signed.claims;
+    CompanyOsRuntimeGrant {
+        company_id: claims.company_id.to_string(),
+        principal: claims.principal,
+        scopes: claims.scopes.join(","),
+        provider: claims.provider,
+        host_model_binding,
+        run_id: claims.run_id.to_string(),
+        policy_version: claims.policy_version,
+        signed_payload: signed.payload,
+        signature: signed.signature,
+        mcp_tools: claims.mcp_tools,
+        workspace_roots: claims.workspace_roots,
+        command_prefixes: claims.command_prefixes,
+        egress_domains: claims.egress_domains,
+        allow_subagents: claims.allow_subagents,
+        risk_ceiling: claims.risk_ceiling,
+        expires_at_unix: claims.expires_at_unix,
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct NativeActionIntent {
     pub schema: &'static str,
@@ -331,6 +358,8 @@ pub struct CompanyOsBinding {
 struct PrincipalSession {
     company_id: String,
     principal: String,
+    #[serde(default)]
+    principal_kind: Option<String>,
     #[serde(default)]
     role: Option<String>,
 }
@@ -466,8 +495,10 @@ fn run_admission_error_detail(body: &str) -> Option<String> {
 /// Typed per-turn evidence attached to a Company OS turn receipt. Zero token
 /// counts mean "the adapter reported nothing" and are sent as null, so the
 /// server never mistakes an unreported turn for a free one.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TurnReceiptUsage {
+    pub duration_ms: Option<i32>,
+    pub cost_usd: Option<f64>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     /// `server:tool` names observed during the turn, in first-seen order.
@@ -586,6 +617,16 @@ impl CompanyOsBinding {
     /// session route. Only the response-derived identity and task scope leave
     /// this host.
     pub async fn verify(&self) -> Result<VerifiedCompanyAuthorization, String> {
+        let session = self.verified_principal_session().await?;
+        Ok(VerifiedCompanyAuthorization {
+            company_id: session.company_id,
+            principal: session.principal,
+            scopes: TASK_SCOPE.to_owned(),
+            role: session.role.unwrap_or_default(),
+        })
+    }
+
+    async fn verified_principal_session(&self) -> Result<PrincipalSession, String> {
         let url = format!(
             "{}/api/company/companies/{}/work-packages/principal-session",
             self.api_base, self.company_id
@@ -653,12 +694,28 @@ impl CompanyOsBinding {
         {
             return Err("Company OS principal has no active role".to_owned());
         }
-        Ok(VerifiedCompanyAuthorization {
-            company_id: session.company_id,
-            principal: session.principal,
-            scopes: TASK_SCOPE.to_owned(),
-            role: session.role.unwrap_or_default(),
-        })
+        Ok(session)
+    }
+
+    /// Human membership credentials remain the selected company's read and
+    /// approval authority. Governed runs use a separate, device-issued task
+    /// credential kept only in the host runtime, never saved over that binding.
+    pub(crate) async fn for_task_runtime(self) -> Result<(Self, bool), String> {
+        let current = self.ensure_current().await?;
+        let session = current.verified_principal_session().await?;
+        if session.principal_kind.as_deref() != Some("human_membership") {
+            return Ok((current, false));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            device_refresh::desktop_agent(&current)
+                .await
+                .map(|binding| (binding, true))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err("Company OS desktop task access requires an authorized device key".into())
+        }
     }
 
     /// Resolve the human-facing company name only after the same company-bound
@@ -991,25 +1048,126 @@ impl CompanyOsBinding {
             run_id,
             &workspace_root,
         )?;
-        let claims = signed.claims.clone();
-        Ok(CompanyOsRuntimeGrant {
-            company_id: claims.company_id.to_string(),
-            principal: claims.principal,
-            scopes: claims.scopes.join(","),
-            provider: claims.provider,
-            host_model_binding,
-            run_id: claims.run_id.to_string(),
-            policy_version: claims.policy_version,
-            signed_payload: signed.payload,
-            signature: signed.signature,
-            mcp_tools: claims.mcp_tools,
-            workspace_roots: claims.workspace_roots,
-            command_prefixes: claims.command_prefixes,
-            egress_domains: claims.egress_domains,
-            allow_subagents: claims.allow_subagents,
-            risk_ceiling: claims.risk_ceiling,
-            expires_at_unix: claims.expires_at_unix,
-        })
+        Ok(runtime_grant(signed, host_model_binding))
+    }
+
+    /// Renew the existing live run, retaining its immutable identity and all
+    /// ceilings. The caller supplies a freshly verified host credential; a
+    /// genuine authorization refusal is final, never retried as a model turn.
+    pub(crate) async fn renew_provider_runtime(
+        &self,
+        previous: &CompanyOsRuntimeGrant,
+    ) -> Result<CompanyOsRuntimeGrant, String> {
+        if self.company_id != previous.company_id || previous.workspace_roots.len() != 1 {
+            return Err(
+                "Company OS runtime renewal changed the admitted company or workspace".into(),
+            );
+        }
+        previous.host_model_binding.validate(&previous.provider)?;
+        let external_run_id = &previous.host_model_binding.attestation.reference;
+        if !external_run_id.starts_with("zeron-desktop:") {
+            return Err("Company OS runtime renewal has no original desktop run identity".into());
+        }
+        let claims = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(&previous.signed_payload)
+                .map_err(|_| "Company OS runtime renewal has invalid original authority")?,
+        )
+        .map_err(|_| "Company OS runtime renewal has invalid original authority")?;
+        let original = SignedRunCapabilityGrant {
+            algorithm: "ed25519".into(),
+            payload: previous.signed_payload.clone(),
+            signature: previous.signature.clone(),
+            claims,
+        };
+        let original_claims = verify_signed(
+            &self.run_capability_verifying_key,
+            &original,
+            VerificationTime::SignatureOnly,
+        )
+        .map_err(|_| "Company OS runtime renewal has invalid original authority")?;
+        let authorization = self.verify().await?;
+        if authorization.principal != previous.principal
+            || authorization.role != original_claims.role
+        {
+            return Err(
+                "Company OS runtime renewal changed the admitted principal authority".into(),
+            );
+        }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .map_err(|_| "Company OS runtime renewal is unavailable".to_owned())?;
+        let url = format!(
+            "{}/api/company/companies/{}/agent-runs",
+            self.api_base, self.company_id
+        );
+        // The server retains the original model/policy/workspace metadata and
+        // refuses to renew a terminal run. Every transport retry uses this
+        // same idempotency key, without launching another provider.
+        let body = serde_json::json!({
+            "external_run_id": external_run_id,
+            "external_system": "zeron-desktop",
+        });
+        let response = send_admission(
+            &client,
+            &ReadinessPolicy::for_api_base(&self.api_base),
+            || {
+                client
+                    .post(&url)
+                    .bearer_auth(&self.api_bearer_token)
+                    .header("x-hsm-principal-token", &self.principal_token)
+                    .header("x-hsm-principal-company-id", &self.company_id)
+                    .json(&body)
+                    .send()
+            },
+        )
+        .await
+        .map_err(|_| "Company OS runtime renewal is temporarily unavailable".to_owned())?;
+        if !response.status().is_success() {
+            return Err(match response.status().as_u16() {
+                401 | 403 => "Company OS authorization could not be renewed; this device needs authorization for the selected company".into(),
+                409 => "This Company OS run is no longer active; start a new turn to reconnect".into(),
+                429 | 500..=599 => "Company OS runtime renewal is temporarily unavailable".into(),
+                404 | 405 => "Update and restart Company OS to renew desktop run authority".into(),
+                _ => "Company OS rejected desktop run renewal".into(),
+            });
+        }
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|_| "Company OS returned invalid runtime renewal metadata")?;
+        if body.get("idempotent").and_then(Value::as_bool) != Some(true)
+            || body.pointer("/run/id").and_then(Value::as_str) != Some(previous.run_id.as_str())
+        {
+            return Err("Company OS runtime renewal did not retain the existing run".into());
+        }
+        let signed: SignedRunCapabilityGrant = serde_json::from_value(
+            body.get("run_capability_grant")
+                .cloned()
+                .unwrap_or(Value::Null),
+        )
+        .map_err(|_| "Company OS returned invalid renewed authority")?;
+        let signed = verify_signed_run_capability_grant(
+            signed,
+            &self.run_capability_verifying_key,
+            &authorization,
+            &previous.provider,
+            &previous.host_model_binding.effective_model,
+            &previous.run_id,
+            &previous.workspace_roots[0],
+        )?;
+        let mut identity = signed.claims.clone();
+        identity.grant_id = original_claims.grant_id;
+        identity.issued_at_unix = original_claims.issued_at_unix;
+        identity.expires_at_unix = original_claims.expires_at_unix;
+        if identity != original_claims {
+            return Err(
+                "Company OS runtime renewal changed the admitted identity or capability ceilings"
+                    .into(),
+            );
+        }
+        Ok(runtime_grant(signed, previous.host_model_binding.clone()))
     }
 
     pub(crate) async fn authorize_runtime_action(
@@ -1278,6 +1436,7 @@ impl CompanyOsBinding {
                 "event_type": event_type,
                 "phase": outcome,
                 "lane": "zeron_desktop",
+                "duration_ms": usage.duration_ms,
                 "backend": "company_os_provider_broker",
                 "model": grant.host_model_binding.effective_model,
                 "error_code": error_code,
@@ -1300,6 +1459,7 @@ impl CompanyOsBinding {
                         "prompt_tokens": usage.prompt_tokens(),
                         "completion_tokens": usage.completion_tokens(),
                         "total_tokens": usage.total_tokens(),
+                        "cost_usd": usage.cost_usd,
                         "tool_calls": usage.tool_calls,
                     }
                 }
@@ -1653,6 +1813,7 @@ mod tests {
         method: String,
         path: String,
         body: Value,
+        principal_token: Option<String>,
     }
 
     async fn mock_company_os(
@@ -1702,7 +1863,16 @@ mod tests {
                     serde_json::from_slice(&bytes[header_end..header_end + content_length]).unwrap()
                 };
                 request_tx
-                    .send(CapturedRequest { method, path, body })
+                    .send(CapturedRequest {
+                        method,
+                        path,
+                        body,
+                        principal_token: headers.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("x-hsm-principal-token")
+                                .then(|| value.trim().to_owned())
+                        }),
+                    })
                     .await
                     .unwrap();
                 respond(&mut stream, status, &response_body).await;
@@ -1750,6 +1920,32 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn existing_agent_binding_is_preserved_for_task_runtime() {
+        let session = serde_json::json!({
+            "company_id": "00000000-0000-4000-8000-000000000001",
+            "principal": "legacy-worker",
+            "principal_kind": "company_agent",
+            "role": "worker"
+        });
+        let (api_base, mut requests, server) =
+            mock_company_os(vec![(200, session.clone()), (200, session)]).await;
+        let original = binding(api_base);
+        let token = original.principal_token.clone();
+        let (task_binding, device_issued) = original.for_task_runtime().await.unwrap();
+        server.await.unwrap();
+        assert_eq!(task_binding.principal_token, token);
+        assert!(
+            !device_issued,
+            "existing agent bindings keep their protected legacy sidecar path"
+        );
+        while let Some(request) = requests.recv().await {
+            assert_eq!(request.method, "GET");
+            assert!(request.path.ends_with("/work-packages/principal-session"));
+            assert_eq!(request.principal_token.as_deref(), Some(token.as_str()));
+        }
+    }
+
     fn signed_run_grant(
         run_id: &str,
         provider: &str,
@@ -1786,6 +1982,143 @@ mod tests {
             .unwrap(),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn renewal_keeps_the_existing_run_and_immutable_model_before_next_turn() {
+        let run_id = "00000000-0000-4000-8000-000000000002";
+        let session = serde_json::json!({
+            "company_id": "00000000-0000-4000-8000-000000000001",
+            "principal": "owner", "role": "owner"
+        });
+        let first = signed_run_grant(run_id, "omp", "openai-codex/gpt-5.5", "/private/tmp", None);
+        let second = signed_run_grant(run_id, "omp", "openai-codex/gpt-5.5", "/private/tmp", None);
+        let (api_base, mut requests, mut server) = mock_company_os(vec![
+            (200, session.clone()),
+            (200, serde_json::json!({})),
+            (201, serde_json::json!({"run":{"id":run_id},"run_capability_grant":first})),
+            (200, session),
+            (200, serde_json::json!({"run":{"id":run_id},"idempotent":true,"run_capability_grant":second})),
+        ]).await;
+        let binding = binding(api_base);
+        let first = binding
+            .admit_provider_runtime_with_model("omp", Some("openai-codex/gpt-5.5"), "/private/tmp")
+            .await
+            .unwrap();
+        let renewed = binding.renew_provider_runtime(&first).await;
+        let served = tokio::time::timeout(Duration::from_secs(2), &mut server).await;
+        if served.is_err() {
+            server.abort();
+            let _ = server.await;
+        } else {
+            served.unwrap().unwrap();
+        }
+        let renewed = renewed.expect("the next turn needs fresh authority for the existing run");
+        assert_eq!(renewed.run_id, first.run_id);
+        assert_eq!(renewed.host_model_binding, first.host_model_binding);
+        assert_ne!(renewed.signed_payload, first.signed_payload);
+        let mut posts = Vec::new();
+        while let Some(request) = requests.recv().await {
+            if request.method == "POST" {
+                posts.push(request);
+            }
+        }
+        assert_eq!(
+            posts.len(),
+            2,
+            "renewal must not create or prompt another provider"
+        );
+        assert_eq!(
+            posts[1].body["external_run_id"],
+            posts[0].body["external_run_id"]
+        );
+        assert_eq!(posts[1].body["external_system"], "zeron-desktop");
+        assert!(
+            posts[1].body.get("meta").is_none(),
+            "the server retains its immutable original metadata"
+        );
+    }
+
+    async fn renewal_refusal_fixture(
+        status: u16,
+        response: Value,
+    ) -> (
+        CompanyOsBinding,
+        CompanyOsRuntimeGrant,
+        mpsc::Receiver<CapturedRequest>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let run_id = "00000000-0000-4000-8000-000000000002";
+        let session = serde_json::json!({"company_id":"00000000-0000-4000-8000-000000000001","principal":"owner","role":"owner"});
+        let first = signed_run_grant(run_id, "omp", "openai-codex/gpt-5.5", "/private/tmp", None);
+        let (base, requests, server) = mock_company_os(vec![
+            (200, session.clone()),
+            (200, serde_json::json!({})),
+            (
+                201,
+                serde_json::json!({"run":{"id":run_id},"run_capability_grant":first}),
+            ),
+            (200, session),
+            (status, response),
+        ])
+        .await;
+        let binding = binding(base);
+        let first = binding
+            .admit_provider_runtime_with_model("omp", Some("openai-codex/gpt-5.5"), "/private/tmp")
+            .await;
+        if first.is_err() {
+            server.abort();
+            let _ = server.await;
+            panic!("initial fixture admission failed: {first:?}");
+        }
+        (binding, first.unwrap(), requests, server)
+    }
+
+    #[tokio::test]
+    async fn renewal_authorization_refusal_does_not_retry_or_expose_transport_errors() {
+        let (binding, grant, mut requests, server) = renewal_refusal_fixture(
+            401,
+            serde_json::json!({"error":"hsmp_private_server_detail"}),
+        )
+        .await;
+        let result = binding.renew_provider_runtime(&grant).await;
+        server.await.unwrap();
+        let error =
+            result.expect_err("revoked run authority must stop before another provider turn");
+        assert!(error.contains("needs authorization"), "{error}");
+        assert!(!error.contains("401") && !error.contains("hsmp_private_server_detail"));
+        let mut posts = Vec::new();
+        while let Some(request) = requests.recv().await {
+            if request.method == "POST" {
+                posts.push(request);
+            }
+        }
+        assert_eq!(
+            posts.len(),
+            2,
+            "one initial admission and one refused renewal, with no authorization retry"
+        );
+        assert_eq!(
+            posts[0].body["external_run_id"],
+            posts[1].body["external_run_id"]
+        );
+    }
+
+    #[tokio::test]
+    async fn renewal_refuses_a_validly_signed_different_model() {
+        let run_id = "00000000-0000-4000-8000-000000000002";
+        let changed = signed_run_grant(
+            run_id,
+            "omp",
+            "openai-codex/different-model",
+            "/private/tmp",
+            None,
+        );
+        let (binding,grant,_requests,server)=renewal_refusal_fixture(200,serde_json::json!({"run":{"id":run_id},"idempotent":true,"run_capability_grant":changed})).await;
+        let result = binding.renew_provider_runtime(&grant).await;
+        server.await.unwrap();
+        let error = result.expect_err("renewal must never change the selected model");
+        assert!(error.contains("contradicts the admitted run"), "{error}");
     }
 
     #[test]

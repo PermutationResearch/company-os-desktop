@@ -1,7 +1,9 @@
 //! AppKit boundary for the browser. Wry owns the native child and its UI
 //! delegate; our navigation delegate supplies browser policy and state. All
 //! callbacks enqueue events, never re-enter GPUI. No page-to-engine IPC.
-use super::model::{PageState, Presentation, allowed_inline_navigation, allowed_navigation};
+use super::model::{
+    PageState, Presentation, allowed_inline_navigation, allowed_navigation, edge_fade_fractions,
+};
 use gpui::{Bounds, Pixels, Window};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -373,10 +375,20 @@ impl NativePage {
         };
         clip.setWantsLayer(true);
         clip.setAutoresizesSubviews(false);
-        let clip_mask: Retained<AnyObject> = unsafe { msg_send![class!(CALayer), new] };
+        // A gradient mask: opaque between its inner stops, so an edge cut by
+        // overlying chrome can fade instead of ending on a hard line.
+        let clip_mask: Retained<AnyObject> = unsafe { msg_send![class!(CAGradientLayer), new] };
         unsafe {
-            let color = NSColor::blackColor().CGColor();
-            let _: () = msg_send![&*clip_mask, setBackgroundColor: &*color];
+            let clear = NSColor::clearColor().CGColor();
+            let black = NSColor::blackColor().CGColor();
+            let colors = objc2_foundation::NSArray::<AnyObject>::from_slice(&[
+                as_object(&*clear),
+                as_object(&*black),
+                as_object(&*black),
+                as_object(&*clear),
+            ]);
+            let _: () = msg_send![&*clip_mask, setColors: &*colors];
+            set_mask_fade(&clip_mask, (0.0, 0.0), !parent.isFlipped());
             let layer: *mut AnyObject = msg_send![&*clip, layer];
             let _: () = msg_send![layer, setMasksToBounds: true];
             let _: () = msg_send![layer, setMask: &*clip_mask];
@@ -596,6 +608,38 @@ fn has_focus(view: &NSView) -> bool {
         .is_some_and(|v| v.isDescendantOf(view))
 }
 
+/// A Core Foundation object (a `CGColor`) as an Objective-C object, for
+/// collections. Both are toll-free bridged.
+fn as_object<T>(value: &T) -> &AnyObject {
+    unsafe { &*(value as *const T).cast::<AnyObject>() }
+}
+
+/// Set the clip mask's stops so its top and bottom fade over the given
+/// fractions of its height. `top_is_high_y` follows the region math in
+/// [`Host::sync`]: an unflipped parent puts the visible top at unit y = 1.
+unsafe fn set_mask_fade(mask: &AnyObject, (top, bottom): (f64, f64), top_is_high_y: bool) {
+    let stops = [0.0, top, 1.0 - bottom, 1.0];
+    let numbers: Vec<Retained<AnyObject>> = stops
+        .iter()
+        .map(|stop| {
+            let number: Retained<AnyObject> =
+                unsafe { msg_send![class!(NSNumber), numberWithDouble: *stop] };
+            number
+        })
+        .collect();
+    let locations = objc2_foundation::NSArray::<AnyObject>::from_retained_slice(&numbers);
+    let (start, end) = if top_is_high_y {
+        (1.0, 0.0)
+    } else {
+        (0.0, 1.0)
+    };
+    unsafe {
+        let _: () = msg_send![mask, setLocations: &*locations];
+        let _: () = msg_send![mask, setStartPoint: objc2_foundation::NSPoint::new(0.5, start)];
+        let _: () = msg_send![mask, setEndPoint: objc2_foundation::NSPoint::new(0.5, end)];
+    }
+}
+
 impl Host {
     pub fn sync(
         &mut self,
@@ -603,6 +647,7 @@ impl Host {
         mask: Bounds<Pixels>,
         dragging: bool,
         resize_inset: Pixels,
+        edge_fade: Pixels,
     ) {
         self.seen.set(true);
         self.painted = true;
@@ -657,8 +702,14 @@ impl Host {
                 objc2_foundation::NSSize::new(width, height),
             );
             self.clip.ivars().region.set(region);
+            let fade = edge_fade_fractions(
+                (f32::from(bounds.top()), f32::from(bounds.bottom())),
+                (f32::from(visible.top()), f32::from(visible.bottom())),
+                f32::from(edge_fade),
+            );
             unsafe {
                 let _: () = msg_send![&*self.clip_mask, setFrame: region];
+                set_mask_fade(&self.clip_mask, fade, !self.parent.isFlipped());
             }
             // Wry's set_bounds rounds logical origins and sizes to whole points. GPUI
             // uses fractional points, so that leaves uncovered background

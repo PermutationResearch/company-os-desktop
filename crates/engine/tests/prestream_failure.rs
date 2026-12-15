@@ -124,6 +124,7 @@ async fn prestream_harness_failure_is_persisted_as_visible_assistant_error() {
                     attachments: Vec::new(),
                     resume: None,
                     worktree: None,
+                    execution_ceiling: None,
                     mcp: None,
                 },
                 message_id: "prompt-1".into(),

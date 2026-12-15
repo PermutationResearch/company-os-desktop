@@ -44,6 +44,9 @@ use crate::state::{AppState, Indicator};
 use crate::theme::Theme;
 
 pub(crate) mod company_chrome;
+mod follow_up;
+mod selection_quote;
+use follow_up::FollowUp;
 
 #[derive(Clone, Debug, Default)]
 enum VoiceStatus {
@@ -5281,7 +5284,9 @@ fn mention_error_message(err: &RpcError) -> SharedString {
                 .into()
         }
         RpcError::Transport(_) | RpcError::Closed => "The session's device is unreachable".into(),
-        RpcError::BadParams(_) | RpcError::Failed(_) => "File search failed".into(),
+        RpcError::BadParams(_) | RpcError::Failed(_) | RpcError::Capability(_) => {
+            "File search failed".into()
+        }
     }
 }
 
@@ -5386,7 +5391,7 @@ fn slash_error_message(err: &RpcError, skill: bool) -> SharedString {
             }
         }
         RpcError::Transport(_) | RpcError::Closed => "The session's device is unreachable".into(),
-        RpcError::BadParams(_) | RpcError::Failed(_) => {
+        RpcError::BadParams(_) | RpcError::Failed(_) | RpcError::Capability(_) => {
             if skill {
                 "Couldn't load this agent's skills".into()
             } else {
@@ -5616,12 +5621,6 @@ impl Composer {
         cx.notify();
     }
 
-    /// Company AgentChat launches a new governed chat on the harness and model
-    /// picked in this composer's pickers, through the ordinary send pipeline.
-    pub(crate) fn send_company_work(&mut self, text: String, cx: &mut Context<Self>) {
-        self.send(text, false, cx);
-    }
-
     pub(crate) fn prepare_model_chat(&mut self, cx: &mut Context<Self>) {
         self.bot_chat = None;
         self.on_state_changed(cx);
@@ -5656,6 +5655,24 @@ impl Composer {
             self.input
                 .update(cx, |input, cx| input.set_text(prompt, cx));
         }
+    }
+
+    /// Append a visible quote as one undoable edit without disturbing the
+    /// rest of this conversation's draft, staged files or delivery mode.
+    pub(crate) fn ask_about_selection(&mut self, quote: &str, cx: &mut Context<Self>) {
+        if self.wizard.is_some() || self.editing_queued.is_some() || self.queue_edit_finishing {
+            self.show_error("Finish the current edit before adding a quote.", cx);
+            return;
+        }
+        self.input.update(cx, |input, cx| {
+            if input.read_only || input.marked_range.is_some() {
+                return;
+            }
+            let end = input.text().len();
+            let prompt = selection_quote::excerpt(end > 0, quote);
+            input.selected_range = end..end;
+            input.insert_text_at_selection(&prompt, cx);
+        });
     }
 
     pub(crate) fn set_dock_frame(
@@ -7998,7 +8015,28 @@ impl Composer {
         cx.notify();
     }
 
+    fn follow_up_alternative(&self, cx: &App) -> Option<FollowUp> {
+        let state = self.state.read(cx);
+        let chat = state.selected_chat.as_deref()?;
+        FollowUp::alternative(
+            state.chat_host_supports(chat, capabilities::MESSAGE_QUEUE_ACTIONS_V1),
+            self.staged().is_empty() && self.staged_appshots().is_empty(),
+            self.pickers.read(cx).steers_mid_turn(cx),
+            state.queue.len(),
+        )
+    }
+
     fn on_submit(&mut self, cx: &mut Context<Self>) {
+        self.submit_with(FollowUp::Queue, cx);
+    }
+
+    fn submit_with(&mut self, follow_up: FollowUp, cx: &mut Context<Self>) {
+        if follow_up != FollowUp::Queue
+            && (self.button_mode(cx) != SendButtonMode::Queue
+                || self.follow_up_alternative(cx) != Some(follow_up))
+        {
+            return;
+        }
         if self.commit_queue_edit(cx) {
             return;
         }
@@ -8037,9 +8075,8 @@ impl Composer {
             SendButtonMode::Stop => {}
             _ if no_content => {}
             _ if self.send_blocked(cx) => {}
-            SendButtonMode::Send => self.send(text, false, cx),
-            // Busy: keep the message queued until the current turn ends.
-            SendButtonMode::Queue => self.send(text, true, cx),
+            SendButtonMode::Send => self.send(text, None, cx),
+            SendButtonMode::Queue => self.send(text, Some(follow_up), cx),
         }
     }
 
@@ -8066,7 +8103,8 @@ impl Composer {
     /// thread the picked config in: worktree creation (when the isolated toggle
     /// is on), `Mutate createChat` with the `ChatConfig` + cwd, and the model /
     /// reasoning / options on the Run request itself (§1.7).
-    fn send(&mut self, text: String, queue: bool, cx: &mut Context<Self>) {
+    fn send(&mut self, text: String, follow_up: Option<FollowUp>, cx: &mut Context<Self>) {
+        let queue = follow_up.is_some();
         if !self.check_reference_delivery(&text, cx) {
             return;
         }
@@ -8318,6 +8356,7 @@ impl Composer {
         };
         self.launching_new_chat = is_new;
         if is_new {
+            self.pickers.update(cx, |picker, _| picker.claim_pool_for_new_chat(&chat_id));
             cx.emit(ComposerEvent::NewThreadTransitionStarted);
         }
         // A queued message is not in the transcript yet — the queue panel is
@@ -8672,6 +8711,29 @@ impl Composer {
                         .and_then(serde_json::Value::as_str)
                         .filter(|id| !id.is_empty())
                         .ok_or_else(|| "Send failed: queue did not return an id".to_string())?;
+                    // Promote exactly the row this submission created on its
+                    // original host. Promotion never interrupts the live run.
+                    // Once queued, a promotion failure must not restore a
+                    // second copy of the message into the draft.
+                    if matches!(follow_up, Some(FollowUp::Steer | FollowUp::SendNext)) {
+                        let params = serde_json::json!({
+                            "chatId": chat_id,
+                            "id": queue_id,
+                            "targetDeviceId": host_device_id,
+                        });
+                        let confirmed = engine
+                            .client()
+                            .call(methods::STEER_QUEUED_MESSAGE_NOW, params)
+                            .await
+                            .is_ok_and(|reply| reply.get("sent").and_then(serde_json::Value::as_bool) == Some(true));
+                        if !confirmed {
+                            this.update(cx, |composer, cx| {
+                                composer.failure = Some("Message queued. Couldn't confirm priority.".into());
+                                composer.failure_key = Some(chat_id.clone());
+                                cx.notify();
+                            }).ok();
+                        }
+                    }
                     return Ok(Some(queue_id.to_string()));
                 }
 
@@ -8691,6 +8753,7 @@ impl Composer {
                         sandbox: SandboxLevel::WorkspaceWrite,
                         auto_approve: false,
                         resume: None,
+                        execution_ceiling: None,
                         attachments: attachment_paths,
                         worktree: run_worktree,
                     },
@@ -9599,6 +9662,53 @@ impl Composer {
             .into_any_element()
     }
 
+    fn follow_up_button(&self, action: FollowUp, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = Theme::of(cx);
+        let blocked = self.send_blocked(cx);
+        let primary = action == FollowUp::Queue;
+        let id = if primary {
+            "composer-send"
+        } else {
+            "composer-prioritize"
+        };
+        div()
+            .id(id)
+            .debug_selector(move || id.to_owned())
+            .role(Role::Button)
+            .aria_label(action.label())
+            .tooltip(crate::settings::widgets::text_tooltip(action.hint()))
+            .flex_none()
+            .flex()
+            .items_center()
+            .h(px(28.0))
+            .px(px(10.0))
+            .rounded_full()
+            .text_size(px(12.0))
+            .whitespace_nowrap()
+            .bg(if primary {
+                theme.text
+            } else {
+                theme.surface_card
+            })
+            .text_color(if primary { theme.bg } else { theme.text })
+            .when(blocked, |el| el.opacity(0.35))
+            .when(!blocked, |el| {
+                el.tab_index(0)
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.85))
+                    .focus_visible(|s| s.border_1().border_color(theme.text_muted))
+                    .on_click(cx.listener(move |this, _, _, cx| this.submit_with(action, cx)))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                            cx.stop_propagation();
+                            this.submit_with(action, cx);
+                        }
+                    }))
+            })
+            .child(action.label())
+            .into_any_element()
+    }
+
     fn render_send_button(
         &mut self,
         mode: SendButtonMode,
@@ -9638,7 +9748,17 @@ impl Composer {
                 .tooltip(crate::settings::widgets::text_tooltip("Stop"))
                 .child(div().size(px(11.0)).rounded(px(3.0)).bg(theme.bg))
                 .into_any_element(),
-            SendButtonMode::Send | SendButtonMode::Queue => {
+            SendButtonMode::Queue => {
+                let priority = self.follow_up_alternative(cx);
+                div()
+                    .flex_none()
+                    .flex()
+                    .gap(px(4.0))
+                    .children(priority.map(|action| self.follow_up_button(action, cx)))
+                    .child(self.follow_up_button(FollowUp::Queue, cx))
+                    .into_any_element()
+            }
+            SendButtonMode::Send => {
                 // Share the submission guard with Enter, including pending
                 // edits and the new-session runnable-agent check.
                 let blocked = self.send_blocked(cx);
@@ -9666,13 +9786,7 @@ impl Composer {
                                 }
                             }))
                     })
-                    .tooltip(crate::settings::widgets::text_tooltip(
-                        if mode == SendButtonMode::Queue {
-                            "Queue message"
-                        } else {
-                            "Send message"
-                        },
-                    ))
+                    .tooltip(crate::settings::widgets::text_tooltip("Send message"))
                     .child(
                         crate::icons::icon(crate::icons::ARROW_UP)
                             .size(px(14.0))
@@ -10388,8 +10502,8 @@ impl Render for Composer {
         let model_travel = (surface_width
             - PILL_BORDER_V
             - action_inset
-            - 28.0
-            - ACTION_UTILITY_GAP
+            // Attachment and voice both precede the model in the expanded row.
+            - 2.0 * (28.0 + ACTION_UTILITY_GAP)
             - self
                 .model_bounds
                 .get()
@@ -10805,7 +10919,7 @@ mod tests {
         let input = handle
             .read_with(cx, |composer, _| composer.input.clone())
             .unwrap();
-        for thread_width in [436.0, 592.0, 768.0, 1232.0] {
+        for thread_width in [592.0, 768.0, 1232.0] {
             for docked in [true, false] {
                 let amounts = if docked {
                     [0.0, 0.2, 0.6, 0.98, 1.0]
@@ -10838,8 +10952,20 @@ mod tests {
                         window.draw(cx).clear();
                     })
                     .unwrap();
-                    // Inspect the first painted frame before TestAppContext
-                    // flushes effects and automatically draws dirty views.
+                    // Active route phases are inspected at their first paint.
+                    // At an endpoint, the separate reflow correction must also
+                    // finish before its settled height is observable.
+                    if amount == if docked { 1.0 } else { 0.0 } {
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while handle.read_with(cx, |composer, _| composer.dock_reflow.active()).unwrap() {
+                            assert!(Instant::now() < deadline, "dock reflow did not complete");
+                            std::thread::sleep(Duration::from_millis(16));
+                            cx.update_window(handle.into(), |_, window, cx| {
+                                window.refresh();
+                                window.draw(cx).clear();
+                            }).unwrap();
+                        }
+                    }
                     handle.read_with(cx, |composer, cx| {
                     assert_eq!(composer.input, input);
                     let surface = composer.surface_bounds.get().unwrap();
@@ -10847,11 +10973,11 @@ mod tests {
                         "surface width clipped: docked={docked}, amount={amount}, outer={outer_width}, surface={surface:?}");
                     let origin = input.read(cx).last_bounds.unwrap().origin;
                     assert!((f32::from(origin.y - surface.top()) - (17.0 - 4.0 * amount)).abs() <= 1.0,
-                        "editor jumped: docked={docked}, amount={amount}, origin={origin:?}, surface={surface:?}");
+                        "editor jumped: thread_width={thread_width}, docked={docked}, amount={amount}, origin={origin:?}, surface={surface:?}, expanded={}, text={:?}, width={}, capacity={}, anchor={}, epoch={}, flip_epoch={}, current_key={:?}, selected={:?}", composer.expanded_mode, input.read(cx).text(), input.read(cx).last_width, composer.compact_capacity, composer.expanded_anchor, input.read(cx).layout_epoch, composer.flip_epoch, composer.current_key, composer.state.read(cx).selected_chat);
                     let model = composer.model_bounds.get().unwrap();
                     let inset = motion::lerp(12.0, 8.0, amount);
-                    let left = surface.left() + px(1.0 + inset + 28.0 + ACTION_UTILITY_GAP);
-                    let travel = surface.size.width - px(2.0 + inset + 28.0 + ACTION_UTILITY_GAP
+                    let left = surface.left() + px(1.0 + inset + 2.0 * (28.0 + ACTION_UTILITY_GAP));
+                    let travel = surface.size.width - px(2.0 + inset + 2.0 * (28.0 + ACTION_UTILITY_GAP)
                         + ACTION_PRIMARY_GAP + 28.0 + inset) - model.size.width;
                     let (side, _, drift) = model_handoff(amount);
                     let expected_x = left + travel * side + px(drift);
@@ -10859,12 +10985,75 @@ mod tests {
                         "model jumped: docked={docked}, amount={amount}, actual={model:?}, expected={expected_x:?}");
                     let expected = if docked { COMPACT_TOTAL_HEIGHT } else { COMPOSER_MIN_HEIGHT };
                     assert!((composer.last_rendered_height + composer.dock_clearance_correction - expected).abs() < 0.1);
-                    assert!((composer.last_rendered_height - motion::lerp(COMPOSER_MIN_HEIGHT, COMPACT_TOTAL_HEIGHT, amount)).abs() < 0.1);
+                    let expected_route_height = motion::lerp(COMPOSER_MIN_HEIGHT, COMPACT_TOTAL_HEIGHT, amount);
+                    assert!((composer.last_rendered_height - expected_route_height).abs() < 0.1,
+                        "skinny route height: thread_width={thread_width}, docked={docked}, amount={amount}, actual={}, expected={}, target={}, expanded={}, reflow={}",
+                        composer.last_rendered_height, expected_route_height,
+                        composer.last_target_height, composer.expanded_mode, composer.dock_reflow.active());
                         }).unwrap();
                     });
                 }
             }
         }
+    }
+
+    #[gpui::test]
+    fn narrow_docked_composer_preserves_the_minimum_input_width(cx: &mut gpui::TestAppContext) {
+        let (_dir, handle) = composer_focus_window(cx);
+        handle
+            .update(cx, |composer, window, cx| {
+                window.resize(size(px(436.0), px(800.0)));
+                composer.set_available_width(436.0, cx);
+                composer
+                    .state
+                    .update(cx, |state, _| state.selected_chat = Some("chat".into()));
+                composer.on_state_changed(cx);
+                composer
+                    .input
+                    .update(cx, |input, cx| input.set_text("Hi", cx));
+                composer.set_dock_frame(crate::composer_dock::DockFrame::settled(true), cx);
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear();
+            })
+            .unwrap();
+            let settled = handle
+                .read_with(cx, |composer, _| {
+                    composer.expanded_mode
+                        && !composer.dock_reflow.active()
+                        && composer.height_morph.is_none()
+                        && composer.flip_morph.is_none()
+                })
+                .unwrap();
+            if settled {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "narrow composer did not settle expanded"
+            );
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        handle
+            .read_with(cx, |composer, cx| {
+                // The voice button leaves only 187px in the compact row. Short
+                // text must expand below the existing 200px input minimum.
+                assert!(composer.compact_capacity < MIN_COMPACT_INPUT_WIDTH);
+                assert!(composer.expanded_mode);
+                let surface = composer.surface_bounds.get().unwrap();
+                let editor = composer.input.read(cx).last_bounds.unwrap();
+                assert!((f32::from(editor.top() - surface.top()) - 17.0).abs() <= 1.0);
+                let height = TEXTAREA_MIN - 16.0 + ACTIONS_ROW_HEIGHT + PILL_BORDER_V;
+                assert!((f32::from(surface.size.height) - height).abs() < 0.1);
+                let model = composer.model_bounds.get().unwrap();
+                let left = surface.left() + px(1.0 + 12.0 + 2.0 * (28.0 + ACTION_UTILITY_GAP));
+                assert!((f32::from(model.left() - left)).abs() <= 1.0);
+            })
+            .unwrap();
     }
 
     #[test]
@@ -11014,7 +11203,9 @@ mod tests {
                         (f32::from(composer.model_bounds.get().unwrap().left() - model_before))
                             .abs()
                             <= 1.0,
-                        "model selector jumped on the compact/expanded commit"
+                        "model selector jumped on the compact/expanded commit: before={model_before:?}, after={:?}, surface={:?}, handoff={}, height={}",
+                        composer.model_bounds.get().unwrap(), composer.surface_bounds.get().unwrap(),
+                        composer.model_handoff_position, composer.last_rendered_height
                     );
                 })
                 .unwrap();
@@ -11103,10 +11294,11 @@ mod tests {
             .read_with(cx, |composer, _| {
                 let surface = composer.surface_bounds.get().unwrap();
                 let model = composer.model_bounds.get().unwrap();
-                let left = surface.left() + px(1.0 + 12.0 + 28.0 + ACTION_UTILITY_GAP);
+                let left = surface.left() + px(1.0 + 12.0 + 2.0 * (28.0 + ACTION_UTILITY_GAP));
                 assert!(
                     (f32::from(model.left() - left)).abs() <= 1.0,
-                    "expanded controls must finish on the left"
+                    "expanded controls must finish on the left: model={model:?}, surface={surface:?}, expected={left:?}, handoff={}, reflow={}, flip={:?}",
+                    composer.model_handoff_position, composer.dock_reflow.active(), composer.flip_morph
                 );
             })
             .unwrap();
@@ -13560,7 +13752,7 @@ mod tests {
                 })).unwrap()];
                 });
                 assert!(!composer.reference_delivery_supported(cx));
-                composer.send(draft.clone(), false, cx);
+                composer.send(draft.clone(), None, cx);
                 assert!(
                     composer
                         .failure

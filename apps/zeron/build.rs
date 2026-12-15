@@ -7,7 +7,7 @@ fn main() {
         // declarations from this Mach-O section, so source builds can request
         // microphone access without requiring a separate packaging step.
         println!(
-            "cargo:rustc-link-arg-bin=zeron=-Wl,-sectcreate,__TEXT,__info_plist,{}",
+            "cargo:rustc-link-arg-bin=company-os-desktop=-Wl,-sectcreate,__TEXT,__info_plist,{}",
             plist.display()
         );
     }

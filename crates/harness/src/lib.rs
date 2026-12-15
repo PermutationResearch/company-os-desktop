@@ -387,6 +387,8 @@ pub mod codex;
 pub mod company_auth;
 pub mod compatible;
 pub mod cursor;
+#[cfg(unix)]
+mod desktop_evidence;
 pub(crate) mod executable;
 pub(crate) mod governed_catalog;
 pub mod install;
@@ -397,6 +399,8 @@ pub(crate) mod omp_catalog;
 pub mod opencode;
 pub mod pi;
 pub mod process;
+mod run_grant_file;
+mod run_renewal;
 pub mod runtime_policy;
 mod scratch;
 pub mod shell_env;

@@ -90,6 +90,10 @@ mod tests {
 
     fn fixture() -> GovernedRuntime {
         GovernedRuntime {
+            device_issued_task_binding: false,
+            grant_file: None,
+            renewal: None,
+            renewal_retry_at: None,
             binding: CompanyOsBinding {
                 api_base: "http://127.0.0.1:4567".into(),
                 company_id: "00000000-0000-4000-8000-000000000001".into(),

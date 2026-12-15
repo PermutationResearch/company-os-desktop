@@ -69,6 +69,7 @@ impl Harness for SmokeHarness {
             description: None,
             reasoning_levels: vec![],
             options: vec![],
+            readiness: Default::default(),
         }])
     }
     async fn run(
@@ -95,6 +96,7 @@ impl Harness for SmokeHarness {
                     result: None,
                     error: None,
                     session_id: Some(session_id),
+                    error_class: None,
                 },
             ],
         };

@@ -265,6 +265,8 @@ mod gate_tests {
             started_at: None,
             updated_at,
             running_subagents: running,
+            context_used_tokens: None,
+            context_window_tokens: None,
         }
     }
 
@@ -831,6 +833,7 @@ mod tool_view_tests {
             last_completed_turn: None,
             context_used_tokens: used,
             context_window_tokens: window,
+            running_subagents: 0,
         }
     }
 

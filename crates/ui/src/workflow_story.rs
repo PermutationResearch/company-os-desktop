@@ -30,6 +30,7 @@ use surfaces::render_surfaces;
 pub struct WorkflowStoryPage {
     state: Entity<AppState>,
     dashboard: Option<CompanyWorkflowDashboardProjection>,
+    workspace_tasks: Option<(String, Vec<(String, String)>)>,
     surfaces: Vec<Value>,
     interactive_surfaces: std::collections::HashMap<String, Entity<crate::openui_host::OpenUIHost>>,
     surface_task: Option<Task<()>>,
@@ -48,6 +49,7 @@ pub struct WorkflowStoryPage {
     loading: bool,
     load_task: Option<Task<()>>,
     stream_task: Option<Task<()>>,
+    pending_engine: Option<gpui::Subscription>,
     playback_task: Option<Task<()>>,
     decision_task: Option<Task<()>>,
     task_detail: Option<Entity<TaskDetailPage>>,
@@ -65,7 +67,15 @@ enum InspectorTab {
 
 impl WorkflowStoryPage {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        Self::with_selected_run(state, None, cx)
+        Self::with_selected_run(state, None, None, cx)
+    }
+
+    pub(crate) fn with_dashboard(
+        state: Entity<AppState>,
+        dashboard: CompanyWorkflowDashboardProjection,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_selected_run(state, None, Some(dashboard), cx)
     }
 
     pub(crate) fn new_for_run(
@@ -73,17 +83,19 @@ impl WorkflowStoryPage {
         run_id: String,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_selected_run(state, Some(run_id), cx)
+        Self::with_selected_run(state, Some(run_id), None, cx)
     }
 
     fn with_selected_run(
         state: Entity<AppState>,
         selected_run_id: Option<String>,
+        seed: Option<CompanyWorkflowDashboardProjection>,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut page = Self {
             state,
             dashboard: None,
+            workspace_tasks: None,
             surfaces: Vec::new(),
             interactive_surfaces: Default::default(),
             surface_task: None,
@@ -102,15 +114,104 @@ impl WorkflowStoryPage {
             loading: false,
             load_task: None,
             stream_task: None,
+            pending_engine: None,
             playback_task: None,
             decision_task: None,
             task_detail: None,
             task_detail_event: None,
             task_detail_split: false,
         };
-        page.load(cx);
+        if let Some(dashboard) = seed {
+            page.apply_dashboard(dashboard);
+        }
+        // The watch sends its own first snapshot. Do not race it with a
+        // second request that could replace a live result with an error.
+        page.loading = page.dashboard.as_ref().is_none_or(|d| d.stale);
         page.start_stream(cx);
         page
+    }
+
+    pub(crate) fn set_workspace_tasks(
+        &mut self,
+        company_id: String,
+        tasks: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = Some((company_id, tasks));
+        if self.workspace_tasks != next {
+            self.workspace_tasks = next;
+            cx.notify();
+        }
+    }
+
+    fn task_links(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dashboard = self.dashboard.as_ref()?;
+        let (company_id, tasks) = self.workspace_tasks.as_ref()?;
+        if company_id != &dashboard.company_id || dashboard.stale {
+            return None;
+        }
+        let mut seen = dashboard
+            .runs
+            .iter()
+            .filter_map(|run| run.task_id.as_deref())
+            .collect::<std::collections::HashSet<_>>();
+        let mut links = Vec::new();
+        for (id, title) in tasks {
+            if id.trim().is_empty() || title.trim().is_empty() || !seen.insert(id.as_str()) {
+                continue;
+            }
+            let id = id.clone();
+            let key_id = id.clone();
+            let selector = format!("workflow-task-{}", links.len());
+            links.push(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Open task {title}"))
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .px(px(10.))
+                    .py(px(10.))
+                    .rounded(px(6.))
+                    .text_size(px(13.))
+                    .text_color(theme.text)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .hover(|s| s.bg(theme.accent.opacity(0.09)))
+                    .focus_visible(|s| s.border_1().border_color(theme.accent))
+                    .on_click(cx.listener(move |page, _, _, cx| page.open_task(id.clone(), cx)))
+                    .on_key_down(cx.listener(move |page, e: &gpui::KeyDownEvent, _, cx| {
+                        if matches!(e.keystroke.key.as_str(), "enter" | "space" | " ") {
+                            cx.stop_propagation();
+                            page.open_task(key_id.clone(), cx);
+                        }
+                    }))
+                    .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+                    .child(div().flex_none().text_color(theme.text_muted).child("→")),
+            );
+            if links.len() == 3 {
+                break;
+            }
+        }
+        (!links.is_empty()).then(|| {
+            div()
+                .mt(px(14.))
+                .rounded(px(10.))
+                .bg(theme.surface)
+                .p(px(5.))
+                .child(
+                    div()
+                        .p(px(10.))
+                        .text_size(px(12.))
+                        .text_color(theme.text_muted)
+                        .child("Workspace tasks"),
+                )
+                .children(links)
+                .into_any_element()
+        })
     }
 
     fn open_task(&mut self, task_id: String, cx: &mut Context<Self>) {
@@ -221,6 +322,13 @@ impl WorkflowStoryPage {
 
     fn start_stream(&mut self, cx: &mut Context<Self>) {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.mark_reconnecting();
+            self.pending_engine = Some(cx.observe(&self.state, |page, state, cx| {
+                if state.read(cx).engine().is_some() {
+                    page.pending_engine = None;
+                    page.start_stream(cx);
+                }
+            }));
             return;
         };
         let selected_run_id = self.selected_run_id.clone();
@@ -229,7 +337,7 @@ impl WorkflowStoryPage {
             loop {
                 let mut rx = match engine
                     .client()
-                    .subscribe(
+                    .subscribe_checked(
                         methods::WATCH_COMPANY_WORKFLOWS,
                         serde_json::json!({"selectedRunId": selected_run_id}),
                     )
@@ -239,12 +347,7 @@ impl WorkflowStoryPage {
                     Err(_error) => {
                         if this
                             .update(cx, |page, cx| {
-                                if let Some(dashboard) = page.dashboard.as_mut() {
-                                    dashboard.stale = true;
-                                }
-                                page.status = Some(
-                                    workflow_reconnecting_message(page.dashboard.is_some()).into(),
-                                );
+                                page.mark_reconnecting();
                                 cx.notify();
                             })
                             .is_err()
@@ -264,7 +367,15 @@ impl WorkflowStoryPage {
                     if this
                         .update(cx, |page, cx| {
                             let previous_selection = page.selected_run_id.clone();
+                            let fresh = !dashboard.stale;
                             page.apply_dashboard(dashboard);
+                            if fresh {
+                                page.loading = false;
+                                page.load_task = None;
+                                if page.surface_task.is_none() {
+                                    page.load_surfaces(cx);
+                                }
+                            }
                             if previous_selection != page.selected_run_id {
                                 page.start_stream(cx);
                             }
@@ -277,11 +388,7 @@ impl WorkflowStoryPage {
                 }
                 if this
                     .update(cx, |page, cx| {
-                        if let Some(dashboard) = page.dashboard.as_mut() {
-                            dashboard.stale = true;
-                        }
-                        page.status =
-                            Some("Live updates paused. Reconnecting to Company OS…".into());
+                        page.mark_reconnecting();
                         cx.notify();
                     })
                     .is_err()
@@ -293,7 +400,22 @@ impl WorkflowStoryPage {
         }));
     }
 
+    fn mark_reconnecting(&mut self) {
+        self.loading = false;
+        if let Some(dashboard) = self.dashboard.as_mut() {
+            dashboard.stale = true;
+            self.status = Some(workflow_reconnecting_message(true).into());
+        }
+        self.armed_decision = None;
+    }
+
     fn apply_dashboard(&mut self, dashboard: CompanyWorkflowDashboardProjection) {
+        // The first failed poll produces a stale, empty placeholder. It does
+        // not mean the company has no runs, and cannot replace a warm list.
+        if dashboard.stale && dashboard.runs.is_empty() && dashboard.selected_story.is_none() {
+            self.mark_reconnecting();
+            return;
+        }
         // A previous subscription may finish after the operator selects another run.
         // Keep the details and approval controls bound to the requested run.
         if let (Some(selected), Some(story)) = (
@@ -349,13 +471,7 @@ impl WorkflowStoryPage {
 
     fn load(&mut self, cx: &mut Context<Self>) {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
-            self.loading = false;
-            if let Some(dashboard) = self.dashboard.as_mut() {
-                dashboard.stale = true;
-            }
-            self.error = Some(
-                "Company OS is not connected. Restore the connection, then choose Refresh.".into(),
-            );
+            self.start_stream(cx);
             cx.notify();
             return;
         };
@@ -459,8 +575,11 @@ impl WorkflowStoryPage {
         self.include_future_evidence = false;
         self.inspector_tab = InspectorTab::Overview;
         self.run_checks_open = false;
-        self.load(cx);
+        self.load_task = None;
+        self.loading = true;
+        self.error = None;
         self.start_stream(cx);
+        cx.notify();
     }
 
     fn step_replay(&mut self, direction: i64, cx: &mut Context<Self>) {
@@ -606,7 +725,8 @@ impl WorkflowStoryPage {
             return;
         }
         let Some(engine) = self.state.read(cx).engine().cloned() else {
-            self.error = Some("Company OS engine is not connected".into());
+            self.mark_reconnecting();
+            self.error = Some("Decision not sent. Wait for live updates and try again.".into());
             cx.notify();
             return;
         };
@@ -734,7 +854,83 @@ impl Render for WorkflowStoryPage {
         let width = f32::from(window.viewport_size().width);
         let wide = width >= 1500.0;
         let compact = width < 1020.0;
-        let dashboard = self.dashboard.clone();
+        let dashboard = self.dashboard.as_ref();
+        let tasks = self.task_links(&theme, cx);
+        if dashboard.is_none_or(|d| d.runs.is_empty() && d.selected_story.is_none()) {
+            let pending = dashboard.is_none_or(|d| d.stale);
+            let (heading, description) = if self.error.is_some() {
+                (
+                    "Couldn’t refresh activity",
+                    "We’ll keep checking. You can try again now.",
+                )
+            } else if pending && !self.loading && self.pending_engine.is_none() {
+                (
+                    "Activity is taking longer to load",
+                    "We’ll keep checking. You can also refresh now.",
+                )
+            } else if pending {
+                (
+                    "Checking recent activity…",
+                    "Runs and approvals will appear here automatically.",
+                )
+            } else if tasks.is_some() {
+                (
+                    "Choose a task to review",
+                    "Once an agent starts work, you can follow its progress here.",
+                )
+            } else {
+                (
+                    "No runs yet",
+                    "Start a task in Chat to follow its progress and review approvals here.",
+                )
+            };
+            return div()
+                .id("company-os-workflows")
+                .size_full()
+                .overflow_y_scroll()
+                .bg(paper)
+                .pt(px(Theme::TITLEBAR_HEIGHT + 32.))
+                .px(px(if compact { 18. } else { 36. }))
+                .child(
+                    div()
+                        .max_w(px(820.))
+                        .mx_auto()
+                        .child(div().text_size(px(26.)).text_color(ink).child("Workflows"))
+                        .child(
+                            div()
+                                .mt(px(24.))
+                                .text_size(px(16.))
+                                .text_color(ink)
+                                .debug_selector(move || {
+                                    if pending {
+                                        "workflow-pending"
+                                    } else {
+                                        "workflow-empty"
+                                    }
+                                    .into()
+                                })
+                                .child(heading),
+                        )
+                        .child(
+                            div()
+                                .mt(px(6.))
+                                .text_size(px(13.))
+                                .text_color(muted)
+                                .child(description),
+                        )
+                        .when_some(tasks, |el, tasks| el.child(div().mt(px(16.)).child(tasks)))
+                        .when(self.error.is_some() || !self.loading, |el| {
+                            el.child(div().mt(px(18.)).flex().child(replay_button(
+                                "workflow-refresh",
+                                "Refresh",
+                                cx.listener(|page, _, _, cx| page.load(cx)),
+                                wash,
+                                ink,
+                            )))
+                        }),
+                )
+                .into_any_element();
+        }
         let ids: Vec<String> = self
             .surfaces
             .iter()
@@ -762,7 +958,7 @@ impl Render for WorkflowStoryPage {
             }
         }
         let surfaces = self.surfaces.clone();
-        let story = self.story().cloned();
+        let story = self.story();
         let replay_seq = self.replay_event_seq;
         let has_events = story.as_ref().is_some_and(|story| !story.events.is_empty());
         let stale = dashboard.as_ref().is_some_and(|dashboard| dashboard.stale);
@@ -776,10 +972,25 @@ impl Render for WorkflowStoryPage {
                     .iter()
                     .map(|run| {
                         let run_id = run.run_id.clone();
+                        let key_id = run_id.clone();
                         let selected = self.selected_run_id.as_deref() == Some(run.run_id.as_str());
                         let tone = status_tone(&run.status, green, amber, red, blue, faint);
                         div()
                             .id(SharedString::from(format!("workflow-run-{}", run.run_id)))
+                            .role(gpui::Role::Button)
+                            .aria_label(format!(
+                                "{} · {}",
+                                run_title(run),
+                                readable_label(&run.status)
+                            ))
+                            .tab_index(0)
+                            .focus_visible(|style| style.border_1().border_color(blue))
+                            .on_key_down(cx.listener(move |this, e: &gpui::KeyDownEvent, _, cx| {
+                                if matches!(e.keystroke.key.as_str(), "enter" | "space" | " ") {
+                                    cx.stop_propagation();
+                                    this.select_run(key_id.clone(), cx);
+                                }
+                            }))
                             .px(px(14.0))
                             .py(px(13.0))
                             .border_b_1()
@@ -847,6 +1058,11 @@ impl Render for WorkflowStoryPage {
             })
             .unwrap_or_default();
 
+        let selected_run = dashboard.and_then(|d| {
+            d.runs
+                .iter()
+                .find(|run| Some(run.run_id.as_str()) == self.selected_run_id.as_deref())
+        });
         let graph = story.as_ref().map(|story| render_graph(
             story, self.selected_frame_id.as_deref(), replay_seq,
             surface, wash, ink, muted, faint, border, blue, green, amber, red, cx,
@@ -884,10 +1100,6 @@ impl Render for WorkflowStoryPage {
         } else {
             "Run history".into()
         };
-        let header_title = story
-            .as_ref()
-            .map(|story| run_title(&story.run))
-            .unwrap_or_else(|| "Your company’s workflow activity".into());
         let has_step_map = story
             .as_ref()
             .is_none_or(|story| !story.nodes.is_empty() || !story.branches.is_empty());
@@ -908,31 +1120,59 @@ impl Render for WorkflowStoryPage {
             } else { run_rows });
 
         // At normal desktop widths the details sit below the workflow, keeping both readable.
-        let workspace = div()
-            .flex_1()
-            .when(compact, |el| el.flex_none().w_full())
-            .min_w_0()
-            .flex()
-            .gap(px(14.0))
-            .when(!wide, |el| el.flex_col())
-            .child(
-                div()
-                    .min_w_0()
-                    .when(wide || has_step_map, |el| {
-                        el.h(px(if wide { 640.0 } else { 380.0 }))
-                    })
-                    .when(wide, |el| el.flex_1())
-                    .when(!wide, |el| el.w_full().flex_none())
-                    .child(graph),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .h(px(if wide { 640.0 } else { 480.0 }))
-                    .when(wide, |el| el.w(px(340.0)).flex_none())
-                    .when(!wide, |el| el.w_full().flex_none())
-                    .child(inspector),
-            );
+        let workspace = if story.is_none()
+            && let Some(run) = selected_run
+        {
+            div()
+                .flex_1()
+                .min_w_0()
+                .when(compact, |el| el.flex_none().w_full())
+                .p(px(18.))
+                .child(div().text_size(px(18.)).line_height(px(24.)).text_color(ink)
+                    .child(run_title(run)))
+                .child(label_value("Status", &readable_label(&run.status), ink, muted))
+                .child(label_value("Agent", &display_provider(run), ink, muted))
+                .child(label_value("Started", &display_time(&run.started_at), ink, muted))
+                .when_some(run.finished_at.as_deref(), |el, time| {
+                    el.child(label_value("Finished", &display_time(time), ink, muted))
+                })
+                .when_some(run.task_id.clone(), |el, id| {
+                    el.child(div().mt(px(18.)).flex().child(replay_button(
+                        "workflow-summary-task", "Open task",
+                        cx.listener(move |this, _, _, cx| this.open_task(id.clone(), cx)), wash, ink,
+                    )))
+                })
+                .child(div().mt(px(18.)).text_size(px(13.)).line_height(px(19.)).text_color(muted)
+                    .child(if self.loading { "Checking run details…" } else {
+                        "Only the run summary is available. Replay and approvals need the full record."
+                    }))
+        } else {
+            div()
+                .flex_1()
+                .when(compact, |el| el.flex_none().w_full())
+                .min_w_0()
+                .flex()
+                .gap(px(14.0))
+                .when(!wide, |el| el.flex_col())
+                .child(
+                    div()
+                        .min_w_0()
+                        .when(wide || has_step_map, |el| {
+                            el.h(px(if wide { 640.0 } else { 380.0 }))
+                        })
+                        .when(wide, |el| el.flex_1())
+                        .when(!wide, |el| el.w_full().flex_none())
+                        .child(graph),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .h(px(if wide { 640.0 } else { 480.0 }))
+                        .when(wide, |el| el.w(px(340.0)).flex_none())
+                        .when(!wide, |el| el.w_full().flex_none())
+                        .child(inspector),
+                )
+        };
 
         let workflow_content = div().id("company-os-workflows").size_full().overflow_y_scroll().bg(paper)
             .pt(px(Theme::TITLEBAR_HEIGHT + 18.0)).pb(px(28.0))
@@ -946,11 +1186,10 @@ impl Render for WorkflowStoryPage {
                     .child(replay_button("workflow-refresh",
                         if self.loading { "Refreshing…" } else { "Refresh" },
                         cx.listener(|this, _, _, cx| this.load(cx)), wash, ink)))
-                .child(div().mt(px(5.0)).text_size(px(13.0)).line_height(px(19.0)).text_color(muted)
-                    .child("Follow company work, review the available records, and handle approvals. Refresh reloads the records; it does not retry or restart work."))
-                .child(div().mt(px(18.0)).text_size(px(20.0)).line_height(px(26.0))
+                .children(tasks)
+                .when_some(story.as_ref(), |el, story| el.child(div().mt(px(18.0)).text_size(px(20.0)).line_height(px(26.0))
                     .font_weight(gpui::FontWeight::MEDIUM).text_color(ink)
-                    .child(SharedString::from(header_title)))
+                    .child(SharedString::from(run_title(&story.run)))))
                 .when_some(story.as_ref(), |el, story| el.child(
                     div().mt(px(5.0)).text_size(px(12.0)).text_color(muted)
                         .child(SharedString::from(format!("{} · {} · {}",
@@ -964,10 +1203,10 @@ impl Render for WorkflowStoryPage {
                     el.child(render_surfaces(&surfaces, &self.interactive_surfaces, surface, wash, ink, muted, border, cx))
                 })
                 .child(div().mt(px(14.0)).flex().flex_wrap().items_center().gap(px(8.0))
-                    .child(div().px(px(10.0)).py(px(7.0)).rounded(px(7.0))
+                    .when(story.is_some() || stale, |el| el.child(div().px(px(10.0)).py(px(7.0)).rounded(px(7.0))
                         .bg(if stale || replay_seq.is_some() { amber.opacity(0.09) } else { blue.opacity(0.08) })
                         .text_size(px(12.0)).text_color(if stale || replay_seq.is_some() { amber } else { blue })
-                        .child(SharedString::from(mode_label)))
+                        .child(SharedString::from(mode_label))))
                     .when(has_events, |el| el
                         .child(replay_button("workflow-replay-home", "Start of replay",
                             cx.listener(|this, _, _, cx| this.replay_home(cx)), wash, ink))
@@ -2297,6 +2536,63 @@ fn status_tone(
         }
         "running" | "active" | "in_progress" => blue,
         _ => faint,
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn first_open_does_not_report_empty_history_before_attachment(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let state = cx.new(|_| AppState::new());
+            WorkflowStoryPage::new(state, cx)
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("workflow-pending").is_some());
+        assert!(cx.debug_bounds("workflow-empty").is_none());
+    }
+
+    #[gpui::test]
+    fn only_distinct_tasks_from_the_current_company_appear(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let (out, _requests) = tokio::sync::mpsc::channel(16);
+        let (_replies, inbound) = tokio::sync::mpsc::channel(16);
+        let engine =
+            crate::state::EngineHandle::from_test_client(zeron_rpc::RpcClient::new(out, inbound));
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let (page, cx) = cx.add_window_view(|_, cx| {
+            let state = cx.new(|_| {
+                let mut state = AppState::new();
+                state.set_test_engine(engine);
+                state
+            });
+            let dashboard = serde_json::from_value(serde_json::json!({
+                "schema": company_os_viewport::COMPANY_WORKFLOW_DASHBOARD_SCHEMA,
+                "companyId": "bakery"
+            }))
+            .unwrap();
+            WorkflowStoryPage::with_dashboard(state, dashboard, cx)
+        });
+        let tasks = vec![("bread".to_string(), "Prepare tomorrow’s orders".to_string()); 2];
+        page.update(cx, |page, cx| {
+            page.set_workspace_tasks("clinic".into(), tasks.clone(), cx)
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("workflow-empty").is_some());
+        assert!(cx.debug_bounds("workflow-task-0").is_none());
+        page.update(cx, |page, cx| {
+            page.set_workspace_tasks("bakery".into(), tasks, cx)
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("workflow-task-0").is_some());
+        assert!(cx.debug_bounds("workflow-task-1").is_none());
     }
 }
 

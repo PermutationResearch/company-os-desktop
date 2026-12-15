@@ -231,6 +231,7 @@ mod tests {
         let rpc = super::super::CompanySurfacesRpc {
             client: Err("No company connected".into()),
             reload_binding: false,
+            live_models: Default::default(),
             connector_sign_in: Default::default(),
             agent_builder: Default::default(),
         };

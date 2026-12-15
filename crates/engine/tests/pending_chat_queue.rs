@@ -30,6 +30,7 @@ fn run(prompt: &str, message_id: &str) -> SessionCommandPayload {
             attachments: Vec::new(),
             resume: None,
             worktree: None,
+            execution_ceiling: None,
             mcp: None,
         },
         message_id: message_id.into(),
@@ -54,6 +55,7 @@ async fn pending_chat_queue_is_issuer_scoped_cancelable_and_durable() {
         .queue_command(&SessionCommandEntry {
             id: "foreign-command".into(),
             payload: run("foreign prompt", "message-foreign"),
+            outside_agent: None,
             issued_by: "desktop-b".into(),
             issued_at: chrono::Utc::now().timestamp_millis(),
             based_on: None,

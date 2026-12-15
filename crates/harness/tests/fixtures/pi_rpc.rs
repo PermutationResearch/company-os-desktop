@@ -68,25 +68,41 @@ fn main() {
     let abort = Arc::new(AtomicBool::new(false));
     let steering_all = Arc::new(AtomicBool::new(false));
     let mut dialog = None;
-    let mut model = "mock".to_string();
+    let mut model = std::fs::read_to_string("pi-startup-model").unwrap_or_else(|_| "mock".into());
+    let mut provider = "mock".to_string();
     let mut thinking = "medium".to_string();
     for line in std::io::stdin().lock().lines() {
         let v: Value = serde_json::from_str(&line.unwrap()).unwrap();
         match v["type"].as_str().unwrap_or("") {
             "get_state" => response(
                 &v,
-                json!({"sessionId":session,"sessionFile":file,"isStreaming":active.load(Ordering::SeqCst),"isCompacting":false,"model":{"id":model,"provider":"mock","contextWindow":128000},"thinkingLevel":thinking}),
+                json!({"sessionId":session,"sessionFile":file,"isStreaming":active.load(Ordering::SeqCst),"isCompacting":false,"model":{"id":model,"provider":provider,"contextWindow":128000},"thinkingLevel":thinking}),
             ),
             "get_available_models" => response(
                 &v,
-                json!({"models":[{"id":"mock","provider":"mock","name":"Mock","reasoning":true,"contextWindow":128000},{"id":"mock-2","provider":"mock","name":"Mock 2","reasoning":true,"contextWindow":128000}]}),
+                json!({"models":[{"id":"mock","provider":"mock","name":"Mock","reasoning":true,"contextWindow":128000},{"id":"mock-2","provider":"mock","name":"Mock 2","reasoning":true,"contextWindow":128000},{"id":"stealth/ox-alpha","provider":"openrouter","name":"Slash model ID","reasoning":true,"contextWindow":128000}]}),
             ),
             "get_available_thinking_levels" => {
                 response(&v, json!({"levels":["off","low","medium","high"]}))
             }
             "set_model" => {
-                model = v["modelId"].as_str().unwrap().into();
-                response(&v, json!({"id":model}));
+                let mode = std::fs::read_to_string("pi-model-switch-mode").unwrap_or_default();
+                if mode == "reject" {
+                    emit(
+                        json!({"type":"response","id":v["id"],"command":"set_model","success":false,"error":"requested model rejected"}),
+                    );
+                    continue;
+                }
+                if mode != "ignore" {
+                    model = v["modelId"].as_str().unwrap().into();
+                    provider = if mode == "wrong-provider" {
+                        "different-provider".into()
+                    } else {
+                        v["provider"].as_str().unwrap().into()
+                    };
+                }
+                // A successful ACK alone does not prove the model changed.
+                response(&v, json!({"id":v["modelId"],"provider":v["provider"]}));
             }
             "set_thinking_level" => {
                 thinking = v["level"].as_str().unwrap().into();
@@ -104,6 +120,13 @@ fn main() {
             ),
             "prompt" => {
                 let mut text = v["message"].as_str().unwrap_or("").to_owned();
+                let mut prompts = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("pi-prompts")
+                    .unwrap();
+                writeln!(prompts, "{text}").unwrap();
+                prompts.flush().unwrap();
                 if text == "env" {
                     text = format!("env:{}", std::env::var_os("CLAUDECODE").is_some());
                 }
@@ -209,6 +232,10 @@ fn main() {
                             message("", "aborted");
                         } else if text == "error" {
                             message("", "error");
+                        } else if text == "billing" {
+                            emit(
+                                json!({"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"HTTP 402 Payment Required: mock provider credit balance exhausted"}}),
+                            );
                         } else {
                             emit(json!({"type":"message_start","message":{"role":"assistant"}}));
                             emit(

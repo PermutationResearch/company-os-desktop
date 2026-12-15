@@ -67,7 +67,12 @@ pub fn bars(id: &ElementId, spec: &BarSpec, theme: &Theme) -> AnyElement {
                 raw
             };
             let color = series_color(s_ix, &s.name, theme);
-            let text = format_value(shown, format);
+            let text = if spec.percent {
+                format_value(shown, format)
+            } else {
+                s.label(c, format)
+                    .unwrap_or_else(|| format_value(shown, format))
+            };
             Some(
                 div()
                     .id(("segment", c * 64 + s_ix))
@@ -135,46 +140,46 @@ fn ranked(id: &ElementId, spec: &BarSpec, theme: &Theme) -> AnyElement {
         .flex()
         .flex_col()
         .gap(px(6.0))
-        .children(
-            spec.categories
-                .iter()
-                .zip(&series.values)
-                .map(|(category, value)| {
-                    let value = value.unwrap_or(0.0);
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.0))
-                        .text_size(px(11.5))
-                        .child(
+        .children(spec.categories.iter().zip(&series.values).enumerate().map(
+            |(ix, (category, value))| {
+                let text = series
+                    .label(ix, spec.value_format)
+                    .unwrap_or_else(|| "–".into());
+                let value = value.unwrap_or(0.0);
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .text_size(px(11.5))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(theme.font_mono.clone())
+                            .text_color(theme.text_muted)
+                            .child(SharedString::from(category.clone())),
+                    )
+                    .child(
+                        div().w(relative(0.35)).flex_none().h(px(6.0)).child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(theme.font_mono.clone())
-                                .text_color(theme.text_muted)
-                                .child(SharedString::from(category.clone())),
-                        )
-                        .child(
-                            div().w(relative(0.35)).flex_none().h(px(6.0)).child(
-                                div()
-                                    .h_full()
-                                    .rounded(px(3.0))
-                                    .w(relative((value.max(0.0) / top) as f32))
-                                    .bg(color),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .w(px(56.0))
-                                .flex_none()
-                                .text_right()
-                                .font_family(theme.font_mono.clone())
-                                .text_color(theme.text)
-                                .child(SharedString::from(format_value(value, spec.value_format))),
-                        )
-                }),
-        )
+                                .h_full()
+                                .rounded(px(3.0))
+                                .w(relative((value.max(0.0) / top) as f32))
+                                .bg(color),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .w(px(72.0))
+                            .flex_none()
+                            .text_right()
+                            .font_family(theme.font_mono.clone())
+                            .text_color(theme.text)
+                            .child(SharedString::from(text)),
+                    )
+            },
+        ))
         .into_any_element()
 }
 
@@ -186,10 +191,16 @@ pub fn heatmap(id: &ElementId, spec: &HeatmapSpec, theme: &Theme) -> AnyElement 
     let high = theme.accent.to_rgb();
     let shade = |t: f32| lerp(low, high, t);
     let label_cols = label_indices(spec.columns.len(), 12);
+    // Short row labels (weekdays) stay tight; names get room.
+    let row_width = if spec.rows.iter().any(|row| row.chars().count() > 4) {
+        96.0
+    } else {
+        40.0
+    };
     let header = div()
         .flex()
         .gap(px(2.0))
-        .child(div().w(px(40.0)).flex_none())
+        .child(div().w(px(row_width)).flex_none())
         .children(spec.columns.iter().enumerate().map(|(ix, column)| {
             div()
                 .flex_1()
@@ -212,8 +223,9 @@ pub fn heatmap(id: &ElementId, spec: &HeatmapSpec, theme: &Theme) -> AnyElement 
                 .gap(px(2.0))
                 .child(
                     div()
-                        .w(px(40.0))
+                        .w(px(row_width))
                         .flex_none()
+                        .truncate()
                         .text_size(px(11.0))
                         .text_color(theme.text_muted)
                         .child(SharedString::from(row.clone())),
@@ -235,7 +247,7 @@ pub fn heatmap(id: &ElementId, spec: &HeatmapSpec, theme: &Theme) -> AnyElement 
         .flex()
         .items_center()
         .gap(px(6.0))
-        .pl(px(42.0))
+        .pl(px(row_width + 2.0))
         .text_size(px(10.5))
         .text_color(theme.text_faint)
         .child(SharedString::from(

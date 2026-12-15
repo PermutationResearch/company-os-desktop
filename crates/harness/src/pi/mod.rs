@@ -488,7 +488,13 @@ impl Runner {
             result: None,
             error: self.norm.error.clone(),
             session_id: (!self.session.is_empty()).then(|| self.session.clone()),
-            error_class: None,
+            error_class: self.norm.error.as_ref().map(|message| {
+                HarnessError::Provider {
+                    code: None,
+                    message: message.clone(),
+                }
+                .provider_error_class()
+            }),
         })
         .await
     }
@@ -591,6 +597,21 @@ impl Runner {
                     backlog,
                 )
                 .await?;
+            let state = self
+                .process
+                .query(json!({"type":"get_state"}), backlog)
+                .await?;
+            if state["model"]["provider"] != found["provider"]
+                || state["model"]["id"] != found["id"]
+            {
+                return Err(HarnessError::Protocol(format!(
+                    "Pi requested model {}/{} but observed {}/{} after set_model",
+                    string(found, "provider"),
+                    string(found, "id"),
+                    string(&state["model"], "provider"),
+                    string(&state["model"], "id"),
+                )));
+            }
         }
         if thinking_selected(request) {
             let supported = self
@@ -696,6 +717,11 @@ impl Runner {
                             }))
                 }) {
                     if let Some(steer) = self.queued.pop_front() {
+                        if !self.active {
+                            self.norm.reset();
+                            // Configuration failure must settle this accepted turn too.
+                            self.active = true;
+                        }
                         // A changed model or thinking level applies on the
                         // live process before the message it was sent with.
                         if let Some(next) = &steer.config {
@@ -707,9 +733,6 @@ impl Runner {
                             for frame in backlog {
                                 self.frame(frame).await?;
                             }
-                        }
-                        if !self.active {
-                            self.norm.reset();
                         }
                         self.epoch += 1;
                         self.active = true;

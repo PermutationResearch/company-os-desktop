@@ -773,6 +773,7 @@ mod tests {
         assert_eq!(models[0].id, "local-model");
 
         let controls = RunControls {
+            realtime: None,
             execution_lease: None,
             request_input: Box::new(|_| {
                 let (_answer_tx, answer_rx) = tokio::sync::oneshot::channel();
@@ -780,6 +781,7 @@ mod tests {
             }),
             steering: mpsc::channel(1).1,
             interrupt: tokio_util::sync::CancellationToken::new(),
+            turn: Default::default(),
         };
         let request = RunRequest {
             prompt: "say hello".into(),
@@ -793,6 +795,7 @@ mod tests {
             resume: None,
             attachments: Vec::new(),
             worktree: None,
+            execution_ceiling: None,
             mcp: None,
         };
         let mut stream = harness.run(request, controls).await.unwrap();

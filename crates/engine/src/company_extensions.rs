@@ -571,6 +571,7 @@ impl std::fmt::Display for CompanyExtensionsError {
 /// Narrow RPC module for the extension catalog and governed lifecycle command.
 /// It owns the only adapter that sees Company OS credentials and returns only
 /// the safe viewport projection.
+#[derive(Clone)]
 pub struct CompanyExtensionsRpc {
     client: Result<CompanyExtensionsClient, String>,
 }

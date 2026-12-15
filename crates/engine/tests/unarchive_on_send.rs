@@ -101,6 +101,7 @@ fn complete_assistant_count(core: &EngineCore) -> usize {
 fn run_payload(message_id: &str) -> SessionCommandPayload {
     SessionCommandPayload::Run {
         request: RunRequest {
+            execution_ceiling: None,
             mcp: None,
             prompt: "back from the archive".into(),
             harness: None,

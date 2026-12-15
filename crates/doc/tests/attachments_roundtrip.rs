@@ -7,6 +7,7 @@ use zeron_doc::{SessionCommandEntry, SessionCommandPayload, SessionCommandStatus
 fn run_request_attachments_survive_command_round_trip() {
     let doc = SessionDoc::init("chat-1").unwrap();
     let request = zeron_proto::RunRequest {
+        execution_ceiling: None,
         mcp: None,
         prompt: "p".into(),
         harness: None,
@@ -26,6 +27,7 @@ fn run_request_attachments_survive_command_round_trip() {
             request,
             message_id: "m1".into(),
         },
+        outside_agent: None,
         issued_by: "d".into(),
         issued_at: 1,
         based_on: None,

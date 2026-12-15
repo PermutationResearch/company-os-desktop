@@ -109,6 +109,7 @@ fn direct_codex_and_omp_constructors_remain_local_only() {
 
 fn request(prompt: &str) -> RunRequest {
     RunRequest {
+        execution_ceiling: None,
         mcp: None,
         prompt: prompt.into(),
         harness: None,

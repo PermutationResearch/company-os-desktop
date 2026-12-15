@@ -583,6 +583,7 @@ async fn run_session(session: Session) {
                         result: None,
                         error: None,
                         session_id: session_id.clone(),
+                        error_class: None,
                     }).await { break 'main; }
                 } else {
                     stopping = true;

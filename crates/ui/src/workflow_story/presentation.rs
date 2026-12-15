@@ -61,6 +61,7 @@ pub(crate) fn run_title(run: &WorkflowRunProjection) -> String {
         .into_iter()
         .flatten()
         .find(|value| !is_session_label(value, run))
+        .or_else(|| run.model.as_deref().filter(|name| !name.trim().is_empty()))
         .map(|value| {
             let title = value.split_whitespace().collect::<Vec<_>>().join(" ");
             if title.chars().count() > 120 {

@@ -11,6 +11,15 @@
 //! in free functions with unit tests; RPC results land in [`Loadable`] slots
 //! rendered as skeletons / inline errors with Retry.
 
+mod browser;
+pub(crate) mod comparison;
+mod directory;
+mod frontier;
+mod pool;
+mod pool_score;
+#[cfg(test)]
+mod preview;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -415,17 +424,46 @@ pub fn browser_rows(listing: &FolderListing) -> Vec<&zeron_proto::FolderEntry> {
 // Entity
 // ---------------------------------------------------------------------------
 
+// A folder basename alone is ambiguous for projects like /studio/tmp and /bakery/tmp.
+// Use the shortest distinguishing parent suffix and retain the full path on hover.
+fn project_label(space: &Space, spaces: &[Space]) -> String {
+    let name = space.display_name();
+    let peers = spaces
+        .iter()
+        .filter(|s| s.id != space.id && s.display_name() == name)
+        .collect::<Vec<_>>();
+    if peers.is_empty() {
+        return name.to_owned();
+    }
+    let path = std::path::Path::new(&space.path);
+    if let Some(parent) = path.parent() {
+        for ancestor in parent.ancestors().skip(1) {
+            if let Ok(suffix) = parent.strip_prefix(ancestor)
+                && !peers.iter().any(|s| {
+                    std::path::Path::new(&s.path)
+                        .parent()
+                        .is_some_and(|other| other.ends_with(suffix))
+                })
+            {
+                return format!("{name} · {}", suffix.display());
+            }
+        }
+    }
+    format!("{name} · {}", space.path)
+}
+
 /// Sentinel for "no keyboard-highlighted row" (`active`): matches no index,
 /// and `usize::MAX as isize == -1` — `menu_step` treats it like `None`, so
 /// the first Down lands on row 0.
 const NO_ACTIVE_ROW: usize = usize::MAX;
 
-/// Which pane the harness/model picker's icon rail is showing (t3code
-/// ModelPickerContent `selectedInstanceId | "favorites"`). `Harness` means
-/// "the effective harness's list" — the rail has no browse-without-commit
-/// state; clicking a brand icon picks that harness.
+/// A browsing scope is independent of the model committed to the conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum ModelRail {
+    All,
+    Recent,
+    Ready,
+    Provider(HarnessId),
     Favorites,
     #[default]
     Harness,
@@ -452,6 +490,7 @@ struct ModelRowData {
     harness_name: SharedString,
     model: Model,
     selected_only: bool,
+    directory_only: bool,
     /// Another listed row of the same harness shares this label, so the
     /// row shows its description to tell them apart.
     ambiguous: bool,
@@ -594,6 +633,9 @@ pub struct Pickers {
     /// The harness/model picker's rail selection (favorites vs the effective
     /// harness's list). Re-primed on every open.
     model_rail: ModelRail,
+    pool_role: Option<pool_score::Role>,
+    pool_running: bool,
+    recent_models: Vec<(HarnessId, String)>,
     setting_menu: Option<ModelSetting>,
     setting_active: usize,
     setting_on_left: bool,
@@ -629,6 +671,7 @@ pub struct Pickers {
     /// [`ModelRowsKey`]: a 7k-model catalog rebuilt+ranked on every
     /// keystroke, arrow press AND render was the picker's open/scroll lag.
     model_rows_cache: std::cell::RefCell<Option<(ModelRowsKey, std::sync::Arc<Vec<ModelRowData>>)>>,
+    frontier_cache: std::cell::RefCell<Option<frontier::Cache>>,
     /// Bumped on every catalog/favorites mutation; invalidates the cache.
     catalog_rev: u64,
     /// Hover/drag state of the floating menu scrollbar. One instance serves
@@ -744,6 +787,7 @@ impl Pickers {
             let selected = state.read(cx).selected_chat.clone();
             if selected != this.draft_owner {
                 this.draft_owner = selected;
+                this.pool_role = None;
                 this.config.harness = None;
                 this.config.model = None;
                 this.config.reasoning = None;
@@ -769,10 +813,24 @@ impl Pickers {
                 // a space switch may land on another device, so refetch.
                 this.harnesses = Loadable::Idle;
                 this.models.clear();
+                this.pool_role = None;
                 this.model_refresh_errors.clear();
                 this.confirmed_models.clear();
                 this.catalog_rev += 1;
             }
+            let running = this.pool_role.is_some() && this.harness_locked(cx);
+            if this.pool_running && !running && this.pool_role.is_some() {
+                // The last turn may have consumed the remaining quota. Only
+                // refresh the hosts the user starred, never replay that turn.
+                let providers: HashSet<_> =
+                    this.defaults.favorites.iter().map(|f| f.harness).collect();
+                for descriptor in this.rail_descriptors(cx) {
+                    if providers.contains(&descriptor.id) {
+                        this.ensure_models(descriptor.id, true, cx);
+                    }
+                }
+            }
+            this.pool_running = running;
             cx.notify();
         });
         // A Settings → Providers toggle changed some device's enabled set:
@@ -832,6 +890,9 @@ impl Pickers {
             draft_owner,
             open,
             model_rail: ModelRail::default(),
+            pool_role: None,
+            pool_running: false,
+            recent_models: Vec::new(),
             setting_menu: None,
             setting_active: 0,
             setting_on_left: false,
@@ -853,6 +914,7 @@ impl Pickers {
             active: 0,
             model_scroll: gpui::UniformListScrollHandle::new(),
             model_rows_cache: std::cell::RefCell::new(None),
+            frontier_cache: Default::default(),
             catalog_rev: 0,
             menu_bar: popover::MenuScrollbarState::default(),
             menu_scroll: gpui::ScrollHandle::new(),
@@ -911,6 +973,7 @@ impl Pickers {
             return;
         }
         self.draft_owner = None;
+        self.pool_role = None;
         if self.config.harness != Some(HarnessId::CompanyOs) {
             self.config.model = None;
             self.config.reasoning = None;
@@ -929,6 +992,7 @@ impl Pickers {
             return;
         }
         self.draft_owner = None;
+        self.pool_role = None;
         self.config.harness = Some(match self.defaults.harness {
             Some(harness @ (HarnessId::Omp | HarnessId::Codex | HarnessId::ClaudeCode)) => harness,
             _ => HarnessId::Omp,
@@ -950,7 +1014,19 @@ impl Pickers {
     /// conversation between the installed governed harnesses.
     fn harness_locked(&self, cx: &App) -> bool {
         let state = self.state.read(cx);
-        self.title.is_none() && state.selected_chat.is_some() && !state.side_chat_harness_editable()
+        let Some(chat_id) = state.selected_chat.as_deref() else {
+            return false;
+        };
+        if self.title.is_some() || state.side_chat_harness_editable() {
+            return false;
+        }
+        state
+            .selected_chat_row()
+            .is_none_or(|chat| chat.parent_chat_id.is_some())
+            || matches!(
+                state.indicator_for(chat_id, Utc::now()),
+                crate::state::Indicator::Working | crate::state::Indicator::AwaitingInput
+            )
     }
 
     /// The harnesses this picker offers: runnable ones for the composer,
@@ -1040,7 +1116,11 @@ impl Pickers {
             return chat.config.as_ref().and_then(|c| c.model.as_deref());
         }
         let harness = self.effective_harness(cx)?;
-        self.defaults.model_for(harness).map(|m| m.id.as_str())
+        let saved = self.defaults.model_for(harness).map(|m| m.id.as_str());
+        if harness == HarnessId::CompanyOs {
+            return self.company_draft_model(saved);
+        }
+        saved
     }
 
     /// Effective reasoning — always concrete once the model is known: the
@@ -1102,6 +1182,9 @@ impl Pickers {
     /// `HarnessRegistry::resolve_for_run` is the authority. Local preview rows
     /// can never become the selection (they are not pickable until confirmed).
     pub fn run_selection_blocked(&self, cx: &App) -> bool {
+        if self.pool_unavailable(cx) {
+            return true;
+        }
         let Some(harness) = self.effective_harness(cx) else {
             return false;
         };
@@ -1190,6 +1273,16 @@ impl Pickers {
 
     // ---- open/close ----
 
+    /// Retain Auto only for the thread minted from this exact draft.
+    pub(crate) fn claim_pool_for_new_chat(&mut self, id: &str) {
+        if self.pool_role.is_some() {
+            self.draft_owner = Some(id.to_owned());
+            self.config.model = None;
+            self.config.harness = None;
+            self.config.reasoning = None;
+        }
+    }
+
     /// The picker that's open AND interactive — `None` while one animates out.
     fn open_kind(&self) -> Option<PickerKind> {
         self.open.as_open().copied()
@@ -1200,6 +1293,11 @@ impl Pickers {
     /// from under it).
     pub fn is_open(&self) -> bool {
         self.open.as_open().is_some()
+    }
+
+    /// Keep Home text out of the menu while it opens and fades out.
+    pub(crate) fn covers_home_heading(&self) -> bool {
+        self.mounted_kind().is_some() && !self.menu_geometry().below
     }
 
     /// The picker to render: open or mid-exit.
@@ -1257,6 +1355,11 @@ impl Pickers {
         }
     }
 
+    pub(crate) fn open_ready_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_model_menu(window, cx);
+        self.browse_scope(ModelRail::Ready, cx);
+    }
+
     fn toggle(&mut self, kind: PickerKind, window: &mut Window, cx: &mut Context<Self>) {
         // A press that found this picker open closes it — the card's
         // `on_mouse_down_out` already began the close on that same press,
@@ -1275,6 +1378,9 @@ impl Pickers {
         if kind == PickerKind::HarnessModel {
             self.open_model_width = self.model_trigger_bounds.map(|bounds| bounds.size.width);
             self.open_model_height = model_menu_height(self.setting_groups(cx).len());
+            if self.title.is_none() && f32::from(window.viewport_size().width) >= 760.0 {
+                self.open_model_height = self.open_model_height.max(408.0);
+            }
         }
         self.open.open(kind);
         self.focus_on_mount = true;
@@ -1303,6 +1409,26 @@ impl Pickers {
         if kind == PickerKind::HarnessModel {
             // Favorites may have been starred from the other picker.
             self.reload_defaults();
+            self.recent_models.clear();
+            for chat in self.state.read(cx).visible_chats() {
+                if let Some(config) = &chat.config
+                    && let Some(model) = &config.model
+                    && chat.last_message_at.is_some()
+                    && self
+                        .device_owner
+                        .as_ref()
+                        .is_none_or(|d| *d == chat.device_id)
+                {
+                    let key = (config.harness, model.clone());
+                    if !self.recent_models.contains(&key) {
+                        self.recent_models.push(key);
+                        if self.recent_models.len() == 6 {
+                            break;
+                        }
+                    }
+                }
+            }
+            self.catalog_rev += 1;
         }
         if kind == PickerKind::HarnessModel && self.title.is_some() {
             // Each open browses from the saved agent's tab.
@@ -1311,6 +1437,8 @@ impl Pickers {
         } else if kind == PickerKind::HarnessModel {
             self.model_rail = if !self.harness_locked(cx) && !self.defaults.favorites.is_empty() {
                 ModelRail::Favorites
+            } else if !self.harness_locked(cx) && f32::from(window.viewport_size().width) >= 760.0 {
+                ModelRail::All
             } else {
                 ModelRail::Harness
             };
@@ -1446,6 +1574,7 @@ impl Pickers {
                     Err(err) => Loadable::Error(err.to_string()),
                 };
                 pickers.prefetch_models(false, cx);
+                pickers.refresh_pool(cx);
                 cx.notify();
             })
             .ok();
@@ -1564,6 +1693,11 @@ impl Pickers {
         .detach();
     }
 
+    fn has_live_catalog(&self, harness: HarnessId) -> bool {
+        self.confirmed_models.contains(&harness)
+            && !self.model_refresh_errors.contains_key(&harness)
+    }
+
     fn apply_model_catalog(
         &mut self,
         harness: HarnessId,
@@ -1579,6 +1713,10 @@ impl Pickers {
             && matches!(self.models.get(&harness), Some(Loadable::Ready(_)))
         {
             tracing::warn!(%error, ?harness, "Model refresh failed; retaining visible rows");
+            // Discovery can keep the last rows, but Ready and role searches
+            // must immediately stop suggesting this provider.
+            self.catalog_rev += 1;
+            self.refresh_pool(cx);
             cx.notify();
             return;
         }
@@ -1596,6 +1734,7 @@ impl Pickers {
         }
         self.models.insert(harness, loaded);
         self.catalog_rev += 1;
+        self.refresh_pool(cx);
         // A list that landed while its popover is open re-anchors the
         // keyboard highlight onto the selected row (it sat at 0 while
         // loading).
@@ -1790,10 +1929,12 @@ impl Pickers {
         {
             return;
         }
-        if self.state.read(cx).side_chat_unsaved() && self.effective_harness(cx) != Some(harness) {
-            // A side-chat draft already has a selected row. Replace its inherited
-            // provider settings so both the picker and first createChat use the
-            // new harness, even when its model catalog has not loaded yet.
+        self.pool_role = None;
+        if self.state.read(cx).selected_chat.is_some()
+            && self.effective_harness(cx) != Some(harness)
+        {
+            // Use SetChatConfig so the engine retires the previous provider's
+            // session and keeps the thread's sandbox and local transcript.
             let model = self.defaults.model_for(harness).map(|m| m.id.clone());
             let reasoning = self.defaults.reasoning;
             let options = model
@@ -1827,6 +1968,7 @@ impl Pickers {
     }
 
     fn pick_model(&mut self, model_id: String, cx: &mut Context<Self>) {
+        self.pool_role = None;
         self.setting_menu = None;
         if self.title.is_some() {
             let settings = TitleSettings {
@@ -2055,7 +2197,7 @@ impl Pickers {
         rows
     }
     fn visible_model_rows(&self, cx: &App) -> Vec<ModelRowData> {
-        let effective = self.effective_harness(cx);
+        let effective = self.model_rail.provider(self.effective_harness(cx));
         let descriptors = self.rail_descriptors(cx);
         // Favorite lookups are per-row; the Vec scan made the flatten
         // O(models × favorites).
@@ -2066,8 +2208,9 @@ impl Pickers {
             .map(|f| (f.harness, f.model.as_str()))
             .collect();
         let query = self.search.read(cx).text().trim().to_string();
+        let role = pool::role_query(&query);
         let mut rows = scoped_model_rows(
-            &query,
+            if role.is_some() { "" } else { &query },
             self.model_rail,
             effective,
             &descriptors,
@@ -2079,6 +2222,35 @@ impl Pickers {
             },
             |harness, model| favorites.contains(&(harness, model)),
         );
+        if self.model_rail == ModelRail::Ready {
+            rows.retain(|r| {
+                self.has_live_catalog(r.harness)
+                    && matches!(r.model.readiness, ModelReadiness::Ready)
+            });
+        }
+        if self.model_rail == ModelRail::Recent {
+            rows.retain(|r| {
+                self.recent_models
+                    .iter()
+                    .any(|(h, id)| *h == r.harness && id == &r.model.id)
+            });
+            if query.is_empty() {
+                rows.sort_by_key(|r| {
+                    self.recent_models
+                        .iter()
+                        .position(|(h, id)| *h == r.harness && id == &r.model.id)
+                });
+            }
+        }
+        if let Some(role) = role {
+            rows.retain(|r| self.has_live_catalog(r.harness) && r.model.readiness.selectable());
+            rows.sort_by_cached_key(|r| {
+                let score = pool::metrics(r.harness, &r.model.id).score(role);
+                std::cmp::Reverse((score * 1000.0) as u32)
+            });
+        } else if self.model_rail == ModelRail::All && query.is_empty() {
+            rows.sort_by_key(|r| !r.model.readiness.selectable());
+        }
         // This row belongs only to the current selection. It is never merged
         // into the fresh catalog or made available as a new choice elsewhere.
         if self.model_rail == ModelRail::Harness
@@ -2105,6 +2277,7 @@ impl Pickers {
                         harness,
                         harness_name: descriptor.name.clone().into(),
                         selected_only: true,
+                        directory_only: false,
                         ambiguous: false,
                         model: Model {
                             id: id.into(),
@@ -2118,6 +2291,25 @@ impl Pickers {
                         },
                     },
                 );
+            }
+        }
+        // Reference-only entries belong to discovery. A provider scope
+        // represents the exact catalog returned by that host.
+        if role.is_none() && self.title.is_none() && self.model_rail == ModelRail::All {
+            let catalog = descriptors
+                .iter()
+                .map(|d| d.id)
+                .find(|id| matches!(id, HarnessId::CompanyOs | HarnessId::Omp));
+            if let Some(harness) = catalog {
+                let live = self
+                    .models
+                    .get(&harness)
+                    .and_then(Loadable::ready)
+                    .into_iter()
+                    .flatten()
+                    .map(|m| m.id.as_str())
+                    .collect();
+                directory::append(&mut rows, &query, harness, &live);
             }
         }
         mark_ambiguous(&mut rows);
@@ -2165,7 +2357,10 @@ impl Pickers {
         let Some(row) = self.model_rows(cx).get(ix).cloned() else {
             return;
         };
-        if row.selected_only || !self.confirmed_models.contains(&row.harness) {
+        if row.selected_only
+            || !row.model.readiness.selectable()
+            || !self.confirmed_models.contains(&row.harness)
+        {
             return;
         }
         if self.effective_harness(cx) != Some(row.harness) {
@@ -2183,6 +2378,10 @@ impl Pickers {
         self.defaults.toggle_favorite(harness, model);
         self.persist_defaults();
         self.catalog_rev += 1;
+        if self.defaults.favorites.is_empty() {
+            self.pool_role = None;
+        }
+        self.refresh_pool(cx);
         // Starring REORDERS the list (stars float to the top / leave the
         // favorites view) — re-home the keyboard highlight onto the SELECTED
         // row so exactly one row reads highlighted afterwards. Following the
@@ -2316,7 +2515,7 @@ impl Pickers {
         let spaces = self.scoped_space_rows(cx);
         let names: Vec<String> = spaces
             .iter()
-            .map(|s| s.display_name().to_string())
+            .map(|s| format!("{} {}", s.display_name(), s.path))
             .collect();
         popover::filter_indices(&query, &names)
             .into_iter()
@@ -2518,6 +2717,7 @@ impl Pickers {
     fn render_space_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).for_popup();
         let rows = self.filtered_space_rows(cx);
+        let spaces = self.scoped_space_rows(cx);
         let selected = self
             .state
             .read(cx)
@@ -2551,7 +2751,7 @@ impl Pickers {
                         .gap(px(2.0))
                         .max_h(px(self.list_budget(152.0)))
                         .children(rows.into_iter().enumerate().map(|(ix, space)| {
-                            let label: SharedString = space.display_name().to_string().into();
+                            let label: SharedString = project_label(&space, &spaces).into();
                             let is_selected = selected.as_deref() == Some(space.id.as_str());
                             let pick_id = space.id.clone();
                             popover::menu_row_nav(
@@ -2561,6 +2761,7 @@ impl Pickers {
                                 format!("space-row-{ix}"),
                             )
                             .id(("space-row", ix))
+                            .tooltip(crate::settings::widgets::text_tooltip(space.path.clone()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.pick_space(pick_id.clone(), cx);
                             }))
@@ -3085,7 +3286,7 @@ impl Pickers {
                 .is_some_and(|id| !state.device_online(id, chrono::Utc::now()));
             let project_label: SharedString = state
                 .selected_space_row()
-                .map(|s| s.display_name().to_string())
+                .map(|s| project_label(s, &self.scoped_space_rows(cx)))
                 .unwrap_or_else(|| "No project".to_string())
                 .into();
             (device_label, project_label, offline)
@@ -3367,6 +3568,7 @@ impl Pickers {
     fn popover_frame(&self, width: f32, content: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).for_popup();
         popover::popover_card(&theme)
+            .bg(theme.surface_overlay)
             .id("composer-picker")
             .role(gpui::Role::Dialog)
             .aria_label("Choose work settings")
@@ -3416,7 +3618,26 @@ impl Pickers {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::of(cx).for_popup();
-        popover::popover_card_flush(&theme)
+        let height = self.menu_geometry().height.min(self.open_model_height);
+        let (frame, content) = if width >= 720.0 && height >= 238.0 && self.title.is_none() {
+            let chart = (width * 0.315).round();
+            let list = popover::popover_card_flush(&theme)
+                .bg(theme.surface_overlay)
+                .w(px(width - chart - 10.0))
+                .h(px(height))
+                .child(content);
+            let panel = self.frontier_panel(chart, height, cx);
+            let pair = div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .child(list)
+                .child(panel);
+            (div(), pair.into_any_element())
+        } else {
+            (popover::popover_card_flush(&theme), content)
+        };
+        frame
             .id("composer-model-picker")
             .role(gpui::Role::Dialog)
             .aria_label("Choose agent and model")
@@ -3739,9 +3960,23 @@ impl Pickers {
 
     /// Model picker with favorites and harness tabs above a scoped search.
     /// Existing chats show only their own harness tab and models.
+    #[cfg(test)]
     fn render_harness_model_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.model_browser(304., cx)
+    }
+
+    fn model_browser(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let wide = width >= 720.;
         let height = self.menu_geometry().height.min(self.open_model_height);
-        let (list_height, tray_height) = model_menu_budgets(height, self.setting_groups(cx).len());
+        let show_pool = matches!(self.model_rail, ModelRail::All | ModelRail::Favorites)
+            && self.title.is_none()
+            && !self.harness_locked(cx)
+            && height >= 250.0;
+        let pool_height = if show_pool { 64.0 } else { 0.0 };
+        let (list_height, tray_height) = model_menu_budgets(
+            height - pool_height - if wide { 23. } else { 0. },
+            self.setting_groups(cx).len(),
+        );
 
         let theme = Theme::of(cx).for_popup();
 
@@ -3778,7 +4013,7 @@ impl Pickers {
             Loadable::Ready(_) => {}
         }
 
-        let effective = self.effective_harness(cx);
+        let effective = self.model_rail.provider(self.effective_harness(cx));
         let model_scroll = self.model_scroll.clone();
         let query = self.search.read(cx).text().trim().to_string();
         let searching = !query.is_empty();
@@ -3820,94 +4055,7 @@ impl Pickers {
         }
         let rows = self.model_rows(cx);
 
-        // ── tabs: the favorites star, then one brand icon per harness —
-        //    ACROSS THE TOP (user request; was a left rail). The
-        //    viewed tab wears a 2px accent bar sitting on the row's bottom
-        //    hairline. Tabs never hide: a live search only filters the
-        //    viewed tab's list, so switching tabs re-scopes the same query.
-        let mut tabs = div()
-            .flex_none()
-            .h(px(40.0))
-            .px(px(popover::CARD_INSET))
-            .border_b_1()
-            .border_color(crate::theme::hairline(0.08))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(2.0));
-        tabs = tabs.child(
-            div()
-                .id("model-tab-favorites")
-                .relative()
-                .w(px(32.0))
-                .h(px(32.0))
-                .rounded(px(popover::MENU_ITEM_RADIUS))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .when(!favorites_view, |el| {
-                    el.hover(|s| s.bg(crate::theme::ink(0.06)))
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.setting_menu = None;
-                    this.model_rail = ModelRail::Favorites;
-                    // Anchor on the selected row when it's starred, else
-                    // the top — never a stray second highlight.
-                    this.active = this.selected_model_index(cx);
-                    this.model_scroll_base().set_offset(gpui::Point::default());
-                    this.model_scroll
-                        .scroll_to_item(this.active, gpui::ScrollStrategy::Nearest);
-                    cx.notify();
-                }))
-                .child(
-                    crate::icons::icon(crate::icons::STAR_BOLD)
-                        .size(px(15.0))
-                        .text_color(if favorites_view {
-                            theme.text
-                        } else {
-                            theme.text_muted
-                        }),
-                )
-                .when(favorites_view, |el| el.child(tab_indicator(theme.accent))),
-        );
-        for (ix, descriptor) in descriptors.iter().enumerate() {
-            let harness = descriptor.id;
-            let is_viewed = !favorites_view && effective == Some(harness);
-            let (icon_path, tint) = harness_brand_icon(harness);
-            tabs =
-                tabs.child(
-                    div()
-                        .id(("harness-tab", ix))
-                        .relative()
-                        .w(px(32.0))
-                        .h(px(32.0))
-                        .rounded(px(popover::MENU_ITEM_RADIUS))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .when(!is_viewed, |el| el.hover(|s| s.bg(crate::theme::ink(0.06))))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.setting_menu = None;
-                            this.model_rail = ModelRail::Harness;
-                            this.pick_harness(harness, cx);
-                            cx.notify();
-                        }))
-                        .child(crate::icons::icon(icon_path).size(px(16.0)).text_color(
-                            tint.unwrap_or(if is_viewed {
-                                theme.text
-                            } else {
-                                theme.text_muted
-                            }),
-                        ))
-                        .when(is_viewed, |el| el.child(tab_indicator(theme.accent))),
-                );
-        }
-
-        // ── search row: icon + borderless input over a full-bleed hairline.
-        //    The placeholder names the scope — the query never leaves the
-        //    viewed tab (user request; the old global search hid the rail).
+        let tabs = self.scope_list(&descriptors, wide, &theme, cx);
         let search_row = div()
             .flex_none()
             .h(px(40.0))
@@ -3930,7 +4078,15 @@ impl Pickers {
                     .min_w_0()
                     .text_size(crate::typography::ui_rems(13.0))
                     .child(self.search.clone()),
-            );
+            )
+            .when(wide, |el| {
+                el.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme.text_muted)
+                        .child(format!("{} models", rows.len())),
+                )
+            });
 
         // ── model rows: a VIRTUALIZED uniform list — only the visible slice
         //    renders, so a 7k-model catalog scrolls as smoothly as seven
@@ -3950,7 +4106,7 @@ impl Pickers {
                                 .filter_map(|ix| {
                                     row_data
                                         .get(ix)
-                                        .map(|row| this.render_model_row(ix, row, cx))
+                                        .map(|row| this.render_model_row(ix, row, width, cx))
                                 })
                                 .collect::<Vec<AnyElement>>()
                         })
@@ -3968,6 +4124,16 @@ impl Pickers {
             Vec::new()
         } else if searching {
             vec![empty_list_note(&theme, "No models found")]
+        } else if self.model_rail == ModelRail::Ready {
+            vec![empty_list_note(
+                &theme,
+                "No models confirmed ready yet. Check your accounts in Settings.",
+            )]
+        } else if self.model_rail == ModelRail::Recent {
+            vec![empty_list_note(
+                &theme,
+                "No recent models in this workspace",
+            )]
         } else if favorites_view {
             vec![empty_list_note(
                 &theme,
@@ -4063,14 +4229,39 @@ impl Pickers {
                 .into_any_element()
         });
 
-        div()
+        let body = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .flex_col()
-            .child(tabs)
             .child(search_row)
+            .children(show_pool.then(|| self.pool_controls(&theme, cx)))
             .children(refresh_error)
+            .when(wide, |e| {
+                e.child(
+                    div()
+                        .flex_none()
+                        .h(px(23.))
+                        .flex()
+                        .items_center()
+                        .pl(px(13.))
+                        .pr(px(92.))
+                        .text_color(theme.text_muted)
+                        .text_size(px(11.))
+                        .child(div().flex_1().child("Model"))
+                        .child(browser::columns(None, width, &theme)),
+                )
+            })
             .child(list_host)
             .children(tray)
+            .children(wide.then(|| self.route_summary(cx)));
+        div()
+            .size_full()
+            .flex()
+            .when(wide, |el| el.flex_row())
+            .when(!wide, |el| el.flex_col())
+            .child(tabs)
+            .child(body)
             .into_any_element()
     }
 
@@ -4082,6 +4273,7 @@ impl Pickers {
         &mut self,
         ix: usize,
         row: &ModelRowData,
+        width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::of(cx).for_popup();
@@ -4111,12 +4303,17 @@ impl Pickers {
                 row.ambiguous && !d.is_empty() && !d.eq_ignore_ascii_case(harness_name.as_ref())
             })
             .map(|d| SharedString::from(d.to_owned()));
-        let compact = self.model_rail == ModelRail::Harness;
+        let wide = width >= 720.;
+        let compact =
+            wide || matches!(self.model_rail, ModelRail::Harness | ModelRail::Provider(_));
         // Local preview rows paint before the host confirms the catalog;
         // they cannot be picked until that confirmation lands.
-        let confirmed = self.confirmed_models.contains(&row.harness);
+        let enabled = self.confirmed_models.contains(&row.harness)
+            && row.model.readiness.selectable()
+            && !row.selected_only;
         let mut el = div()
             .id(("model-row", ix))
+            .debug_selector(move || format!("model-choice-{ix}"))
             .px(px(8.0))
             .py(px(if compact { 5.0 } else { 6.0 }))
             .rounded(px(popover::MENU_ITEM_RADIUS))
@@ -4124,8 +4321,8 @@ impl Pickers {
             .flex_row()
             .items_center()
             .gap(px(10.0))
-            .when(confirmed, |el| el.cursor_pointer())
-            .when(!confirmed, |el| el.opacity(0.58));
+            .when(enabled, |el| el.cursor_pointer())
+            .when(!enabled, |el| el.opacity(0.62));
         // ONE moving highlight (t3/Base-UI combobox): hovering moves the
         // keyboard cursor instead of painting its own wash, so hover + arrow
         // cursor can never wear two washes at once. Selection is the
@@ -4151,6 +4348,14 @@ impl Pickers {
         // two-line layout with the brand subline.
         let body: AnyElement = if compact {
             div()
+                .when(wide, |e| {
+                    e.child(
+                        crate::icons::icon(icon_path)
+                            .size(px(14.))
+                            .flex_none()
+                            .text_color(tint.unwrap_or(theme.text_muted)),
+                    )
+                })
                 .flex_1()
                 .min_w_0()
                 .flex()
@@ -4159,7 +4364,7 @@ impl Pickers {
                 .gap(px(6.0))
                 .child(
                     div()
-                        .flex_none()
+                        .min_w_0()
                         .max_w_full()
                         .truncate()
                         .text_size(crate::typography::ui_rems(12.5))
@@ -4215,6 +4420,14 @@ impl Pickers {
                                 .text_color(theme.text_muted)
                                 .child(harness_name),
                         )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(crate::typography::ui_rems(10.5))
+                                .text_color(theme.text_muted)
+                                .child(pool::comparison(row.harness, &row.model.id)),
+                        )
                         .when_some(attribution, |el, attribution| {
                             el.child(
                                 div()
@@ -4240,7 +4453,31 @@ impl Pickers {
                 this.activate_model_index(ix, cx);
             }))
             .child(body);
-        if ix < 9 {
+        if wide {
+            el = el.child(browser::columns(Some(row), width, &theme));
+        }
+        if !row.model.readiness.selectable() {
+            let (label, _, detail) = model_readiness_presentation(&row.model.readiness);
+            let label = if row.directory_only {
+                "Catalog only"
+            } else {
+                label
+            };
+            el = el
+                .child(div().text_size(px(11.)).text_color(theme.text).child(label))
+                .when_some(detail, |el, why| {
+                    el.tooltip(crate::settings::widgets::text_tooltip(why))
+                });
+        } else if wide {
+            el = el.child(
+                div()
+                    .w(px(32.))
+                    .flex_none()
+                    .text_color(theme.text_muted)
+                    .text_size(px(10.))
+                    .when(enabled && ix < 9, |e| e.child(format!("⌘{}", ix + 1))),
+            );
+        } else if enabled && ix < 9 {
             el = el.child(popover::kbd_hint(&theme, &format!("⌘{}", ix + 1)));
         }
         // A model configured in place opens its settings card on hover.
@@ -4320,12 +4557,21 @@ impl Pickers {
                 ));
             }
         }
+        if row.directory_only {
+            return div().pb(px(2.0)).child(el).into_any_element();
+        }
         el = el.child(
             div()
                 .id(("model-star", ix))
+                .role(gpui::Role::Button)
+                .aria_label(format!(
+                    "{} {}",
+                    if is_fav { "Unstar" } else { "Star" },
+                    row.model.label
+                ))
                 .flex_none()
-                .w(px(22.0))
-                .h(px(22.0))
+                .w(px(28.0))
+                .h(px(24.0))
                 .rounded(px(popover::MENU_ITEM_RADIUS))
                 .flex()
                 .items_center()
@@ -5075,23 +5321,6 @@ fn default_badge(theme: &Theme) -> gpui::Div {
         .child(SharedString::from("Default"))
 }
 
-/// Brand mark + optional tint for a harness (the Claude mark keeps its brand
-/// orange even on the monochrome surface; the mock harness scripts
-/// Claude-flavoured runs, so it wears the Claude mark).
-/// The 2px underline marking the viewed top tab: sits on the tab row's
-/// bottom hairline (the tab is 32px tall inside a 40px row, so -4px lands
-/// exactly on the border), rounded like a capsule.
-fn tab_indicator(tint: gpui::Hsla) -> gpui::Div {
-    div()
-        .absolute()
-        .bottom(px(-4.0))
-        .left(px(6.0))
-        .right(px(6.0))
-        .h(px(2.0))
-        .rounded(px(1.0))
-        .bg(tint)
-}
-
 /// Flatten the picker's visible rows for one tab. The QUERY NEVER LEAVES THE
 /// VIEWED TAB (user request; the old global search spanned every harness and
 /// hid the rail): on a harness tab it ranks that harness's models only, on
@@ -5110,11 +5339,13 @@ fn scoped_model_rows<'a>(
         harness_name: SharedString::from(descriptor.name.clone()),
         model: model.clone(),
         selected_only: false,
+        directory_only: false,
         ambiguous: false,
     };
     let in_scope = |descriptor: &HarnessDescriptor, model: &Model| match rail {
+        ModelRail::All | ModelRail::Recent | ModelRail::Ready => true,
         ModelRail::Favorites => is_favorite(descriptor.id, &model.id),
-        ModelRail::Harness => Some(descriptor.id) == effective,
+        ModelRail::Harness | ModelRail::Provider(_) => Some(descriptor.id) == effective,
     };
     if !query.is_empty() {
         // Rank: label prefix < label substring < description hit; stars,
@@ -5132,7 +5363,8 @@ fn scoped_model_rows<'a>(
                 if !in_scope(descriptor, model) {
                     continue;
                 }
-                let by_label = popover::match_rank(query, &model.label);
+                let by_label = popover::match_rank(query, &model.label)
+                    .or_else(|| popover::match_rank(query, &model.id));
                 let by_description = popover::match_rank(
                     query,
                     &format!(
@@ -5153,21 +5385,21 @@ fn scoped_model_rows<'a>(
         return ranked.into_iter().map(|(_, _, _, row)| row).collect();
     }
     match rail {
-        ModelRail::Favorites => {
+        ModelRail::Favorites | ModelRail::All | ModelRail::Recent | ModelRail::Ready => {
             let mut rows = Vec::new();
             for descriptor in descriptors {
                 let Some(models) = models_for(descriptor.id) else {
                     continue;
                 };
                 for model in models {
-                    if is_favorite(descriptor.id, &model.id) {
+                    if rail != ModelRail::Favorites || is_favorite(descriptor.id, &model.id) {
                         rows.push(row(descriptor, model));
                     }
                 }
             }
             rows
         }
-        ModelRail::Harness => {
+        ModelRail::Harness | ModelRail::Provider(_) => {
             let Some(descriptor) = descriptors.iter().find(|d| Some(d.id) == effective) else {
                 return Vec::new();
             };
@@ -5558,8 +5790,12 @@ impl Render for Pickers {
         } else if no_agents {
             SharedString::from("No agents available")
         } else {
-            let label = self.selected_model_label(cx);
-            label.map(SharedString::from).unwrap_or_default()
+            let label = self.selected_model_label(cx).unwrap_or_default();
+            match self.pool_role {
+                Some(_) if self.pool_unavailable(cx) => "Pool unavailable".into(),
+                Some(role) => format!("{role:?} · {label}").into(),
+                None => label.into(),
+            }
         };
         let catalog_loading = matches!(self.harnesses, Loadable::Idle | Loadable::Loading);
         let models_loading = self.effective_harness(cx).is_some_and(|harness| {
@@ -5607,12 +5843,15 @@ impl Render for Pickers {
             | Some(PickerKind::Space)
             | Some(PickerKind::Device) => None,
             Some(PickerKind::HarnessModel) => {
-                let content = self.render_harness_model_popover(cx);
+                let available = f32::from(window.viewport_size().width) - 40.0;
+                let wide = self.title.is_none()
+                    && self.menu_geometry().height >= 238.0
+                    && available >= 720.0;
+                let width = if wide { available.min(1110.0) } else { 304.0 };
+                let content = self.model_browser(width, cx);
                 Some((
                     PickerKind::HarnessModel,
-                    // Compact single-harness pane (t3 ModelPickerContent
-                    // shrunk to its tabbed layout).
-                    self.popover_frame_flush(304.0, content, cx),
+                    self.popover_frame_flush(width, content, cx),
                 ))
             }
             None => None,
@@ -5803,6 +6042,44 @@ mod tests {
             );
         });
         (state, pickers)
+    }
+
+    #[gpui::test]
+    fn ready_scope_excludes_unconfirmed_models(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            let (_state, picker) = side_chat_picker(true, cx);
+            picker.update(cx, |picker, cx| {
+                let mut unknown = bare_model("unknown", "Unverified model");
+                unknown.readiness = ModelReadiness::Unknown {
+                    message: "Quota not observed".into(),
+                };
+                picker.models.insert(
+                    HarnessId::Codex,
+                    Loadable::Ready(vec![unknown, bare_model("verified", "Verified model")]),
+                );
+                picker.confirmed_models.clear();
+                picker.confirmed_models.insert(HarnessId::Codex);
+                picker.browse_scope(ModelRail::Ready, cx);
+                for query in ["", "model"] {
+                    picker
+                        .search
+                        .update(cx, |field, cx| field.set_text(query, cx));
+                    let rows = picker.model_rows(cx);
+                    assert_eq!(rows.len(), 1, "only confirmed ready models qualify");
+                    assert_eq!(rows[0].model.id, "verified");
+                }
+                picker.apply_model_catalog(
+                    HarnessId::Codex,
+                    Loadable::Error("refresh failed".into()),
+                    cx,
+                );
+                assert!(
+                    picker.model_rows(cx).is_empty(),
+                    "stale rows are discovery-only"
+                );
+            });
+        });
     }
 
     #[gpui::test]
@@ -6477,6 +6754,7 @@ mod tests {
             let mut state = AppState::new();
             state.local_device_id = Some("local".into());
             state.apply_spaces(vec![Space {
+                repository_id: None,
                 id: "repo".into(),
                 device_id: "local".into(),
                 path: "/repo".into(),
@@ -6727,9 +7005,12 @@ mod tests {
                 window.focus(&pickers.focus, cx);
                 // Only Fusion is configured in place.
                 let rows = pickers.model_rows(cx);
-                let configured: Vec<_> =
-                    rows.iter().map(|r| configured_in_place(&r.model)).collect();
-                assert_eq!(configured, [false, true, false]);
+                let configured: Vec<_> = rows
+                    .iter()
+                    .filter(|row| configured_in_place(&row.model))
+                    .map(|row| row.model.id.as_str())
+                    .collect();
+                assert_eq!(configured, ["fusion"]);
 
                 pickers.open_config(1, cx);
                 let labels: Vec<_> = pickers

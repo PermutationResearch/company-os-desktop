@@ -260,6 +260,37 @@ first, then collect replies with `wait_for_turn`. Waiting on each individual
 launch before issuing the next serializes work at the caller, even though
 both the MCP transport and engine support concurrent chat runs.
 
+## Outside agent connections
+
+Company OS Desktop exposes **Settings → Connections → Outside agents**. Copy
+the configured MCP URL, add it to an outside MCP client, and approve the request
+in Company OS' authenticated human browser. The desktop shows approved agents,
+project scope, expiry and revocation. Copy is available only after the configured
+endpoint answers the OAuth discovery challenge; an unavailable service is shown
+explicitly. The Company OS HTTP bridge owns OAuth, live grant checks and
+revocation. Native UI state never contains its credentials.
+
+The bridge launches a private `mcp` child with `ZERON_OUTSIDE_AGENT_GRANT`.
+Malformed grants fail closed. Read only grants expose discovery, approved-chat
+reads and waits. Manage chats adds standalone project-bound creation, bounded
+sends, interruption and archiving. Each grant pins one local device and optional
+exact project IDs. Batches, approval responses, projectless creation and cwd,
+branch or parent overrides are unavailable.
+
+Execution currently supports **Codex only**, with read-only or workspace-write
+sandboxing and no automatic approvals. Sends wait for an idle chat; outside
+agents cannot steer or queue messages into a running turn. The host rechecks
+immutable command scope at execution, refuses stronger runtimes, disables
+native and configured MCP, disables sandbox networking, strips Company OS
+credentials from the child environment, and declines escalation requests.
+Other harnesses remain readable but their current drivers cannot enforce this
+execution ceiling. Interruption and archiving do not launch a harness.
+
+Both native MCP and the running engine must support the guard. MCP advertises
+`capabilities.experimental.companyOsOutsideAgentGrants.version = 1`; scoped
+initialization and every write attest `OutsideAgentCapabilities` on the same
+engine connection, including reconnects. Older binaries or engines are refused.
+
 ## Smoke recipe
 
 ```sh

@@ -1,193 +1,108 @@
-//! Native, tenant-bound Company OS AgentChat.
-//!
-//! A message here starts a governed Company OS chat on the harness and model
-//! picked in Zeron's model picker, exactly like a new chat from the composer:
-//! the Company OS harness runs on the governed OMP runtime, so every model OMP
-//! offers (subscription, local, OpenRouter) is available. Admission, the
-//! `zeron_selected` model binding, Company OS tools, and receipts all come
-//! from that shared run pipeline; this page owns no second transport.
+//! Company chat shares Home's composer, including its draft, attachments,
+//! provider selection, admission checks and streaming conversation handoff.
 
 use super::*;
+use crate::icons;
+use gpui::{Context, Entity, Focusable, Render, Subscription, Window, div, px};
 
-use gpui::{Context, Entity, Focusable, Render, SharedString, Subscription, Window, div, px};
-
-/// Navigation the page asks its host for; the Bots roster lives in its own
-/// home tab rather than inside this page.
-pub enum CompanyAgentChatEvent {
-    OpenBots,
-}
-
-impl gpui::EventEmitter<CompanyAgentChatEvent> for CompanyAgentChatPage {}
-
-/// The general-purpose Company AgentChat surface: a picker plus an input that
-/// launches into the shell's normal streaming chat view.
 pub struct CompanyAgentChatPage {
     composer: Entity<Composer>,
-    input: Entity<ComposerInput>,
-    _input: Subscription,
-    _submit: Subscription,
+    pub(super) starters: starters::Starters,
+    employees: employees::Picker,
+    compare: compare::Comparison,
     _composer: Subscription,
 }
 
+mod compare;
+mod employees;
+
 impl CompanyAgentChatPage {
     pub fn new(composer: Entity<Composer>, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| ComposerInput::new("Message Company OS…", cx));
-        let input_observation = cx.observe(&input, |_, _, cx| cx.notify());
-        let composer_observation = cx.observe(&composer, |_, _, cx| cx.notify());
-        let submit = cx.subscribe(&input, |page: &mut Self, _, event, cx| {
-            if matches!(event, ComposerInputEvent::Submitted) {
-                page.send(cx);
-            }
-        });
+        let subscription = cx.observe(&composer, |_, _, cx| cx.notify());
         Self {
             composer,
-            input,
-            _input: input_observation,
-            _submit: submit,
-            _composer: composer_observation,
+            starters: starters::Starters::default(),
+            employees: employees::Picker::new(cx),
+            compare: Default::default(),
+            _composer: subscription,
         }
     }
 
-    fn send(&mut self, cx: &mut Context<Self>) {
-        let prompt = self.input.read(cx).text().trim().to_owned();
-        if prompt.is_empty() {
-            return;
-        }
-        self.composer
-            .update(cx, |composer, cx| composer.send_company_work(prompt, cx));
-        // The composer restores nothing into this input; clear it only once
-        // the send was accepted so a refused send keeps the draft.
-        if self.composer.read(cx).failure.is_none() {
-            self.input.update(cx, |input, cx| input.set_text("", cx));
-        }
-        cx.notify();
+    fn draft(&self, prompt: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |composer, cx| {
+            composer.suggest_company_work(prompt.to_owned(), cx);
+        });
+        window.focus(&self.composer.focus_handle(cx), cx);
+    }
+
+    fn starters(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let prompts = self.starters.items.clone();
+        div()
+            .flex()
+            .flex_wrap()
+            .justify_center()
+            .gap(px(8.0))
+            .children(prompts.into_iter().enumerate().map(
+                |(
+                    index,
+                    starters::Starter {
+                        icon,
+                        label,
+                        prompt,
+                    },
+                )| {
+                    let key_prompt = prompt.clone();
+                    div()
+                        .id(("company-chat-starter", index))
+                        .debug_selector(move || format!("company-chat-starter-{index}"))
+                        .role(gpui::Role::Button)
+                        .aria_label(label.clone())
+                        .tooltip(crate::settings::widgets::text_tooltip(prompt.clone()))
+                        .max_w_full()
+                        .tab_index(0)
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .py(px(8.0))
+                        .px(px(13.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_size(px(13.0))
+                        .text_color(theme.text_muted)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.element_hover).text_color(theme.text))
+                        .focus_visible(|style| {
+                            style.border_color(theme.text).text_color(theme.text)
+                        })
+                        .on_click(
+                            cx.listener(move |page, _, window, cx| page.draft(&prompt, window, cx)),
+                        )
+                        .on_key_down(cx.listener(
+                            move |page, event: &gpui::KeyDownEvent, window, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                                    cx.stop_propagation();
+                                    page.draft(&key_prompt, window, cx);
+                                }
+                            },
+                        ))
+                        .child(
+                            icons::icon(icon)
+                                .size(px(15.0))
+                                .text_color(theme.text_muted),
+                        )
+                        .child(div().min_w_0().truncate().child(label))
+                },
+            ))
     }
 }
 
 impl Render for CompanyAgentChatPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
-        let back = div()
-            .id("company-agent-chat-back")
-            .role(gpui::Role::Button)
-            .aria_label("Back to Bots")
-            .tab_index(0)
-            .size(px(36.0))
-            .flex_none()
-            .rounded_full()
-            .bg(theme.surface_card)
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(|style| style.bg(theme.element_hover))
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(CompanyAgentChatEvent::OpenBots)))
-            .child(
-                crate::icons::icon(crate::icons::ARROW_LEFT)
-                    .size(px(18.0))
-                    .text_color(theme.text_muted),
-            );
-        let title = "Company AgentChat";
-        let header = div()
-            .w_full()
-            .px(px(6.0))
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .child(back)
-            .child(
-                div().flex_1().min_w_0().flex().justify_center().child(
-                    div()
-                        .max_w(px(440.0))
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .px(px(14.0))
-                        .py(px(4.0))
-                        .rounded_full()
-                        .bg(theme.surface_card)
-                        .child(super::agent_groups::bot_avatar_element(
-                            "Company AgentChat",
-                            28.0,
-                        ))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(16.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(title),
-                        ),
-                ),
-            )
-            // Balances the back button so the title stays centred.
-            .child(div().size(px(36.0)).flex_none());
-        let input_focus = self.input.clone();
-        let can_send = !self.input.read(cx).text().trim().is_empty();
-        let send = div()
-            .id("company-agent-chat-send")
-            .role(gpui::Role::Button)
-            .aria_label("Send to Company AgentChat")
-            .tab_index(if can_send { 0 } else { -1 })
-            .size(px(34.0))
-            .flex_none()
-            .rounded_full()
-            .bg(theme.text)
-            .text_color(theme.bg)
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(can_send, |button| {
-                button
-                    .cursor_pointer()
-                    .hover(|style| style.opacity(0.86))
-                    .on_click(cx.listener(|page, _, _, cx| page.send(cx)))
-            })
-            .when(!can_send, |button| button.opacity(0.5))
-            .child(
-                crate::icons::icon(crate::icons::ARROW_UP)
-                    .size(px(18.0))
-                    .text_color(theme.bg),
-            );
-        let input_row = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .px(px(8.0))
-                    .child(self.input.clone())
-                    .cursor(gpui::CursorStyle::IBeam)
-                    .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
-                        window.focus(&input_focus.focus_handle(cx), cx);
-                    }),
-            )
-            .child(send);
-        // The same picker entity the shell composer uses, so a pick here is
-        // the pick the governed run is admitted with.
-        let pickers = self.composer.read(cx).pickers().clone();
-        let composer = div()
-            .w_full()
-            .max_w(px(super::agent_groups::CHAT_COLUMN_MAX_WIDTH))
-            .mx_auto()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .px(px(6.0))
-            .py(px(6.0))
-            .rounded(px(24.0))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.surface_card)
-            .child(input_row)
-            .child(div().px(px(4.0)).child(pickers));
-        let failure = self.composer.read(cx).failure.clone();
+        let composer = self.composer.read(cx);
+        let empty = !composer.has_draft(cx);
+        let covered = composer.pickers().read(cx).covers_home_heading();
         div()
             .id("company-agent-chat")
             .size_full()
@@ -195,57 +110,173 @@ impl Render for CompanyAgentChatPage {
             .min_h_0()
             .flex()
             .flex_col()
-            .overflow_hidden()
-            .pt(px(6.0))
-            .font_family(theme.font_mono.clone())
-            .child(header)
+            .overflow_y_scroll()
+            .px(px(16.0))
+            .py(px(8.0))
+            .font_family(theme.font_sans.clone())
+            .child(div().flex_1().min_h(px(16.0)))
             .child(
                 div()
                     .w_full()
-                    .pt(px(18.0))
-                    .pb(px(20.0))
-                    .text_center()
-                    .text_size(px(13.0))
-                    .text_color(theme.text_muted)
-                    .child("You · Company OS"),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .px(px(16.0))
-                    .text_center()
-                    .text_size(px(13.0))
-                    .text_color(theme.text_muted)
-                    .child(
-                        "Ask Company OS to plan, investigate, or carry work forward. \
-                         Pick any model below; the conversation opens as a governed Company OS chat.",
-                    ),
-            )
-            .when_some(failure, |root, failure| {
-                root.child(
-                    div()
-                        .w_full()
-                        .pb(px(8.0))
-                        .text_center()
-                        .text_size(px(12.0))
-                        .text_color(theme.danger)
-                        .child(failure),
-                )
-            })
-            .child(
-                div()
-                    .w_full()
+                    .max_w(px(crate::composer::COMPOSER_MAX_WIDTH))
+                    .mx_auto()
                     .flex_none()
                     .flex()
-                    .justify_center()
-                    .px(px(16.0))
-                    .pb(px(12.0))
-                    .child(composer),
+                    .flex_col()
+                    .gap(px(20.0))
+                    .child(
+                        div()
+                            .text_center()
+                            .text_size(px(26.0))
+                            .line_height(px(34.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .min_w_0()
+                            .flex_none()
+                            .min_h(px(34.0))
+                            .overflow_x_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .when(!covered, |el| {
+                                el.child(self.starters.company.as_ref().map_or_else(
+                                    || "What should we work on?".to_owned(),
+                                    |name| {
+                                        format!("What’s next for {}?", name.trim_end_matches('.'))
+                                    },
+                                ))
+                            }),
+                    )
+                    .when(!covered && !self.employees.people.is_empty(), |el| {
+                        el.child(self.employee_picker(&theme, cx))
+                    })
+                    .child(self.composer.clone())
+                    .when(!covered, |el| el.children(self.comparison(&theme, cx)))
+                    .child(
+                        div()
+                            .min_h(px(36.0))
+                            .when(empty, |row| row.child(self.starters(&theme, cx))),
+                    ),
             )
-            .into_any_element()
+            .child(div().flex_1().min_h(px(16.0)))
+            .child(div().flex_none().h(px(48.0)))
     }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn agent_chat_starter_prepares_an_editable_home_draft(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext as _;
+
+    cx.update(|cx| {
+        gpui_base::init(cx);
+        cx.set_global(Theme::default());
+    });
+    let (home, cx) = cx.add_window_view(|_, cx| {
+        let state = cx.new(|_| AppState::new());
+        let composer = cx.new(|cx| Composer::new(state.clone(), cx));
+        composer.update(cx, |composer, cx| composer.prepare_company_work(cx));
+        let mut home = CompanyHomePage::new(state, composer, cx);
+        home.select_home_tab("home-agent-chat-tab", cx);
+        home
+    });
+    cx.update(|window, cx| window.draw(cx).clear());
+    let plan = cx
+        .debug_bounds("company-chat-starter-0")
+        .expect("Set priorities");
+    cx.simulate_click(plan.center(), gpui::Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear());
+    assert!(cx.debug_bounds("company-chat-starter-0").is_none());
+    home.update(cx, |home, cx| {
+        home.select_home_tab("home-recent-tab", cx);
+        let draft = home.composer.read(cx).input.read(cx).text();
+        assert!(draft.contains("open tasks and deadlines"), "{draft}");
+    });
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn offline_home_opens_chat_and_keeps_setup_optional(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext as _;
+    cx.update(|cx| {
+        gpui_base::init(cx);
+        cx.set_global(Theme::default());
+    });
+    let (_, cx) = cx.add_window_view(|_, cx| {
+        let state = cx.new(|_| AppState::new());
+        let composer = cx.new(|cx| Composer::new(state.clone(), cx));
+        composer.update(cx, |composer, cx| composer.prepare_company_work(cx));
+        let mut home = CompanyHomePage::new(state, composer, cx);
+        home.first_run = Some(first_run::FirstRunEvidence {
+            company_id: Some("demo".into()),
+            issue_code: Some("api_unavailable".into()),
+            ..Default::default()
+        });
+        home
+    });
+    cx.update(|window, cx| window.draw(cx).clear());
+    assert!(
+        cx.debug_bounds("company-chat-starter-0").is_some(),
+        "Offline Home must open to chat"
+    );
+    let workspace = cx.debug_bounds("chat-open-workspace").expect("Workspace");
+    cx.simulate_click(workspace.center(), gpui::Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear());
+    assert!(cx.debug_bounds("company-chat-starter-0").is_none());
+    let back = cx
+        .debug_bounds("workspace-back-to-chat")
+        .expect("Back to chat");
+    cx.simulate_click(back.center(), gpui::Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear());
+    assert!(cx.debug_bounds("company-chat-starter-0").is_some());
+}
+
+#[cfg(test)]
+pub(crate) fn example_home(home: &mut CompanyHomePage, cx: &mut Context<CompanyHomePage>) {
+    use company_os_viewport::{AttentionKind, project_task};
+    home.first_run = Some(first_run::FirstRunEvidence {
+        company_id: Some("bakery".into()),
+        company_name: Some("Flour & Fig".into()),
+        principal_active: true,
+        ..Default::default()
+    });
+    home.home = Some(CompanyHomeProjection {
+        schema: company_os_viewport::COMPANY_HOME_SCHEMA.into(),
+        company_id: "bakery".into(),
+        tasks: vec![
+            project_task("bakery", "old", "Last week's payroll", "done", AttentionKind::Idle, None, None),
+            project_task("bakery", "bread", "Sunday bake list", "in_progress", AttentionKind::Running, None, None),
+            project_task("bakery", "order", "Flour delivery", "blocked", AttentionKind::Exception, None, None),
+            project_task("another", "foreign", "Foreign task", "blocked", AttentionKind::Exception, None, None),
+        ],
+        goals: vec![serde_json::from_value(serde_json::json!({"companyId":"bakery","goalId":"waste","title":"Reduce waste","status":"active","cacheOnly":true})).unwrap()],
+        activity: vec![], follow_ups: vec![], memory: None,
+    });
+    home.show_chat_home(cx);
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn company_home_starter_uses_the_authorized_pending_work(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext as _;
+    cx.update(|cx| {
+        gpui_base::init(cx);
+        cx.set_global(Theme::default());
+    });
+    let (home, cx) = cx.add_window_view(|_, cx| {
+        let state = cx.new(|_| AppState::new());
+        let composer = cx.new(|cx| Composer::new(state.clone(), cx));
+        composer.update(cx, |composer, cx| composer.prepare_company_work(cx));
+        let mut home = CompanyHomePage::new(state, composer, cx);
+        example_home(&mut home, cx);
+        home
+    });
+    cx.update(|window, cx| window.draw(cx).clear());
+    let starter = cx.debug_bounds("company-chat-starter-0").unwrap();
+    cx.simulate_click(starter.center(), gpui::Modifiers::default());
+    home.update(cx, |home, cx| {
+        let draft = home.composer.read(cx).input.read(cx).text();
+        assert!(
+            draft.contains("Flour delivery") && draft.contains("Flour & Fig"),
+            "{draft}"
+        );
+    });
 }

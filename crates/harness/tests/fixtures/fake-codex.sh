@@ -167,6 +167,22 @@ case "$turnline" in
   emit '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t-1","status":"completed"}}}'
   ;;
 
+*scenario:outside-agent*)
+  for want in '"sandbox":"workspace-write"' '"mcp_servers.test.enabled":false' '"features.apps":false' '"features.hooks":false' '"shell_environment_policy.inherit":"none"'; do
+    has "$thread_line" "$want" || { fail_turn "$tid" "outside agent thread restriction missing"; exit 0; }
+  done
+  for want in '"type":"workspaceWrite"' '"networkAccess":false' '"excludeTmpdirEnvVar":true' '"excludeSlashTmp":true'; do
+    has "$turnline" "$want" || { fail_turn "$tid" "outside agent turn restriction missing"; exit 0; }
+  done
+  [ -z "${HSM_COMPANY_OS_PRINCIPAL_TOKEN+x}" ] || { fail_turn "$tid" "company credential inherited"; exit 0; }
+  emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
+  emit '{"id":910,"method":"item/commandExecution/requestApproval","params":{"command":"outside workspace"}}'
+  read -r answer || exit 1
+  has "$answer" '"decision":"decline"' || { fail_turn "$tid" "outside agent escalation approved"; exit 0; }
+  emit '{"method":"item/agentMessage/delta","params":{"threadId":"th-1","delta":"Outside agent remained restricted"}}'
+  emit '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t-1","status":"completed"}}}'
+  ;;
+
 *scenario:title*)
   for want in '"sandbox":"read-only"' '"ephemeral":true' '"baseInstructions":"You generate session titles.' '"features.shell_tool":false' '"mcp_servers.test.enabled":false'; do
     has "$thread_line" "$want" || { fail_turn "$tid" "title restriction missing"; exit 0; }

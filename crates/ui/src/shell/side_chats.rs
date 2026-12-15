@@ -151,10 +151,7 @@ impl Shell {
             // Programmatic, so an already-open pane is left alone.
             self.set_surfaces_open(true, cx);
         } else {
-            // Rank the pane most recent, open or fit-hidden, so a narrow
-            // window shows it on the next visit.
             self.panels.update(key, |p| p.changes_open = true);
-            self.record_panel_open(AuxiliaryPanel::Right, key);
         }
     }
 
@@ -316,11 +313,9 @@ impl Shell {
         };
         let transcript = tab.transcript.clone();
         let composer = tab.composer.clone();
-        // Share the main chat's docked width cap and responsive padding. Size
-        // from the width the pane lays out at, not its mask, which an open or
-        // close animates.
+        // Share the main chat's docked width cap and responsive padding.
         let width = composer_target_width(
-            self.right_content_width(self.right_target(cx)),
+            self.right_visible_width(cx),
             settings::transcript_width(cx),
             true,
         );
@@ -365,7 +360,6 @@ impl Shell {
             )
             .child(div().flex_none().child(composer))
             .child(Self::attachment_drop_overlay(Theme::of(cx)))
-            .child(Self::mention_drop_overlay(Theme::of(cx)))
             .into_any_element()
     }
 }

@@ -70,6 +70,7 @@ use crate::transcript::{self, Transcript, TranscriptEvent};
 use crate::workflow_story::WorkflowStoryPage;
 
 mod actions_ui;
+mod ask_selection;
 mod chat_background;
 mod chat_dropzone;
 #[cfg(test)]
@@ -1998,13 +1999,15 @@ pub struct Shell {
     /// Native Company OS home projection; constructed lazily so local-only
     /// chat use pays no HTTP/RPC cost until the home is opened.
     company_home: Option<Entity<CompanyHomePage>>,
+    company_scope: Option<String>,
+    selection_ask: Option<ask_selection::SelectionAsk>,
+    workflow_seed: Option<company_os_viewport::CompanyWorkflowDashboardProjection>,
     pending_company_control_action: Option<String>,
-    /// Read-only recurring-choice view. Recreated on each visit so it
-    /// refetches the current governed decision projection.
+    /// Keep the selected lesson while refreshing its evidence on return.
     company_lessons: Option<Entity<LessonsPage>>,
     /// Provider-neutral workflow graph/replay/decision surface.
     company_workflows: Option<Entity<WorkflowStoryPage>>,
-    /// The workforce gallery page; rebuilt on each visit so it refetches.
+    /// Refresh the workforce in place to preserve the selected agent.
     company_agents: Option<Entity<crate::company::AgentsPage>>,
     company_agents_sub: Option<Subscription>,
     /// Skill catalog and governed agent assignment surface.
@@ -2280,6 +2283,7 @@ impl Shell {
         let composer = cx.new(|cx| Composer::new(state.clone(), cx));
         let links = Self::session_links(None, cx);
         transcript.update(cx, |transcript, _| {
+            transcript.set_recovery_composer(composer.downgrade());
             transcript.set_workspace_link_handler(links)
         });
         // Every send glides the prompt to the viewport top and reserves the
@@ -2501,6 +2505,9 @@ impl Shell {
             right_tab_scroll: gpui::ScrollHandle::new(),
             route,
             company_home: None,
+            company_scope: None,
+            selection_ask: None,
+            workflow_seed: None,
             pending_company_control_action: None,
             company_lessons: None,
             company_home_sub: None,
@@ -4736,6 +4743,9 @@ impl Shell {
     fn sync_independent_settings(&mut self, cx: &App) {
         let current = settings::current(cx);
         self.settings.window_geometry = current.window_geometry;
+        self.settings.company_desks = current.company_desks;
+        self.settings.company_checkins = current.company_checkins;
+        self.settings.comparison_models = current.comparison_models;
         self.settings.new_thread_composer_background = current.new_thread_composer_background;
         self.settings.new_thread_background_effect = current.new_thread_background_effect;
         self.settings.wallpaper_folder = current.wallpaper_folder;
@@ -4953,14 +4963,74 @@ impl Shell {
         cx.notify();
     }
 
+    fn reset_company_pages(&mut self) {
+        self.company_workflow_notification_watch = None;
+        self.company_workflow_notification_seen.clear();
+        self.workflow_seed = None;
+        self.company_workflows = None;
+        self.company_agents_sub = None;
+        self.company_agents = None;
+        self.company_connectors = None;
+        self.company_lessons = None;
+        self.company_skills = None;
+    }
+
+    fn sync_company_work(&mut self, cx: &mut Context<Self>) {
+        let (Some(scope), Some(home), Some(page)) = (
+            &self.company_scope,
+            &self.company_home,
+            &self.company_workflows,
+        ) else {
+            return;
+        };
+        let tasks = home.read(cx).workflow_tasks();
+        page.update(cx, |page, cx| {
+            page.set_workspace_tasks(scope.clone(), tasks, cx)
+        });
+    }
+
+    fn make_connectors(&self, cx: &mut Context<Self>) -> Entity<ConnectorsPage> {
+        let state = self.state.clone();
+        let page = cx.new(|cx| ConnectorsPage::new(state, cx));
+        cx.subscribe(&page, |this, _, _: &(), cx| {
+            if matches!(this.route, Route::Connectors) {
+                this.navigate_back(cx);
+            }
+        }).detach();
+        page
+    }
+
+    fn workspace_updated(&mut self, cx: &mut Context<Self>) {
+        let scope = self
+            .company_home
+            .as_ref()
+            .and_then(|home| home.read(cx).authorized_id().map(str::to_owned));
+        if self.company_scope != scope {
+            if self.company_scope.is_some() {
+                self.reset_company_pages();
+            }
+            self.company_scope = scope;
+            self.refresh_company_workflow_notification_watch(cx);
+        }
+        // Preload once after a verified identity. No sign-in or write on startup.
+        if self.company_scope.is_some() && self.company_connectors.is_none() {
+            self.company_connectors = Some(self.make_connectors(cx));
+        }
+        self.sync_company_work(cx);
+        cx.notify();
+    }
+
     fn refresh_company_workflow_notification_watch(&mut self, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
         if !matches!(state.connection, ConnectionStatus::Ready) {
-            self.company_workflow_notification_watch.take();
-            self.company_workflow_notification_seen.clear();
+            if self.company_scope.take().is_some()
+                || self.company_workflow_notification_watch.is_some()
+            {
+                self.reset_company_pages();
+            }
             return;
         }
-        if self.company_workflow_notification_watch.is_some() {
+        if self.company_workflow_notification_watch.is_some() || self.company_scope.is_none() {
             return;
         }
         let Some(engine) = state.engine().cloned() else {
@@ -4988,6 +5058,18 @@ impl Shell {
                         first_snapshot = false;
                         if this
                             .update(cx, |shell, cx| {
+                                if shell.company_scope.as_deref()
+                                    != Some(dashboard.company_id.as_str())
+                                {
+                                    return;
+                                }
+                                if dashboard.stale {
+                                    if let Some(seed) = &mut shell.workflow_seed {
+                                        seed.stale = true;
+                                        cx.notify();
+                                    }
+                                    return;
+                                }
                                 let needs_human: std::collections::HashSet<String> = dashboard
                                     .runs
                                     .iter()
@@ -5024,6 +5106,8 @@ impl Shell {
                                         }
                                     }
                                 }
+                                shell.workflow_seed = Some(dashboard);
+                                cx.notify();
                             })
                             .is_err()
                         {
@@ -5042,6 +5126,9 @@ impl Shell {
 
     fn open_company_home(&mut self, cx: &mut Context<Self>) {
         self.route = Route::Home;
+        if let Some(home) = &self.company_home {
+            home.update(cx, |page, cx| page.show_chat_home(cx));
+        }
         self.state
             .update(cx, |state, cx| state.select_chat(None, cx));
         self.composer
@@ -5084,7 +5171,6 @@ impl Shell {
     }
 
     fn open_company_workflows(&mut self, cx: &mut Context<Self>) {
-        self.company_workflows = None;
         self.route = Route::Workflows;
         self.nav.push(NavEntry::Workflows);
         self.session_preview = None;
@@ -5116,9 +5202,9 @@ impl Shell {
     }
 
     fn open_company_lessons(&mut self, cx: &mut Context<Self>) {
-        // Lessons are a current read-only projection, so revisit refetches it
-        // instead of presenting a stale local interpretation of past choices.
-        self.company_lessons = None;
+        if let Some(page) = &self.company_lessons {
+            page.update(cx, |page, cx| page.load(cx));
+        }
         self.route = Route::Lessons;
         self.nav.push(NavEntry::Lessons);
         self.session_preview = None;
@@ -5128,9 +5214,9 @@ impl Shell {
     }
 
     fn open_company_agents(&mut self, cx: &mut Context<Self>) {
-        // Drop the cached page so each visit refetches the roster (same
-        // reasoning as the Harnesses/Extensions settings sections).
-        self.company_agents = None;
+        if let Some(page) = &self.company_agents {
+            page.update(cx, |page, cx| page.revisit(cx));
+        }
         self.route = Route::Agents;
         self.nav.push(NavEntry::Agents);
         self.session_preview = None;
@@ -5140,7 +5226,9 @@ impl Shell {
     }
 
     fn open_company_skills(&mut self, cx: &mut Context<Self>) {
-        self.company_skills = None;
+        if let Some(page) = &self.company_skills {
+            page.update(cx, |page, cx| page.revisit(cx));
+        }
         self.route = Route::Skills;
         self.nav.push(NavEntry::Skills);
         self.session_preview = None;
@@ -5150,7 +5238,9 @@ impl Shell {
     }
 
     fn open_company_connectors(&mut self, cx: &mut Context<Self>) {
-        self.company_connectors = None;
+        if let Some(page) = &self.company_connectors {
+            page.update(cx, |page, cx| page.revisit(cx));
+        }
         self.route = Route::Connectors;
         self.nav.push(NavEntry::Connectors);
         self.session_preview = None;
@@ -5293,6 +5383,9 @@ impl Shell {
         match entry {
             NavEntry::Home => {
                 self.route = Route::Home;
+                if let Some(home) = &self.company_home {
+                    home.update(cx, |page, cx| page.show_chat_home(cx));
+                }
                 self.state
                     .update(cx, |state, cx| state.select_chat(None, cx));
                 self.composer
@@ -8596,6 +8689,18 @@ impl Shell {
             .as_ref()
             .and_then(|home| home.read(cx).company_name())
             .unwrap_or_else(|| "Company OS".into());
+        let initial = company_name
+            .trim()
+            .chars()
+            .next()
+            .unwrap_or('C')
+            .to_uppercase()
+            .to_string();
+        let focus = self
+            .company_home
+            .as_ref()
+            .and_then(|page| page.read(cx).workspace_focus())
+            .unwrap_or_else(|| "Company workspace".into());
         let company_identity = div()
             .px(px(16.0))
             .pt(px(14.0))
@@ -8614,7 +8719,7 @@ impl Shell {
                     .justify_center()
                     .text_size(px(14.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("C"),
+                    .child(initial),
             )
             .child(
                 div()
@@ -8634,9 +8739,15 @@ impl Shell {
                         div()
                             .text_size(px(11.0))
                             .text_color(theme.text_muted)
-                            .child("Company workspace"),
+                            .truncate()
+                            .child(focus),
                     ),
             );
+        let in_inbox = matches!(self.route, Route::Home)
+            && self
+                .company_home
+                .as_ref()
+                .is_some_and(|h| h.read(cx).in_inbox());
         let home_row = div()
             .id("company-os-home-nav")
             .role(gpui::Role::Button)
@@ -8651,7 +8762,7 @@ impl Shell {
             .items_center()
             .gap(px(8.0))
             .cursor_pointer()
-            .bg(if matches!(self.route, Route::Home) {
+            .bg(if matches!(self.route, Route::Home) && !in_inbox {
                 crate::theme::glass_selected_bg()
             } else {
                 gpui::transparent_black()
@@ -8714,6 +8825,64 @@ impl Shell {
                     .text_color(theme.text)
                     .child("Lessons"),
             );
+        let reviews = self.company_home.as_ref().map_or(0, |page| {
+            let home = page.read(cx);
+            home.awaiting_review() + usize::from(home.checkin_due(cx))
+        });
+        let open_inbox = |shell: &mut Shell, cx: &mut Context<Shell>| {
+            shell.open_company_home(cx);
+            if let Some(home) = &shell.company_home {
+                home.update(cx, |page, cx| page.open_inbox(cx));
+            }
+        };
+        let inbox_row = div()
+            .id("company-os-inbox-nav")
+            .role(gpui::Role::Button)
+            .aria_label("Inbox")
+            .tab_index(0)
+            .mx(px(Theme::SPACE_SM))
+            .px(px(Theme::SPACE_SM))
+            .py(px(9.))
+            .rounded(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .cursor_pointer()
+            .bg(if in_inbox {
+                crate::theme::glass_selected_bg()
+            } else {
+                gpui::transparent_black()
+            })
+            .hover(|style| style.bg(theme.glass_hover()))
+            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .on_click(cx.listener(move |this, _, _, cx| open_inbox(this, cx)))
+            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    cx.stop_propagation();
+                    open_inbox(this, cx);
+                }
+            }))
+            .child(
+                icon(icons::FOLDER_WITH_FILES)
+                    .size(px(16.))
+                    .text_color(theme.text_muted),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child("Inbox"),
+            )
+            .when(reviews > 0, |row| {
+                row.child(
+                    div()
+                        .ml_auto()
+                        .text_size(px(12.))
+                        .text_color(theme.accent)
+                        .child(reviews.to_string()),
+                )
+            });
         let workflows_row = div()
             .id("company-os-workflows-nav")
             .role(gpui::Role::Button)
@@ -9042,9 +9211,10 @@ impl Shell {
             // window above this column.)
             .child(company_identity)
             .child(home_row)
-            .child(lessons_row)
+            .child(inbox_row)
             .child(workflows_row)
             .child(agents_row)
+            .child(lessons_row)
             .child(connectors_row)
             .child(skills_row)
             .child(
@@ -10403,6 +10573,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.keystroke.key == "escape" && self.selection_ask.take().is_some() {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if event.keystroke.key == "escape" && self.sidebar_session_transfer.is_some() {
             cx.stop_active_drag(window);
             self.cancel_sidebar_session_transfer(cx);
@@ -10493,6 +10668,7 @@ impl Shell {
     ) -> Vec<AnyElement> {
         let theme = Theme::of(cx).for_popup();
         let mut overlays: Vec<AnyElement> = Vec::new();
+        overlays.extend(self.selection_ask_button(cx));
 
         if let Some(menu_state) = self.chat_menu.get().cloned() {
             let chat_id = menu_state.chat_id;
@@ -11093,16 +11269,33 @@ impl Shell {
                 .into_any_element();
         }
 
-        if matches!(self.route, Route::Home) {
+        let company_route = matches!(
+            self.route,
+            Route::Home
+                | Route::Lessons
+                | Route::Workflows
+                | Route::Connectors
+                | Route::Skills
+                | Route::Agents
+        );
+        if company_route {
             if self.company_home.is_none() {
                 let state = self.state.clone();
                 let composer = self.composer.clone();
-                composer.update(cx, |composer, cx| composer.prepare_company_work(cx));
+                if self.route == Route::Home {
+                    composer.update(cx, |composer, cx| composer.prepare_company_work(cx));
+                }
                 let page = cx.new(|cx| CompanyHomePage::new(state, composer, cx));
                 self.company_home_sub = Some(cx.subscribe_in(
                     &page,
                     window,
                     |this: &mut Shell, _, event: &CompanyHomeEvent, window, cx| match event {
+                        CompanyHomeEvent::WorkspaceUpdated => this.workspace_updated(cx),
+                        CompanyHomeEvent::ReturnToChat => {
+                            if this.route != Route::Home {
+                                this.open_company_home(cx);
+                            }
+                        }
                         CompanyHomeEvent::OpenEvidence(activity) => {
                             this.open_evidence_surface(activity.clone(), cx)
                         }
@@ -11155,6 +11348,8 @@ impl Shell {
                 ));
                 self.company_home = Some(page);
             }
+        }
+        if self.route == Route::Home {
             if let Some(action) = self.pending_company_control_action.take() {
                 self.company_home
                     .as_ref()
@@ -11172,6 +11367,21 @@ impl Shell {
                         .clone(),
                 )
                 .into_any_element();
+        }
+
+        if company_route
+            && let Some(home) = &self.company_home
+            && home.read(cx).authorized_id().is_none()
+        {
+            let title = match self.route {
+                Route::Workflows => "Workflows",
+                Route::Lessons => "Lessons",
+                Route::Agents => "Agents",
+                Route::Skills => "Skills",
+                Route::Connectors => "Connectors",
+                _ => "Workspace",
+            };
+            return home.update(cx, |page, cx| page.workspace_access(title, cx));
         }
 
         if matches!(self.route, Route::Lessons) {
@@ -11193,7 +11403,15 @@ impl Shell {
         if matches!(self.route, Route::Workflows) {
             if self.company_workflows.is_none() {
                 let state = self.state.clone();
-                self.company_workflows = Some(cx.new(|cx| WorkflowStoryPage::new(state, cx)));
+                let seed = self
+                    .workflow_seed
+                    .clone()
+                    .filter(|d| Some(&d.company_id) == self.company_scope.as_ref());
+                self.company_workflows = Some(cx.new(|cx| match seed {
+                    Some(snapshot) => WorkflowStoryPage::with_dashboard(state, snapshot, cx),
+                    None => WorkflowStoryPage::new(state, cx),
+                }));
+                self.sync_company_work(cx);
             }
             return div()
                 .size_full()
@@ -11256,8 +11474,7 @@ impl Shell {
 
         if matches!(self.route, Route::Connectors) {
             if self.company_connectors.is_none() {
-                let state = self.state.clone();
-                self.company_connectors = Some(cx.new(|cx| ConnectorsPage::new(state, cx)));
+                self.company_connectors = Some(self.make_connectors(cx));
             }
             return div()
                 .size_full()
@@ -13784,9 +14001,14 @@ impl Render for Shell {
             .on_drop::<SidebarSessionDrag>(cx.listener(|this, _, _, cx| {
                 this.cancel_sidebar_session_transfer(cx);
             }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.begin_selection_ask(cx)),
+            )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
+                    this.finish_selection_ask(event.position, cx);
                     if this.sidebar_session_transfer.is_some() {
                         cx.notify();
                     }
@@ -16355,6 +16577,7 @@ mod exit_regressions {
             .update(cx, |shell, _, cx| {
                 shell.state.update(cx, |state, _| {
                     state.apply_spaces(vec![zeron_proto::Space {
+                        repository_id: None,
                         id: "repo".into(),
                         device_id: "local".into(),
                         path: "/repo".into(),
@@ -16631,6 +16854,7 @@ mod exit_regressions {
                 let project = dir.path().join("other-project");
                 shell.state.update(cx, |state, _| {
                     state.apply_spaces(vec![zeron_proto::Space {
+                        repository_id: None,
                         id: "other".into(),
                         device_id: "local".into(),
                         path: project.to_string_lossy().into_owned(),

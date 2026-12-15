@@ -153,6 +153,7 @@ async fn transcript_survives_open_racing_create_chat() {
                 CHAT,
                 SessionCommandPayload::Run {
                     request: RunRequest {
+                        execution_ceiling: None,
                         mcp: None,
                         prompt: "what's the codeword?".into(),
                         harness: None,

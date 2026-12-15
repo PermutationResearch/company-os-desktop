@@ -1,7 +1,22 @@
 use super::*;
 
 mod readiness;
+mod sources;
 use readiness::*;
+use zeron_rpc::RpcError;
+
+fn transient_catalog_error(error: &RpcError) -> bool {
+    match error {
+        RpcError::Transport(_) | RpcError::Closed => true,
+        RpcError::Failed(message) => {
+            message.starts_with("error sending request")
+                || message.starts_with("Company OS returned HTTP 5")
+                || message.contains("timed out")
+                || message.contains("connection is unavailable")
+        }
+        _ => false,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConnectorFilter {
@@ -400,7 +415,18 @@ impl ConnectorPalette {
 
 /// Native accounts, with custom infrastructure in a separate view. Availability,
 /// saved setup and a successful connection are distinct server-owned facts.
+#[derive(Clone, Copy)]
+enum ConnectorTab {
+    Accounts,
+    Sources,
+    Advanced,
+}
+
+// Return to the previous workspace without replaying a protected operation.
+impl gpui::EventEmitter<()> for ConnectorsPage {}
+
 pub struct ConnectorsPage {
+    sources: sources::SourceList,
     state: Entity<AppState>,
     projection: Option<CompanyConnectorsProjection>,
     selected: Option<String>,
@@ -466,6 +492,7 @@ impl ConnectorsPage {
             }
         });
         let mut page = Self {
+            sources: sources::SourceList::default(),
             state,
             projection: None,
             selected: None,
@@ -566,11 +593,26 @@ impl ConnectorsPage {
                     "Sign-in needed"
                 }
             }
-            ConnectorReadiness::Available => "Not connected",
+            ConnectorReadiness::Available => "Available",
+        }
+    }
+
+    fn select_tab(&mut self, tab: ConnectorTab, cx: &mut Context<Self>) {
+        match tab {
+            ConnectorTab::Sources => {
+                self.sources.visible = true;
+                self.load_sources(cx);
+            }
+            ConnectorTab::Accounts => self.set_view(false, cx),
+            ConnectorTab::Advanced => self.set_view(true, cx),
         }
     }
 
     fn set_view(&mut self, advanced: bool, cx: &mut Context<Self>) {
+        if self.sources.visible {
+            self.sources.visible = false;
+            cx.notify();
+        }
         if self.advanced_view == advanced {
             return;
         }
@@ -619,8 +661,14 @@ impl ConnectorsPage {
             .collect();
         // Only the canonical projection supplies entries. Familiar names do
         // not create unsupported connectors or accounts in the desktop.
-        connectors.sort_by_key(|connector| {
+        connectors.sort_by_cached_key(|connector| {
             (
+                match self.readiness(connector) {
+                    ConnectorReadiness::Attention => 0,
+                    ConnectorReadiness::Connected => 1,
+                    ConnectorReadiness::SetupSaved => 2,
+                    ConnectorReadiness::Available => 3,
+                },
                 match connector.key.as_str() {
                     "microsoft_365_mail" => 0,
                     "gmail_business" | "gmail" => 1,
@@ -634,8 +682,13 @@ impl ConnectorsPage {
 
     fn ensure_selection(&mut self, cx: &Context<Self>) {
         let visible = self.visible_connectors(cx);
+        let preserve_pending =
+            self.loading && self.selected.is_some() && self.selected_connector().is_none();
         let selected =
-            selected_service_after_refresh(self.selected.as_deref(), &visible, self.loading);
+            selected_service_after_refresh(self.selected.as_deref(), &visible, preserve_pending);
+        if selected.is_none() {
+            self.compact_detail = false;
+        }
         if selected != self.selected {
             self.selected = selected;
             self.pending_trust = None;
@@ -673,6 +726,15 @@ impl ConnectorsPage {
             host_connector.native_runtime = "executor_mcp".into();
             executor_connector_spec(&host_connector)
         })
+    }
+
+    pub(crate) fn revisit(&mut self, cx: &mut Context<Self>) {
+        if self.sources.visible {
+            self.load_sources(cx);
+        }
+        if !self.loading && !self.action_loading && !self.sign_in_active() {
+            self.refresh(cx);
+        }
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -763,40 +825,79 @@ impl ConnectorsPage {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
-        let Some(engine) = self.state.read(cx).engine().cloned() else {
-            self.error = Some("Connect the desktop to Company OS, then choose Refresh.".into());
-            cx.notify();
-            return;
-        };
         self.loading = true;
         self.error = None;
         self.load_task = Some(cx.spawn(async move |this, cx| {
-            let result = engine
-                .client()
-                .call(methods::READ_COMPANY_CONNECTORS, serde_json::json!({}))
-                .await;
-            let _ = this.update(cx, |page, cx| {
-                page.loading = false;
-                match result {
-                    Ok(value) => match serde_json::from_value::<CompanyConnectorsProjection>(value)
-                    {
+            // The desktop engine and the API can become ready at different times.
+            // Re-acquire the handle on each attempt. Never replay an account action.
+            let mut delays = [250, 500, 1000, 2000, 4000, 8000, 12000, 15000].into_iter();
+            loop {
+                let Ok(engine) = this.update(cx, |page, cx| page.state.read(cx).engine().cloned())
+                else {
+                    return;
+                };
+                let result = match engine {
+                    Some(engine) => {
+                        engine
+                            .client()
+                            .call(methods::READ_COMPANY_CONNECTORS, serde_json::json!({}))
+                            .await
+                    }
+                    None => Err(RpcError::Closed),
+                };
+                if result
+                    .as_ref()
+                    .is_err_and(|err| transient_catalog_error(err))
+                    && let Some(ms) = delays.next()
+                {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(ms))
+                        .await;
+                    continue;
+                }
+                let _ = this.update(cx, |page, cx| {
+                    page.loading = false;
+                    let projection = result
+                        .map_err(|error| {
+                            if transient_catalog_error(&error) {
+                                "Couldn’t load accounts. Try again in a moment."
+                            } else {
+                                connector_error_message(&error.to_string())
+                            }
+                        })
+                        .and_then(|value| {
+                            serde_json::from_value::<CompanyConnectorsProjection>(value)
+                                .map_err(|_| "Couldn’t read the connector list. Try again.")
+                        });
+                    match projection {
                         Ok(projection) => {
+                            if page
+                                .projection
+                                .as_ref()
+                                .is_some_and(|old| old.company_id != projection.company_id)
+                            {
+                                *page = Self::new(page.state.clone(), cx);
+                                cx.notify();
+                                return;
+                            }
                             page.projection = Some(projection);
                             page.ensure_selection(cx);
+                            if page.registry_task.is_none() || page.registry_error.is_some() {
+                                page.load_registry(cx);
+                            }
                         }
-                        Err(_) => {
-                            page.error = Some(
-                                "The connector list could not be read. Refresh to try again."
-                                    .into(),
-                            )
+                        Err(message) => {
+                            page.projection = None;
+                            page.registry_task = None;
+                            page.registry = None;
+                            page.ensure_selection(cx);
+                            page.error = Some(message.into());
                         }
-                    },
-                    Err(error) => {
-                        page.error = Some(connector_error_message(&error.to_string()).into())
                     }
-                }
-                cx.notify();
-            });
+                    cx.notify();
+                });
+                break;
+            }
         }));
         cx.notify();
     }
@@ -912,7 +1013,7 @@ impl ConnectorsPage {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             if let Some(sign_in) = self.sign_in.as_mut() {
                 sign_in.status = ConnectorSignInStatus::Error;
-                sign_in.message = "Connect the desktop to Company OS, then retry sign-in.".into();
+                sign_in.message = "Sign-in couldn’t start. Try again in a moment.".into();
             }
             cx.notify();
             return;
@@ -1772,6 +1873,22 @@ impl ConnectorsPage {
                     ));
                 }
             }
+            if status == ConnectorSignInStatus::Saved
+                && self.readiness(&sign_in.connector) == ConnectorReadiness::Connected
+            {
+                actions = actions.child(self.button(
+                    "company-connector-return-to-work",
+                    "Return to work",
+                    true,
+                    true,
+                    cx,
+                    |this, cx| {
+                        this.sign_in = None;
+                        cx.emit(());
+                        cx.notify();
+                    },
+                ));
+            }
             actions = actions.child(self.button(
                 "company-connector-sign-in-dismiss",
                 "Dismiss",
@@ -2337,30 +2454,27 @@ impl ConnectorsPage {
         panel.into_any_element()
     }
 
-    fn render_advanced(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn view_tab(&self, tab: ConnectorTab, cx: &mut Context<Self>) -> AnyElement {
         let p = ConnectorPalette::new(cx);
-        div().flex().flex_col().gap(px(12.0))
-            .child(div().text_size(px(16.0)).font_weight(gpui::FontWeight::MEDIUM)
-                .child("Developer setup"))
-            .child(div().text_size(px(13.0)).line_height(px(20.0)).text_color(p.muted)
-                .child("Choose a saved connector to review its configuration, or add a custom MCP server. Source trust and tool permissions are reviewed separately."))
-            .into_any_element()
-    }
-
-    fn view_tab(&self, advanced: bool, cx: &mut Context<Self>) -> AnyElement {
-        let p = ConnectorPalette::new(cx);
-        let active = self.advanced_view == advanced;
-        let label = if advanced {
-            "Advanced · Developer"
-        } else {
-            "Accounts"
+        let (id, label, active) = match tab {
+            ConnectorTab::Accounts => (
+                "company-connectors-accounts-view",
+                "Accounts",
+                !self.advanced_view && !self.sources.visible,
+            ),
+            ConnectorTab::Sources => (
+                "company-connectors-sources-view",
+                "Data sources",
+                self.sources.visible,
+            ),
+            ConnectorTab::Advanced => (
+                "company-connectors-advanced-view",
+                "Developer",
+                self.advanced_view && !self.sources.visible,
+            ),
         };
         div()
-            .id(if advanced {
-                "company-connectors-advanced-view"
-            } else {
-                "company-connectors-accounts-view"
-            })
+            .id(id)
             .role(gpui::Role::Button)
             .aria_label(label)
             .aria_description(if active { "Selected view" } else { "" })
@@ -2377,11 +2491,11 @@ impl ConnectorsPage {
             .text_color(if active { p.ink } else { p.muted })
             .cursor_pointer()
             .hover(move |style| style.text_color(p.ink))
-            .on_click(cx.listener(move |this, _, _, cx| this.set_view(advanced, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.select_tab(tab, cx)))
             .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
                     cx.stop_propagation();
-                    this.set_view(advanced, cx);
+                    this.select_tab(tab, cx);
                 }
             }))
             .child(label)
@@ -2523,7 +2637,7 @@ impl ConnectorsPage {
         let p = ConnectorPalette::new(cx);
         let active = self.filter == filter;
         let label = if !self.advanced_view && filter == ConnectorFilter::Available {
-            "Not connected"
+            "To set up"
         } else {
             filter.label()
         };
@@ -2536,10 +2650,11 @@ impl ConnectorsPage {
             .aria_label(label)
             .aria_description(if active { "Selected filter" } else { "" })
             .tab_index(0)
-            .px(px(9.0))
-            .py(px(5.0))
+            .px(px(11.0))
+            .py(px(8.0))
             .rounded(px(5.0))
             .when(active, |el| el.bg(p.wash))
+            .focus_visible(|style| style.bg(p.hover).border_1().border_color(p.muted))
             .text_size(px(12.0))
             .text_color(if active { p.ink } else { p.muted })
             .cursor_pointer()
@@ -2566,20 +2681,31 @@ impl Render for ConnectorsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_sign_in_setup(cx);
         let p = ConnectorPalette::new(cx);
-        let advanced = self.advanced_view;
+        let sources = self.sources.visible;
+        let advanced = self.advanced_view && !sources;
         let directory = advanced && self.show_directory;
         let adding = advanced && self.show_add && !directory;
+        let refreshing = if sources {
+            self.sources.task.is_some()
+        } else {
+            self.directory_loading
+        };
+        let refresh_enabled = !refreshing && (sources || (!self.loading && !self.action_loading));
         // At compact widths, preserve list → detail navigation and leave room
         // for the shell. Forms and provider approval remain separate surfaces.
         let compact = f32::from(window.viewport_size().width) < 1000.0;
         let show_list = !compact || !self.compact_detail;
         let visible = self.visible_connectors(cx);
+        let initial = self.projection.is_none();
+        let pending = self.loading && initial;
+        let failed = initial && self.error.is_some();
         let selected = self
             .selected_connector()
             .filter(|connector| self.is_account(connector) != advanced);
         let sign_in_elsewhere = self.sign_in.as_ref().is_some_and(|sign_in| {
-            sign_in.status.active()
-                && (directory
+            (sign_in.status.active() || sign_in.status == ConnectorSignInStatus::Saved)
+                && (sources
+                    || directory
                     || adding
                     || (compact && !self.compact_detail)
                     || selected
@@ -2590,6 +2716,7 @@ impl Render for ConnectorsPage {
         for connector in &visible {
             let key = connector.key.clone();
             let key_selection = key.clone();
+            let row_id = format!("company-connector-{key}");
             let active = self.selected.as_deref() == Some(key.as_str());
             let readiness = self.readiness(connector);
             let status = if advanced {
@@ -2613,7 +2740,8 @@ impl Render for ConnectorsPage {
             });
             rows.push(
                 div()
-                    .id(SharedString::from(format!("company-connector-{key}")))
+                    .id(SharedString::from(row_id.clone()))
+                    .debug_selector(move || row_id.clone())
                     .role(gpui::Role::Button)
                     .aria_label(SharedString::from(match identity.as_deref() {
                         Some(identity) => {
@@ -2631,6 +2759,7 @@ impl Render for ConnectorsPage {
                     .py(px(14.0))
                     .rounded(px(6.0))
                     .when(active, |el| el.bg(p.wash))
+                    .focus_visible(|style| style.border_1().border_color(p.muted))
                     .cursor_pointer()
                     .hover(move |style| style.bg(p.hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2691,26 +2820,16 @@ impl Render for ConnectorsPage {
                     .into_any_element(),
             );
         }
+        let searching = !self.search.read(cx).text().trim().is_empty();
+        let filtered = searching || self.filter != ConnectorFilter::All;
         let empty = match self.filter {
-            ConnectorFilter::Connected if advanced => {
-                "No checked developer connections match this search."
-            }
-            ConnectorFilter::Connected => {
-                "No connected accounts match. Choose All to connect an account."
-            }
-            ConnectorFilter::SetupSaved => "No saved setups match this search.",
-            ConnectorFilter::Available if advanced => {
-                "No available developer connectors match this search."
-            }
-            ConnectorFilter::Available => "No unconnected accounts match this search.",
+            _ if searching => "No matching connectors. Try a different name.",
+            ConnectorFilter::Connected => "No verified connections yet.",
+            ConnectorFilter::SetupSaved => "No saved setups.",
+            ConnectorFilter::Available => "No services left to set up.",
             ConnectorFilter::Attention => "No connections need attention.",
-            ConnectorFilter::All if advanced => "No developer connectors match this search.",
-            ConnectorFilter::All if self.search.read(cx).text().trim().is_empty() => {
-                "No account connectors are available on this installation yet."
-            }
-            ConnectorFilter::All => {
-                "No account connectors match. Try another name or email address."
-            }
+            ConnectorFilter::All if advanced => "Add a server or browse the community directory.",
+            ConnectorFilter::All => "No account services are enabled for this company.",
         };
         let list = div()
             .id("company-connectors-registry-scroll")
@@ -2719,9 +2838,37 @@ impl Render for ConnectorsPage {
             .h_full()
             .overflow_y_scroll()
             .py(px(12.0))
-            .when(!compact, |el| el.w(px(252.0)).flex_shrink_0().pr(px(12.0)))
-            .when(compact, |el| el.w_full())
-            .when(rows.is_empty(), |el| {
+            .when(!compact && !rows.is_empty(), |el| {
+                el.w(px(252.0)).flex_shrink_0().pr(px(12.0))
+            })
+            .when(compact || rows.is_empty(), |el| el.w_full())
+            .when(pending, |el| {
+                el.child(
+                    div()
+                        .debug_selector(|| "connector-list-loading".to_owned())
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .px(px(10.0))
+                        .py(px(14.0))
+                        .text_size(px(13.0))
+                        .text_color(p.muted)
+                        .child(if advanced {
+                            "Checking servers…"
+                        } else {
+                            "Checking accounts…"
+                        })
+                        .children([112., 150., 100.].into_iter().map(|width| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(12.))
+                                .child(div().size(px(24.)).rounded(px(6.)).bg(p.wash))
+                                .child(div().w(px(width)).h(px(10.)).rounded(px(5.)).bg(p.wash))
+                        })),
+                )
+            })
+            .when(rows.is_empty() && !initial, |el| {
                 el.child(
                     div()
                         .px(px(10.0))
@@ -2729,10 +2876,21 @@ impl Render for ConnectorsPage {
                         .text_size(px(13.0))
                         .line_height(px(20.0))
                         .text_color(p.muted)
-                        .child(if self.loading && self.projection.is_none() {
-                            "Loading connectors…"
-                        } else {
-                            empty
+                        .child(empty)
+                        .when(filtered, |el| {
+                            el.child(div().flex().mt(px(12.)).child(self.button(
+                                "company-connectors-clear",
+                                "Show all",
+                                false,
+                                true,
+                                cx,
+                                |this, cx| {
+                                    this.filter = ConnectorFilter::All;
+                                    this.search.update(cx, |input, cx| input.set_text("", cx));
+                                    this.ensure_selection(cx);
+                                    cx.notify();
+                                },
+                            )))
                         }),
                 )
             })
@@ -2749,13 +2907,22 @@ impl Render for ConnectorsPage {
                             .child(div().text_size(px(22.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Connectors"))
                             .child(self.button(
                                 "company-connectors-refresh",
-                                if self.loading || self.directory_loading { "Refreshing…" } else { "Refresh" },
-                                false, !self.loading && !self.directory_loading && !self.action_loading, cx,
-                                |this, cx| { this.notice = None; this.refresh(cx); },
+                                if refreshing { "Refreshing…" } else if !sources && failed { "Try again" } else { "Refresh" },
+                                false, refresh_enabled, cx,
+                                |this, cx| {
+                                    if this.sources.visible {
+                                        this.load_sources(cx);
+                                    } else {
+                                        this.notice = None;
+                                        this.refresh(cx);
+                                    }
+                                },
                             )),
                     )
-                    .child(div().flex().flex_shrink_0().gap(px(24.0))
-                        .child(self.view_tab(false, cx)).child(self.view_tab(true, cx)))
+                    .child(div().flex().flex_wrap().flex_shrink_0().gap(px(20.0))
+                        .child(self.view_tab(ConnectorTab::Accounts, cx))
+                        .child(self.view_tab(ConnectorTab::Sources, cx))
+                        .child(self.view_tab(ConnectorTab::Advanced, cx)))
                     .when(advanced, |el| el.child(
                         div().flex().flex_col().flex_shrink_0().gap(px(12.0))
                             .child(div().text_size(px(13.0)).line_height(px(20.0)).text_color(p.muted)
@@ -2788,20 +2955,22 @@ impl Render for ConnectorsPage {
                                         cx.notify();
                                     },
                                 )))
-                            .when_some(self.registry_error.clone(), |el, error| el.child(
+                            .when_some(self.registry_error.clone().filter(|_| !initial && !self.loading), |el, error| el.child(
                                 div().text_size(px(13.0)).line_height(px(20.0)).text_color(p.red).child(error))),
                     ))
                     // A pending sign-in stays cancellable when browsing another
                     // connector or returning to the compact list. It appears
                     // inline once, when its own detail is visible.
                     .when(sign_in_elsewhere, |el| el.child(self.render_sign_in(cx)))
-                    .when_some(self.error.clone(), |el, error| el.child(
-                        div().flex_shrink_0().text_size(px(13.0)).line_height(px(20.0)).text_color(p.red).child(error)))
-                    .when_some(self.notice.clone(), |el, notice| el.child(
+                    .when(sources, |el| el.child(self.render_sources(cx)))
+                    .when_some(self.error.clone().filter(|_| !sources), |el, error| el.child(
+                        div().debug_selector(|| "connector-load-error".to_owned())
+                            .flex_shrink_0().text_size(px(13.0)).line_height(px(20.0)).text_color(p.red).child(error)))
+                    .when_some(self.notice.clone().filter(|_| !sources), |el, notice| el.child(
                         div().flex_shrink_0().text_size(px(13.0)).line_height(px(20.0)).text_color(p.muted).child(notice)))
                     .when(self.action_loading, |el| el.child(
                         div().flex_shrink_0().text_size(px(12.0)).text_color(p.muted).child("Working…")))
-                    .when(!directory && !adding && show_list, |el| el.child(
+                    .when(!sources && !directory && !adding && show_list && !failed, |el| el.child(
                         div().flex_shrink_0().flex().flex_col().gap(px(10.0))
                             .child(div().w_full().min_w_0().min_h(px(36.0)).px(px(10.0)).rounded(px(6.0))
                                 .border_1().border_color(p.border).child(self.search.clone()))
@@ -2811,7 +2980,7 @@ impl Render for ConnectorsPage {
                                     .into_iter().filter(|filter| advanced || *filter != ConnectorFilter::SetupSaved)
                                     .map(|filter| self.filter_chip(filter, cx)))),
                     ))
-                    .when(!directory && !adding && compact && self.compact_detail, |el| el.child(
+                    .when(!sources && !directory && !adding && compact && self.compact_detail, |el| el.child(
                         div().flex().flex_shrink_0().child(self.button(
                             "company-connectors-back", if advanced { "‹ Developer connectors" } else { "‹ Accounts" },
                             false, true, cx, |this, cx| { this.compact_detail = false; cx.notify(); },
@@ -2822,20 +2991,14 @@ impl Render for ConnectorsPage {
                             .overflow_y_scroll().border_t_1().border_color(p.border).pt(px(20.0))
                             .child(if directory { self.render_directory(cx) } else { self.render_add_panel(cx) }),
                     ))
-                    .when(!directory && !adding, |el| el.child(
+                    .when(!sources && !directory && !adding, |el| el.child(
                         div().flex_1().min_h_0().min_w_0().flex().border_t_1().border_color(p.border)
                             .when(show_list, |el| el.child(list))
-                            .when(!compact || self.compact_detail, |el| el.child(
+                            .when((!compact || self.compact_detail) && selected.is_some(), |el| el.child(
                                 div().id("company-connectors-selected-scroll").flex_1().min_w_0().min_h_0()
                                     .h_full().overflow_y_scroll().py(px(24.0))
                                     .when(!compact, |el| el.pl(px(28.0)).pr(px(8.0)).border_l_1().border_color(p.border))
-                                    .when_some(selected.as_ref(), |el, connector| el.child(self.render_service_detail(connector, cx)))
-                                    .when(selected.is_none(), |el| {
-                                        if advanced { el.child(self.render_advanced(cx)) } else {
-                                            el.child(div().text_size(px(14.0)).text_color(p.muted)
-                                                .child("Choose an account connector to get started."))
-                                        }
-                                    }),
+                                    .when_some(selected.as_ref(), |el, connector| el.child(self.render_service_detail(connector, cx))),
                             )),
                     )),
             )
@@ -2862,7 +3025,7 @@ fn connector_accounts(
                 } else if show_permissions {
                     "The provider will show the requested permissions before you approve sign-in."
                 } else {
-                    "Not connected"
+                    "Sign in to choose which account to use."
                 }),
         ).into_any_element();
     }
@@ -2926,7 +3089,15 @@ fn connector_accounts(
                                 p.muted
                             })
                             .child(label),
-                    ),
+                    )
+                    .when_some(account.last_success_at.as_deref(), |el, time| {
+                        el.child(div().text_size(px(12.0)).text_color(p.muted)
+                            .child(format!("Last successful access · {}", checked_time(time))))
+                    })
+                    .when_some(account.last_failure_at.as_deref().filter(|_| attention), |el, time| {
+                        el.child(div().text_size(px(12.0)).text_color(p.red)
+                            .child(format!("Last failed access · {}", checked_time(time))))
+                    }),
             );
         }
     }
@@ -3044,6 +3215,63 @@ mod tests {
             last_failure_at: None,
             last_error: None,
         }
+    }
+
+    #[gpui::test]
+    fn connectors_wait_for_the_engine_before_offering_recovery(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(Theme::default());
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let state = cx.new(|_| AppState::new());
+            ConnectorsPage::new(state, cx)
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("connector-list-loading").is_some());
+        assert!(cx.debug_bounds("connector-load-error").is_none());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("connector-list-loading").is_some());
+    }
+
+    #[gpui::test]
+    fn company_accounts_precede_unconfigured_email_services(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(Theme::default());
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let state = cx.new(|_| AppState::new());
+            let mut page = ConnectorsPage::new(state, cx);
+            page.load_task = None;
+            page.loading = false;
+            let mut checked = account();
+            checked.last_success_at = Some("2026-12-05T10:00:00Z".into());
+            let mut available = service();
+            available.key = "microsoft_365_mail".into();
+            available.provider_key = "microsoft_graph".into();
+            page.projection = Some(CompanyConnectorsProjection {
+                schema: "test".into(),
+                company_id: "demo".into(),
+                connectors: vec![available, service()],
+                accounts: vec![checked],
+                active_sessions: 0,
+                active_triggers: 0,
+                mcp_gateway_configured: false,
+            });
+            page
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let checked = cx.debug_bounds("company-connector-gmail_business").unwrap();
+        let available = cx
+            .debug_bounds("company-connector-microsoft_365_mail")
+            .unwrap();
+        assert!(checked.top() < available.top());
     }
 
     #[test]

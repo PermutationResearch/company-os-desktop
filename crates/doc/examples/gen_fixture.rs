@@ -74,6 +74,7 @@ fn main() {
             prompt: "also run clippy".into(),
             message_id: None,
         },
+        outside_agent: None,
         issued_by: "device-rust".into(),
         issued_at: 1_700_000_002_000,
         based_on: None,

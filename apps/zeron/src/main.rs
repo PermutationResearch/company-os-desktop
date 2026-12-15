@@ -313,7 +313,13 @@ fn main() -> anyhow::Result<()> {
                     None
                 }
             };
-            if let Some(stack) = company_os_stack.as_ref() {
+            // The managed launcher owns the health check and supervises its
+            // child. Let people use the local composer while it starts. An
+            // attached API has already passed the probe in start().
+            if let Some(stack) = company_os_stack
+                .as_ref()
+                .filter(|s| s.mode == CompanyOsStackMode::Installer)
+            {
                 if let Err(error) = stack.wait_for_readiness() {
                     tracing::error!(%error, log = %company_os_stack_log_path().display(), "Company OS did not become ready; opening recovery UI");
                     let snapshot = if error.kind() == std::io::ErrorKind::TimedOut {
@@ -643,10 +649,8 @@ impl CompanyOsStack {
         let _ = child.wait();
     }
 
-    /// The launcher owns the API health gate. Do not construct the customer
-    /// window until it has confirmed readiness; otherwise the first projections
-    /// race port 3847 and render raw transport errors while the managed runtime
-    /// is still starting. The launcher remains alive as the supervisor.
+    /// The packaged installer must finish provisioning before first use.
+    /// Managed workspaces can already draft locally during the health check.
     fn wait_for_readiness(&self) -> std::io::Result<()> {
         let health_addr = company_os_health_addr()?;
         let wait_secs = company_os_wait_secs_value(std::env::var_os(COMPANY_OS_WAIT_SECS_ENV))

@@ -88,6 +88,7 @@ impl TaskReadError {
 fn read_error(error: RpcError) -> TaskReadError {
     match error {
         RpcError::Closed | RpcError::Transport(_) => TaskReadError::Connection,
+        RpcError::Capability(_) => TaskReadError::UpdateRequired,
         RpcError::UnknownMethod(_) => TaskReadError::UpdateRequired,
         RpcError::BadParams(_) => TaskReadError::Invalid,
         RpcError::Failed(message) => match message.as_str() {

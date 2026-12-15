@@ -588,6 +588,7 @@ impl SessionCore {
         let entry = SessionCommandEntry {
             id: crate::new_id(),
             payload,
+            outside_agent: None,
             issued_by: device_id.to_owned(),
             issued_at: now,
             based_on: self.last_entry_id().map(|turn_id| CommandBasedOn {
@@ -1068,6 +1069,7 @@ impl SessionHandle {
                     resume: None,
                     attachments: refs.clone(),
                     worktree: request.worktree.clone(),
+                    execution_ceiling: None,
                     mcp: None,
                 };
                 self.core.queue_command(

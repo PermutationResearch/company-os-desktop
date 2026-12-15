@@ -272,23 +272,43 @@ fn read_cached_models_from_db(path: &Path) -> rusqlite::Result<Vec<CachedRow>> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    let mut statement = connection.prepare("SELECT provider_id, models FROM model_cache")?;
+    // OMP keeps the old unversioned catalog alongside client-version snapshots.
+    // Do not union them: retired models can still pass a subscription probe.
+    let schema = connection.prepare("SELECT * FROM model_cache LIMIT 0")?;
+    let versioned =
+        schema.column_index("updated_at").is_ok() && schema.column_index("authoritative").is_ok();
+    let mut statement = connection.prepare(if versioned {
+        "SELECT provider_id, models FROM model_cache
+         WHERE authoritative = 1 OR provider_id NOT LIKE 'openai-codex%'
+         ORDER BY updated_at DESC, provider_id DESC"
+    } else {
+        "SELECT provider_id, models FROM model_cache"
+    })?;
+    let mut codex_loaded = false;
     let mut rows = Vec::new();
     let cached_rows = statement.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
     for cached_row in cached_rows {
         let (provider_id, models) = cached_row?;
-        let Some(row_provider_kind) = provider_kind(&provider_id, None) else {
+        let provider_id = if versioned && codex_snapshot(&provider_id) {
+            "openai-codex"
+        } else {
+            &provider_id
+        };
+        let Some(row_provider_kind) = provider_kind(provider_id, None) else {
             continue;
         };
+        if row_provider_kind == ProviderKind::Codex && codex_loaded {
+            continue;
+        }
         let Ok(models) = serde_json::from_str::<Vec<CachedModel>>(&models) else {
             continue;
         };
         for model in models {
             let model_provider =
                 (!model.provider.trim().is_empty()).then(|| model.provider.clone());
-            let Some(model_provider_kind) = provider_kind(&provider_id, model_provider.as_deref())
+            let Some(model_provider_kind) = provider_kind(provider_id, model_provider.as_deref())
             else {
                 continue;
             };
@@ -297,7 +317,11 @@ fn read_cached_models_from_db(path: &Path) -> rusqlite::Result<Vec<CachedRow>> {
             if model_provider_kind != row_provider_kind {
                 continue;
             }
+            if model_provider_kind == ProviderKind::Codex && model.id.starts_with("gpt-image-") {
+                continue;
+            }
             if let Some(model) = qualify_cached(model, model_provider_kind) {
+                codex_loaded |= model_provider_kind == ProviderKind::Codex;
                 rows.push(CachedRow {
                     provider_kind: model_provider_kind,
                     model,
@@ -306,6 +330,15 @@ fn read_cached_models_from_db(path: &Path) -> rusqlite::Result<Vec<CachedRow>> {
         }
     }
     Ok(rows)
+}
+
+fn codex_snapshot(key: &str) -> bool {
+    let Some(suffix) = key.strip_prefix("openai-codex:") else {
+        return false;
+    };
+    let version = suffix.strip_prefix("models-v2:").unwrap_or(suffix);
+    let mut parts = version.split('.');
+    (0..3).all(|_| parts.next().is_some_and(|s| s.parse::<u32>().is_ok())) && parts.next().is_none()
 }
 
 fn provider_kind(provider_id: &str, model_provider: Option<&str>) -> Option<ProviderKind> {
@@ -505,6 +538,34 @@ mod tests {
                 .any(|model| model.id.starts_with("anthropic/"))
         );
         assert!(models.iter().all(|model| model.id != "default"));
+    }
+
+    #[test]
+    fn newest_authoritative_codex_catalog_replaces_retired_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE model_cache(provider_id TEXT, updated_at INTEGER, authoritative INTEGER, models TEXT);
+            INSERT INTO model_cache VALUES
+              ('openai-codex', 1, 1, '[{"id":"gpt-retired"}]'),
+              ('openai-codex:0.172.0', 2, 1, '[{"id":"gpt-previous"}]'),
+              ('openai-codex:models-v2:0.177.4', 3, 1,
+                '[{"provider":"openai-codex","id":"gpt-current"},{"id":"gpt-image-2"},{"id":"wrong","provider":"anthropic"}]'),
+              ('openai-codex:models-v2:0.178.0', 4, 0, '[{"id":"unconfirmed"}]'),
+              ('openai-codex:other', 5, 1, '[{"id":"unrelated"}]');"#,
+        )
+        .unwrap();
+        drop(db);
+
+        let rows = read_cached_models_from_db(&path).unwrap();
+        let catalog = models_with_cached_rows(vec![], rows);
+        let ids: Vec<_> = catalog
+            .iter()
+            .map(|m| m.id.as_str())
+            .filter(|id| id.starts_with("openai-codex/"))
+            .collect();
+        assert_eq!(ids, ["openai-codex/gpt-current"]);
     }
 
     #[test]

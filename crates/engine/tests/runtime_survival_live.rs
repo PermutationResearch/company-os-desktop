@@ -99,6 +99,7 @@ fn run(
     cwd: &str,
 ) -> RunRequest {
     RunRequest {
+        execution_ceiling: None,
         mcp: None,
         prompt: prompt.into(),
         harness: Some(harness),

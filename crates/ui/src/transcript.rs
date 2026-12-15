@@ -2316,9 +2316,16 @@ pub fn tool_activity_content(tool: &ToolItem) -> (&'static str, String) {
     (label, detail)
 }
 
-/// Strip the nested ACP/process preamble when a governed broker has already
-/// supplied the operator-facing cause. Other errors remain unchanged.
+/// Present a recovery action for a known admission failure, and strip nested
+/// ACP/process preambles when a broker supplied the operator-facing cause.
+/// This only changes the visible chip; the original transcript stays intact.
 fn actionable_error_message(message: &str) -> String {
+    if message.contains("OAuth session expired and could not be refreshed") {
+        return "Your model provider's sign-in expired. Sign in again or choose another ready model.".into();
+    }
+    if message.contains("Company OS run admission returned HTTP 401:") {
+        return "Chat authorization could not refresh. Reconnect to Company OS, check that you still have access to this company, then retry your message.".into();
+    }
     const BROKER_MARKER: &str = "Company OS provider broker:";
     let message = message
         .rsplit_once(BROKER_MARKER)
@@ -3280,6 +3287,7 @@ impl SavedViewportCache {
 
 pub struct Transcript {
     state: Entity<AppState>,
+    recovery_composer: Option<gpui::WeakEntity<crate::composer::Composer>>,
     list: ListState,
     rows: Vec<Row>,
     last_source: Option<(Option<String>, TranscriptReplayState, u64)>,
@@ -3648,6 +3656,91 @@ pub enum TranscriptEvent {
 impl gpui::EventEmitter<TranscriptEvent> for Transcript {}
 
 impl Transcript {
+    pub(crate) fn set_recovery_composer(
+        &mut self,
+        composer: gpui::WeakEntity<crate::composer::Composer>,
+    ) {
+        self.recovery_composer = Some(composer);
+    }
+
+    // Reuse only the human-visible text. Never forward attachment transport
+    // paths, agent metadata, review badges or a command from another chat.
+    fn recovery_prompt(&self, cx: &gpui::App) -> Option<(SharedString, bool)> {
+        let chat = self.chat_id.as_deref()?;
+        let state = self.state.read(cx);
+        let last = self.rows.last()?;
+        let reply = state.transcript.last()?;
+        if self.doc_override.is_some()
+            || state.selected_chat.as_deref() != Some(chat)
+            || reply.id != last.entry_id.as_ref()
+            || reply.role != MessageRole::Assistant
+            || reply.status == Some(MessageStatus::Streaming)
+            || !matches!(last.kind, RowKind::ErrorChip { .. })
+            || matches!(
+                state.indicator_for(chat, chrono::Utc::now()),
+                crate::state::Indicator::Working | crate::state::Indicator::AwaitingInput
+            )
+        {
+            return None;
+        }
+        self.rows
+            .iter()
+            .rev()
+            .find_map(|row| match &row.kind {
+                RowKind::User {
+                    text,
+                    attachments,
+                    badges,
+                    mentions,
+                    pending,
+                } => Some((
+                    text.clone(),
+                    *pending,
+                    !attachments.is_empty() || !badges.is_empty() || !mentions.is_empty(),
+                )),
+                _ => None,
+            })
+            .and_then(|(text, pending, has_context)| {
+                (!pending && !text.trim().is_empty()).then_some((text, has_context))
+            })
+    }
+
+    fn prepare_recovery(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(composer) = self
+            .recovery_composer
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+        else {
+            return;
+        };
+        let Some((prompt, _)) = self.recovery_prompt(cx) else {
+            return;
+        };
+        composer.update(cx, |composer, cx| {
+            if Some(composer.current_key.as_str()) != self.chat_id.as_deref()
+                || !composer.can_edit_queue_in_composer()
+                || composer.editing_queued.is_some()
+            {
+                return;
+            }
+            if composer.input.read(cx).text() != prompt.as_ref() {
+                if composer.has_draft(cx) || !composer.input.read(cx).text().is_empty() {
+                    composer.show_error(
+                        "Your draft is safe. Clear it to restore the previous message.",
+                        cx,
+                    );
+                    return;
+                }
+                composer
+                    .input
+                    .update(cx, |input, cx| input.set_text(prompt.to_string(), cx));
+            }
+            composer
+                .pickers()
+                .update(cx, |picker, cx| picker.open_ready_models(window, cx));
+        });
+    }
+
     pub(crate) fn set_workspace_link_handler(&mut self, handler: render::LinkUi) {
         self.workspace_link = Some(handler);
     }
@@ -3808,6 +3901,7 @@ impl Transcript {
             state,
             list,
             rows: Vec::new(),
+            recovery_composer: None,
             last_source: None,
             // Pre-set so `sync` never sees an attach edge — an override
             // instance must not reset (or re-pin) on selection changes.
@@ -6621,7 +6715,8 @@ impl Transcript {
                 } else {
                     px(Theme::TITLEBAR_HEIGHT)
                 };
-                let bottom = px(self.bottom_clearance + Theme::TRANSCRIPT_FADE_BAND);
+                // The fade band stays native: the surface fades across it.
+                let bottom = px(self.bottom_clearance);
                 if let Some(host) = openui_surfaces.get(&key).cloned() {
                     host.update(cx, |host, cx| {
                         host.set_vertical_occlusion(top, bottom, cx);
@@ -6708,7 +6803,8 @@ impl Transcript {
             } else {
                 px(Theme::TITLEBAR_HEIGHT)
             };
-            let bottom_occlusion = px(self.bottom_clearance + Theme::TRANSCRIPT_FADE_BAND);
+            // The fade band stays native: the surface fades across it.
+            let bottom_occlusion = px(self.bottom_clearance);
             if let Some(surface) = surfaces.get(&key).cloned() {
                 surface.update(cx, |surface, cx| {
                     if let Some(inline) = &mut surface.inline_visualization {
@@ -7923,7 +8019,14 @@ impl Transcript {
                 name,
                 mime_type,
             } => self.render_generated_image(&row.id, owner, path, name, mime_type, cx),
-            RowKind::ErrorChip { message } => error_chip(message.clone(), &theme),
+            RowKind::ErrorChip { message } => {
+                let recovery = if is_last && self.recovery_composer.is_some() {
+                    self.recovery_prompt(cx).map(|(_, context)| context)
+                } else {
+                    None
+                };
+                error_chip(message.clone(), &theme, recovery, cx)
+            }
             RowKind::ForkMarker { source_title, .. } => fork_marker(source_title.clone(), &theme),
         };
         // Diagram fences this row just requested start rendering after layout.
@@ -9253,7 +9356,12 @@ fn user_bubble_text(
 /// WRAPS instead of truncating: startup-crash errors carry the agent's exit
 /// status and stderr, and a one-line ellipsis was exactly what made
 /// zeronsh/comet#95 undiagnosable from the screenshot.
-fn error_chip(message: SharedString, theme: &Theme) -> AnyElement {
+fn error_chip(
+    message: SharedString,
+    theme: &Theme,
+    recovery: Option<bool>,
+    cx: &mut Context<Transcript>,
+) -> AnyElement {
     div()
         .py(px(4.0))
         .w_full()
@@ -9262,6 +9370,56 @@ fn error_chip(message: SharedString, theme: &Theme) -> AnyElement {
                 .overflow_hidden()
                 .w_full(),
         )
+        .when_some(recovery, |el, has_context| {
+            el.child(
+                div()
+                    .mt(px(8.))
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        div()
+                            .id("recover-with-model")
+                            .debug_selector(|| "recover-with-model".into())
+                            .role(gpui::Role::Button)
+                            .aria_label("Restore message text and choose a ready model")
+                            .tab_index(0)
+                            .rounded(px(8.))
+                            .px(px(12.))
+                            .py(px(8.))
+                            .cursor_pointer()
+                            .bg(theme.surface)
+                            .text_color(theme.text)
+                            .text_size(px(13.))
+                            .hover(|s| s.bg(theme.element_active))
+                            .focus_visible(|s| s.border_1().border_color(theme.accent))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.prepare_recovery(window, cx);
+                            }))
+                            .on_key_down(cx.listener(
+                                |this, event: &gpui::KeyDownEvent, window, cx| {
+                                    if matches!(
+                                        event.keystroke.key.as_str(),
+                                        "enter" | "space" | " "
+                                    ) {
+                                        cx.stop_propagation();
+                                        this.prepare_recovery(window, cx);
+                                    }
+                                },
+                            ))
+                            .child("Choose another model"),
+                    )
+                    .child(div().text_size(px(12.)).text_color(theme.text_muted).child(
+                        if has_context {
+                            "Restores text only. Reattach context before sending."
+                        } else {
+                            "Review the draft before sending again."
+                        },
+                    )),
+            )
+        })
         .into_any_element()
 }
 
@@ -10697,6 +10855,119 @@ mod tests {
             });
         });
     }
+
+    #[gpui::test]
+    fn failed_reply_recovery_preserves_existing_draft(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(Theme::dark());
+            crate::settings::init(crate::settings::UiSettings::default(), dir.path(), cx);
+            crate::composer::init(cx, Default::default());
+        });
+        let state = cx.new(|_| AppState::new());
+        let mut prompt = assistant(
+            "question",
+            MessageStatus::Complete,
+            vec![text_part("text", "Review quotes")],
+        );
+        prompt.role = MessageRole::User;
+        let reply = assistant(
+            "failed",
+            MessageStatus::Complete,
+            vec![error_part("error", "Rate limited")],
+        );
+        state.update(cx, |state, _| {
+            state.selected_chat = Some("review".into());
+            state.apply_transcript(vec![prompt, reply]);
+        });
+        let composer = cx.new(|cx| crate::composer::Composer::new(state.clone(), cx));
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let mut transcript = Transcript::new(state.clone(), cx);
+            transcript.set_recovery_composer(composer.downgrade());
+            transcript
+        });
+        let input = composer.read_with(cx, |composer, _| composer.input.clone());
+        input.update(cx, |field, cx| field.set_text("New work", cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear());
+        let button = cx
+            .debug_bounds("recover-with-model")
+            .expect("recovery action under error");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        input.read_with(cx, |field, _| assert_eq!(field.text(), "New work"));
+        input.update(cx, |field, cx| field.set_text("", cx));
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        input.read_with(cx, |field, _| assert_eq!(field.text(), "Review quotes"));
+        composer.read_with(cx, |composer, cx| {
+            assert!(composer.pickers().read(cx).is_open());
+            assert!(!composer.is_sending());
+        });
+    }
+
+    #[gpui::test]
+    fn terminal_error_reaches_transcript_without_user_interaction(cx: &mut gpui::TestAppContext) {
+        let state = cx.new(|_| AppState::new());
+        let transcript = cx.new(|cx| Transcript::new(state.clone(), cx));
+        let mut prompt = assistant(
+            "prompt",
+            MessageStatus::Complete,
+            vec![text_part("text", "Render an SVG")],
+        );
+        prompt.role = MessageRole::User;
+        let started = vec![prompt, assistant("reply", MessageStatus::Streaming, vec![])];
+        state.update(cx, |state, cx| {
+            state.selected_chat = Some("chat".into());
+            state
+                .receive_transcript_update(
+                    zeron_doc::TranscriptUpdate {
+                        frame: zeron_doc::TranscriptFrame::reset(&started),
+                        replay_baseline: None,
+                        context_usage: None,
+                    },
+                    cx,
+                )
+                .unwrap();
+        });
+        cx.run_until_parked();
+        transcript.read_with(cx, |view, _| assert_eq!(view.rows().len(), 1));
+
+        let message = "Provider connection interrupted. Please retry your message.";
+        let completed = vec![
+            started[0].clone(),
+            assistant(
+                "reply",
+                MessageStatus::Complete,
+                vec![error_part("failure", message)],
+            ),
+        ];
+        state.update(cx, |state, cx| {
+            state
+                .receive_transcript_update(
+                    zeron_doc::TranscriptUpdate {
+                        frame: zeron_doc::diff_transcript(&started, &completed),
+                        replay_baseline: None,
+                        context_usage: None,
+                    },
+                    cx,
+                )
+                .unwrap();
+        });
+        // The AppState observer must publish the error row. Calling sync,
+        // navigating, or refreshing the window here would mask a lost update.
+        cx.run_until_parked();
+        transcript.read_with(cx, |view, _| {
+            assert!(
+                view.rows().iter().any(|row| matches!(
+                    &row.kind,
+                    RowKind::ErrorChip { message: shown } if shown.as_ref() == message
+                )),
+                "a terminal failure must replace the blank streaming reply without input"
+            );
+            assert_eq!(view.list_state().item_count(), 2);
+        });
+    }
+
     use zeron_doc::MessagePart;
 
     fn with_tool_group_navigation(
@@ -16022,10 +16293,12 @@ mod tests {
         let todo = ToolCall::Todo {
             items: vec![
                 zeron_proto::TodoItem {
+                    status: None,
                     text: "a".into(),
                     done: true,
                 },
                 zeron_proto::TodoItem {
+                    status: None,
                     text: "b".into(),
                     done: false,
                 },
@@ -16145,10 +16418,12 @@ mod tests {
         let Some(ToolDetail::Output { lines, .. }) = call_block(&ToolCall::Todo {
             items: vec![
                 zeron_proto::TodoItem {
+                    status: None,
                     text: "a".into(),
                     done: true,
                 },
                 zeron_proto::TodoItem {
+                    status: None,
                     text: "b".into(),
                     done: false,
                 },
@@ -16269,6 +16544,58 @@ mod tests {
             message.as_ref(),
             "Codex subscription usage is exhausted until 2026-08-23T03:48:54+00:00; no governed provider turn or Company OS MCP call was started"
         );
+    }
+
+    #[test]
+    fn admission_401_error_row_explains_recovery_and_preserves_diagnostics() {
+        let raw = "harness protocol error: Company OS run admission returned HTTP 401: invalid, expired, revoked, inactive, or ambiguous principal token";
+        let entry = assistant(
+            "failed-reply",
+            MessageStatus::Complete,
+            vec![error_part("failure", raw)],
+        );
+        let rows = rows_for_entry(&entry, false, false, &mut parse);
+        let RowKind::ErrorChip { message } = &rows[0].kind else {
+            panic!("admission failure must remain visible as an error");
+        };
+        assert_eq!(
+            message.as_ref(),
+            "Chat authorization could not refresh. Reconnect to Company OS, check that you still have access to this company, then retry your message."
+        );
+        let MessagePart::Error { message, .. } = &entry.parts[0] else {
+            panic!("diagnostic error must remain in the transcript");
+        };
+        assert_eq!(message, raw);
+    }
+
+    #[test]
+    fn expired_provider_session_explains_next_step() {
+        let raw = "provider error: Failed to authenticate: OAuth session expired and could not be refreshed (code -32603)";
+        let entry = assistant(
+            "reply",
+            MessageStatus::Complete,
+            vec![error_part("failed", raw)],
+        );
+        let rows = rows_for_entry(&entry, false, false, &mut parse);
+        let RowKind::ErrorChip { message } = &rows[0].kind else {
+            panic!("expected a recovery message");
+        };
+        assert!(message.contains("Sign in again or choose another ready model"));
+    }
+
+    #[test]
+    fn unrelated_error_row_preserves_its_message() {
+        let raw = "harness protocol error: provider returned HTTP 500: temporarily unavailable";
+        let entry = assistant(
+            "failed-reply",
+            MessageStatus::Complete,
+            vec![error_part("failure", raw)],
+        );
+        let rows = rows_for_entry(&entry, false, false, &mut parse);
+        let RowKind::ErrorChip { message } = &rows[0].kind else {
+            panic!("provider failure must remain visible as an error");
+        };
+        assert_eq!(message.as_ref(), raw);
     }
 
     #[test]
@@ -16427,24 +16754,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_text_parts_produce_no_rows() {
-        let entry = assistant(
-            "m9",
-            MessageStatus::Streaming,
-            vec![text_part("t0", ""), text_part("t1", "   ")],
-        );
-        assert!(rows_for_entry(&entry, false, false, &mut parse).is_empty());
-    }
-}
-
-#[cfg(feature = "appshots-fixture")]
-impl Transcript {
-    pub fn fixture_appshots_start(&mut self, cx: &mut Context<Self>) {
-        self.list.scroll_to(gpui::ListOffset::default());
-        cx.notify();
-    }
-
-    #[test]
     fn full_response_copy_preserves_every_text_part_and_markdown() {
         let entry = assistant(
             "copy-1",
@@ -16460,5 +16769,23 @@ impl Transcript {
             assistant_copy_text(&entry).as_deref(),
             Some("First paragraph.\n\n- one\n- two\n\n```rust\nlet answer = 42;\n```")
         );
+    }
+
+    #[test]
+    fn empty_text_parts_produce_no_rows() {
+        let entry = assistant(
+            "m9",
+            MessageStatus::Streaming,
+            vec![text_part("t0", ""), text_part("t1", "   ")],
+        );
+        assert!(rows_for_entry(&entry, false, false, &mut parse).is_empty());
+    }
+}
+
+#[cfg(feature = "appshots-fixture")]
+impl Transcript {
+    pub fn fixture_appshots_start(&mut self, cx: &mut Context<Self>) {
+        self.list.scroll_to(gpui::ListOffset::default());
+        cx.notify();
     }
 }

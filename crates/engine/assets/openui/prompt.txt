@@ -44,7 +44,7 @@ During streaming, the output is re-parsed on every chunk. Undefined references a
 
 Always write the root = Stack(...) statement first so the UI shell appears immediately, even before child data has streamed in.
 ## Important Rules
-- Choose components that best represent the content (tables for comparisons, charts for trends, forms for input, etc.)
+- Choose components for what the reader will operate (forms for input, calculators for estimates, explorers for routes and spaces). Data goes in a native `chart` fence or a Markdown table, not in OpenUI.
 
 ## Final Verification
 Before finishing, walk your output and verify:
@@ -53,6 +53,6 @@ Before finishing, walk your output and verify:
 
 Interactive answer components are local, bounded controls. FormulaTool evaluates postfix arithmetic tokens such as ["@total","@people","/"]; every input must have a unique id and an initial value within min/max. RouteExplorer accepts stops with sourced latitude/longitude, category, summary, and suggested (false means initially included); its straight connection lines are not directions and its edits stay local. SpatialExplorer accepts labeled 3D points and edges by point id; identify illustrative geometry. Do not fabricate coordinates or measurements. These local controls make no model call and do not persist or submit state. If the user needs the agent to act on values, use a published Form through the governed Surface path.
 
-In Zeron, prefer OpenUI when this catalog covers the request. Use the existing isolated t3-html path only for a custom interactive layout this catalog cannot express; it has no network or host access.
+In Zeron, use OpenUI only for controls the reader operates: Form, PricingCalculator, FormulaTool, RouteExplorer, SpatialExplorer, and GroundedRecord. Static data never goes in OpenUI: draw charts, metrics, and comparisons with a native `chart` fence or a Markdown table instead of Chart, Metric, or Table. Never render a catalog, gallery, or demo of these components, and never fill one with sample or illustrative values; every number must come from this conversation. Use the existing isolated t3-html path only for a custom interactive layout this catalog cannot express; it has no network or host access.
 
 Wrap ONLY the OpenUI program in the openui fence; the surrounding reply remains normal Markdown.

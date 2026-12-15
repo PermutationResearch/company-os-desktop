@@ -768,19 +768,34 @@ impl CodexHarness {
                 .canonicalize()
                 .map_err(HarnessError::Io)?,
         );
-        // Yolo mode: danger-full-access + approvalPolicy "never" (set below) —
-        // codex's --dangerously-bypass-approvals-and-sandbox equivalent.
-        // Parity with the Claude adapter, which auto-approves every
-        // can_use_tool and so effectively grants full access. This also
-        // sidesteps codex ≤0.144.x's workspace-write bug where a linked
-        // worktree on a slash-named branch derives a malformed mount that
-        // kills every command.
+        if request.execution_ceiling.is_some()
+            && (request.auto_approve
+                || request.sandbox == zeron_proto::SandboxLevel::DangerFullAccess)
+        {
+            return Err(HarnessError::Protocol(
+                "outside agent execution ceiling was exceeded".into(),
+            ));
+        }
         request.sandbox = if title_only {
             zeron_proto::SandboxLevel::ReadOnly
-        } else {
+        } else if request.auto_approve {
             zeron_proto::SandboxLevel::DangerFullAccess
+        } else {
+            request.sandbox
         };
         let mut cmd = Command::new(&exe);
+        if request.execution_ceiling.is_some() {
+            // Native Company OS credentials and provider environment secrets
+            // must never enter an outside-agent app-server process.
+            cmd.env_clear();
+            for key in [
+                "HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "USER", "LOGNAME",
+            ] {
+                if let Some(value) = std::env::var_os(key) {
+                    cmd.env(key, value);
+                }
+            }
+        }
         cmd.arg("app-server");
         crate::compose_child_path(&mut cmd, &exe);
         if !request.cwd.is_empty() {
@@ -1078,6 +1093,7 @@ async fn run_session(session: Session) {
     // approval at every step"). The approval-as-input plumbing below stays for
     // stray requests and a future explicit permission-mode setting.
     let approval_policy = "never";
+    let restricted = request.execution_ceiling.is_some();
     let start_tier = service_tier(&request);
 
     let start_params = {
@@ -1108,8 +1124,21 @@ async fn run_session(session: Session) {
                 }),
             );
         }
+        if restricted {
+            p.insert("config".into(), json!({
+                "web_search":"disabled",
+                "features.multi_agent":false, "features.multi_agent_v2":false,
+                "agents.enabled":false, "features.apps":false,
+                "features.browser_use":false, "features.computer_use":false,
+                "features.js_repl":false, "features.image_generation":false,
+                "features.memories":false, "features.hooks":false, "features.plugins":false,
+                "sandbox_workspace_write.network_access":false,
+                "shell_environment_policy.inherit":"none",
+                "shell_environment_policy.set": {"PATH":std::env::var("PATH").unwrap_or_default()}
+            }));
+        }
         p.insert("cwd".into(), Value::String(request.cwd.clone()));
-        if let Some(mcp) = request.mcp.as_ref().filter(|_| !title_only) {
+        if let Some(mcp) = request.mcp.as_ref().filter(|_| !title_only && !restricted) {
             // Zeron's own MCP server as dotted config overrides on top of the
             // user's `mcp_servers` table (the same layer the title run uses
             // to switch servers off).
@@ -1159,7 +1188,7 @@ async fn run_session(session: Session) {
         }
 
         let mut start_params = start_params.clone();
-        if title_only {
+        if title_only || restricted {
             // Disable each configured MCP server explicitly: an empty table
             // would merge with user configuration and leave servers enabled.
             let config = client
@@ -1249,7 +1278,14 @@ async fn run_session(session: Session) {
         p.insert("threadId".into(), Value::String(thread_id.clone()));
         p.insert("input".into(), prompt_input(text));
         p.insert("approvalPolicy".into(), approval_policy.into());
-        p.insert("sandboxPolicy".into(), sandbox_policy_value(live.sandbox));
+        let mut sandbox_policy = sandbox_policy_value(live.sandbox);
+        if restricted && live.sandbox == zeron_proto::SandboxLevel::WorkspaceWrite {
+            sandbox_policy["networkAccess"] = json!(false);
+            sandbox_policy["writableRoots"] = json!([request.cwd]);
+            sandbox_policy["excludeTmpdirEnvVar"] = json!(true);
+            sandbox_policy["excludeSlashTmp"] = json!(true);
+        }
+        p.insert("sandboxPolicy".into(), sandbox_policy);
         // Reasoning summaries stream (`item/reasoning/summaryTextDelta`) only
         // when asked for — without this codex "thinks" in silence for minutes:
         // nothing renders and the UI's 45s staleness gate flips Working off
@@ -1286,7 +1322,7 @@ async fn run_session(session: Session) {
     }
 
     let mut router = TurnRouter::default();
-    match start_turn(&client, turn_params(&request.prompt)).await {
+    match start_turn(&client, turn_params(&live, &request.prompt)).await {
         Ok(id) => router.adopt_started(id),
         Err(e) => {
             let _ = event_tx
@@ -1657,6 +1693,7 @@ async fn run_session(session: Session) {
                                 result: None,
                                 error: None,
                                 session_id: Some(thread_id.clone()),
+                                error_class: None,
                             }).await {
                                 break 'main;
                             }
@@ -1703,6 +1740,7 @@ async fn run_session(session: Session) {
                                 result: None,
                                 error: None,
                                 session_id: Some(thread_id.clone()),
+                                error_class: None,
                             }).await {
                                 break 'main;
                             }
@@ -1746,6 +1784,10 @@ async fn run_session(session: Session) {
                 }
 
                 Some(Incoming::Request { id, method, params }) => {
+                    if restricted && matches!(method.as_str(), "item/commandExecution/requestApproval" | "item/fileChange/requestApproval") {
+                        client.respond(&id, json!({"decision":"decline"}));
+                        continue;
+                    }
                     handle_server_request(
                         &client,
                         id,
@@ -1858,6 +1900,7 @@ async fn run_session(session: Session) {
                             result: None,
                             error: None,
                             session_id: Some(thread_id.clone()),
+                            error_class: None,
                         }).await {
                             break 'main;
                         }

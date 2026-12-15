@@ -197,6 +197,7 @@ mod tests {
         SessionCommandEntry {
             id: id.into(),
             payload: SessionCommandPayload::Interrupt {},
+            outside_agent: None,
             issued_by: "dev-b".into(),
             issued_at: 9,
             based_on: None,

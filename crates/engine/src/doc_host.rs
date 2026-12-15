@@ -3424,6 +3424,19 @@ impl DocHost {
         payload: SessionCommandPayload,
         transfers: Vec<crate::uploads::AttachmentTransfer>,
     ) -> Result<String, EngineError> {
+        self.queue_command_with_context(chat_id, payload, transfers, None)
+    }
+
+    pub fn queue_command_with_context(
+        &self,
+        chat_id: &str,
+        payload: SessionCommandPayload,
+        transfers: Vec<crate::uploads::AttachmentTransfer>,
+        outside_agent: Option<zeron_doc::OutsideAgentCommand>,
+    ) -> Result<String, EngineError> {
+        if let Some(restriction) = &outside_agent {
+            self.validate_outside_agent_command(chat_id, restriction, &payload)?;
+        }
         let handle = self.open(chat_id)?;
         let id = new_id();
         let now = now_ms();
@@ -3438,6 +3451,7 @@ impl DocHost {
         let entry = SessionCommandEntry {
             id: id.clone(),
             payload,
+            outside_agent,
             issued_by: self.inner.config.device_id.clone(),
             issued_at: now,
             based_on,
@@ -3570,6 +3584,7 @@ impl DocHost {
             let replacement = SessionCommandEntry {
                 id: new_id(),
                 payload: entry.payload.clone(),
+                outside_agent: entry.outside_agent.clone(),
                 issued_by: self.inner.config.device_id.clone(),
                 issued_at: now,
                 based_on: entry.based_on.clone(),
@@ -4783,6 +4798,7 @@ impl DocHost {
             let reissue = SessionCommandEntry {
                 id: new_id(),
                 payload: old.payload.clone(),
+                outside_agent: old.outside_agent.clone(),
                 issued_by: self.inner.config.device_id.clone(),
                 issued_at: now,
                 based_on: messages.last().map(|m| CommandBasedOn {
@@ -5474,6 +5490,17 @@ impl DocHost {
         entry: &SessionCommandEntry,
     ) -> Result<(SessionCommandStatus, Option<String>), EngineError> {
         let chat_id = &handle.chat_id;
+        // Recheck the immutable ceiling where the host executes, including
+        // after a delayed delivery, relay, restart, or command reorder.
+        if let Some(restriction) = &entry.outside_agent {
+            self.validate_outside_agent_command(chat_id, restriction, &entry.payload)?;
+            if !sessions.outside_agent_runtime_allowed(chat_id) {
+                return Ok((
+                    SessionCommandStatus::Rejected,
+                    Some("outside agents cannot enter a stronger live runtime".into()),
+                ));
+            }
+        }
         if let Some(message_id) = self.cancelled_by_stop(handle, entry) {
             // Still the user's message: it stays in the transcript, unrun.
             let prompt = match &entry.payload {
@@ -5498,6 +5525,12 @@ impl DocHost {
                 message_id,
             } => {
                 let mut request = request.clone();
+                if entry.outside_agent.is_some() {
+                    request.execution_ceiling =
+                        Some(zeron_proto::ExecutionCeiling::OutsideAgentWorkspaceWrite);
+                    request.auto_approve = false;
+                    request.mcp = None;
+                }
                 // Queued-attachment refs (`pending://`) resolve to this
                 // host's absolute paths before anything persists or
                 // dispatches — the drain already gated on the bytes being
@@ -5577,6 +5610,10 @@ impl DocHost {
                     }
                 }
                 if sessions.defers_to_turn_end(chat_id, Some((harness, &request))) {
+                    if entry.outside_agent.is_some() {
+                        return Ok((SessionCommandStatus::Rejected, Some(
+                            "outside agents must wait for the current turn to finish before sending".into())));
+                    }
                     self.hold_until_turn_end(
                         handle,
                         message_id,
@@ -5877,6 +5914,38 @@ impl DocHost {
         })
     }
 
+    fn validate_outside_agent_command(
+        &self,
+        chat_id: &str,
+        restriction: &zeron_doc::OutsideAgentCommand,
+        payload: &SessionCommandPayload,
+    ) -> Result<(), EngineError> {
+        let workspace = self
+            .workspace()
+            .ok_or_else(|| EngineError::Other("workspace is unavailable".into()))?;
+        let chat = workspace
+            .chat(chat_id)?
+            .ok_or_else(|| EngineError::Other("chat is unavailable".into()))?;
+        restriction
+            .validate(&chat, payload)
+            .map_err(EngineError::Other)?;
+        if let SessionCommandPayload::Run { request, .. } = payload {
+            let cwd = chat.cwd.or_else(|| {
+                workspace
+                    .space(&restriction.project_id)
+                    .ok()?
+                    .filter(|space| space.device_id == restriction.device_id)
+                    .map(|space| space.path)
+            });
+            if cwd.as_deref() != Some(request.cwd.as_str()) {
+                return Err(EngineError::Other(
+                    "outside agent working directory changed before execution".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Every fresh harness dispatch crosses this boundary, including
     /// steer/input fallbacks and crash recovery. Capture immediately before
     /// dispatch so the conversation records the checkout the harness will
@@ -6031,6 +6100,7 @@ impl DocHost {
         };
         let config = chat.config;
         Some(zeron_proto::RunRequest {
+            execution_ceiling: None,
             mcp: None,
             prompt: prompt.to_string(),
             harness: config.as_ref().map(|c| c.harness),

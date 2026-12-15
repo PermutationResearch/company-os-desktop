@@ -146,6 +146,7 @@ where
 
 fn run_request(prompt: &str) -> RunRequest {
     RunRequest {
+        execution_ceiling: None,
         mcp: None,
         prompt: prompt.into(),
         harness: None,
@@ -189,6 +190,7 @@ fn queue_run_with(
                 request,
                 message_id: message_id.into(),
             },
+            outside_agent: None,
             issued_by: VIEWER.into(),
             issued_at: now,
             based_on: None::<CommandBasedOn>,

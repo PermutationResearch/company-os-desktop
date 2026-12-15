@@ -119,6 +119,7 @@ impl Rig {
 
     fn request(&self, prompt: String) -> RunRequest {
         RunRequest {
+            execution_ceiling: None,
             mcp: None,
             prompt,
             harness: Some(self.id),

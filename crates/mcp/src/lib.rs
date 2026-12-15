@@ -17,11 +17,13 @@
 //! originating chat, and a chat can never message itself.
 
 mod jsonrpc;
+mod outside_agent;
 mod tools;
 mod transcript;
 mod zeron;
 
 pub use jsonrpc::serve_stdio;
+pub use outside_agent::{OutsideAgentGrant, OutsideAgentMode};
 pub use tools::{ToolDef, Tools};
 pub use transcript::{RenderOptions, RenderedMessage, render_entries};
 pub use zeron::{Origin, Zeron};
@@ -52,7 +54,10 @@ impl McpConfig {
 
 /// Run the MCP server on this process's stdin/stdout until stdin closes.
 pub async fn run(config: McpConfig) -> anyhow::Result<()> {
-    let zeron = Zeron::new(format!("ws://127.0.0.1:{}", config.ipc_port), config.origin);
+    // An invalid supplied grant must fail closed, never start an unscoped server.
+    let outside_agent = OutsideAgentGrant::from_env()?;
+    let zeron = Zeron::new(format!("ws://127.0.0.1:{}", config.ipc_port), config.origin)
+        .with_outside_agent(outside_agent);
     let tools = Tools::new(std::sync::Arc::new(zeron));
     serve_stdio(std::sync::Arc::new(tools)).await
 }

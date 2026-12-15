@@ -51,6 +51,8 @@ pub use telemetry::*;
 /// RPC method names — single source of truth for both ends.
 /// Full surface: docs/research/feature-inventory.md §2.
 pub mod methods {
+    /// Local engine's immutable outside-agent command guard version and device.
+    pub const OUTSIDE_AGENT_CAPABILITIES: &str = "OutsideAgentCapabilities";
     /// Await the local shared cockpit.refresh action and return its evidenced readiness.
     pub const READ_COMPANY_CONTROL: &str = "ReadCompanyControl";
     /// Invoke one fixed shared desktop action. Host paths and command arguments are forbidden.
@@ -88,6 +90,7 @@ pub mod methods {
     pub const REPORT_COMPANY_EXTENSION_CRASH: &str = "ReportCompanyExtensionCrash";
     /// Read the Company OS ledger projection used by the native home.
     pub const READ_COMPANY_HOME: &str = "ReadCompanyHome";
+    pub const READ_COMPANY_INBOX: &str = "ReadCompanyInbox";
     pub const READ_OPERATIONAL_HEALTH: &str = "ReadOperationalHealth";
     /// Read the secret-free, server-evidenced guided first-run projection.
     /// The engine resolves the protected active-company binding on every call
@@ -105,6 +108,10 @@ pub mod methods {
     /// Append a human-reviewed working-preference event for the authenticated
     /// member. The API remains the authority for valid transitions.
     pub const APPEND_HUMAN_WORKING_PREFERENCE: &str = "AppendHumanWorkingPreference";
+    /// Secret-free projection of the authenticated human's outside-agent connections.
+    pub const READ_OUTSIDE_AGENTS: &str = "ReadOutsideAgents";
+    /// Revoke one outside-agent grant; Company OS verifies owner/admin authority.
+    pub const REVOKE_OUTSIDE_AGENT: &str = "RevokeOutsideAgent";
     /// Read one task through the authenticated company-scoped record route.
     /// Returns bounded public fields and run status, never logs or tool payloads.
     pub const READ_COMPANY_TASK_DETAIL: &str = "ReadCompanyTaskDetail";
@@ -180,6 +187,8 @@ pub mod methods {
     /// Read the configured local computer adapter without performing input.
     pub const GET_COMPANY_DESKTOP_CONTROL_STATUS: &str = "GetCompanyDesktopControlStatus";
     pub const READ_COMPANY_CONNECTORS: &str = "ReadCompanyConnectors";
+    pub const READ_COMPANY_BUSINESS_CARDS: &str = "ReadCompanyBusinessCards";
+    pub const READ_COMPANY_SOURCE_SYNC: &str = "ReadCompanySourceSync";
     /// Read sign-in availability without starting OAuth or allocating a callback.
     pub const READ_COMPANY_CONNECTOR_SIGN_IN_SETUP: &str = "ReadCompanyConnectorSignInSetup";
     /// Begin company-owned OAuth and return only the provider approval URL.
@@ -261,6 +270,10 @@ pub mod methods {
     /// route (owner/admin enforced; the last active owner/admin is refused;
     /// `company_agent_deleted` receipt in the same transaction).
     pub const DELETE_COMPANY_AGENT: &str = "DeleteCompanyAgent";
+    /// Read the selected company’s current shared entries, never agent-private notes.
+    pub const READ_COMPANY_SHARED_MEMORY: &str = "ReadCompanySharedMemory";
+    /// Submit an explicit body correction through the company memory review route.
+    pub const CORRECT_COMPANY_SHARED_MEMORY: &str = "CorrectCompanySharedMemory";
     /// Read the bounded native memory watchdog projection.
     pub const READ_MEMORY_HEALTH: &str = "ReadMemoryHealth";
     pub const VOICE_CAPABILITIES_V2: &str = "VoiceCapabilitiesV2";
@@ -589,6 +602,26 @@ pub struct CompanyTaskRunSummary {
     pub finished_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedMemoryEntry {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub updated_at: String,
+    pub source: String,
+    pub author: Option<String>,
+    pub verified: bool,
+    pub editable: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedMemorySnapshot {
+    pub company_id: String,
+    pub entries: Vec<SharedMemoryEntry>,
+}
+
 /// Versioned, evidence-only projection for the desktop Lessons surface.
 /// A pattern means the same human choice recurred across at least two distinct
 /// decision episodes. It is not a policy recommendation or a quality verdict.
@@ -624,6 +657,8 @@ pub struct CompanyRecurringOverrideOccurrence {
     pub opened_at: String,
     pub reason: String,
     pub has_mature_outcome_evidence: bool,
+}
+
 /// Stable capability error codes transported without provider stderr.
 pub mod capability_errors {
     pub const PULL_REQUESTS_CLI_UNAVAILABLE: &str = "pull_requests.cli_unavailable";

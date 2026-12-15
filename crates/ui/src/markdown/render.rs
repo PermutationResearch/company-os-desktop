@@ -660,16 +660,19 @@ pub fn render_block(
     highlight: CodeHighlight,
 ) -> AnyElement {
     match block {
-        Block::Paragraph { runs } => text_element(
-            runs,
-            MD_TEXT_SIZE,
-            MD_LINE_HEIGHT,
-            false,
-            top_ix,
-            ix,
-            opts,
-            theme,
-        ),
+        Block::Paragraph { runs } => {
+            let paragraph = text_element(runs, MD_TEXT_SIZE, MD_LINE_HEIGHT, false, top_ix, ix, opts, theme);
+            // Only surface explicit disclosures. An unmarked answer is not a verification.
+            if runs.first().is_some_and(|run| !run.style.code && run.text.trim_start().starts_with("[Unverified]")) {
+                div().pl(px(9.)).border_l_2().border_color(theme.accent)
+                    .child(paragraph)
+                    .child(div().text_size(px(12.)).text_color(theme.text_muted)
+                        .child("Check the source before acting."))
+                    .into_any_element()
+            } else {
+                paragraph
+            }
+        }
         Block::Heading { level, runs } => {
             let (size, line) = heading_metrics(*level);
             text_element(runs, size, line, true, top_ix, ix, opts, theme)
@@ -861,8 +864,28 @@ pub fn render_block(
             header,
             rows,
             align,
-        } => render_table(header, rows, align, top_ix, ix, opts, theme, window),
-        Block::DataTable { table } => render_data_table(table, top_ix, ix, opts, theme, window),
+        } => with_table_chart(
+            render_table(header, rows, align, top_ix, ix, opts, theme, window),
+            || {
+                let text = |runs: &Vec<InlineRun>| -> String {
+                    runs.iter().map(|run| run.text.as_str()).collect()
+                };
+                (
+                    header.iter().map(text).collect(),
+                    rows.iter()
+                        .map(|row| row.iter().map(text).collect())
+                        .collect(),
+                )
+            },
+            ix,
+            opts,
+        ),
+        Block::DataTable { table } => with_table_chart(
+            render_data_table(table, top_ix, ix, opts, theme, window),
+            || (table.columns.clone(), table.rows.clone()),
+            ix,
+            opts,
+        ),
         Block::InlineCitations { body, sources } => {
             render_inline_citations(body, sources, top_ix, ix, opts, theme, window)
         }
@@ -1024,6 +1047,39 @@ fn plain_run(text: &str) -> Vec<InlineRun> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// A settled table worth charting gets its chart drawn under it (see
+/// [`crate::charts::table_chart`]). Streaming rows and previews outside the
+/// transcript (no media owner) keep the bare table.
+fn with_table_chart(
+    table: AnyElement,
+    cells: impl FnOnce() -> (Vec<String>, Vec<Vec<String>>),
+    ix: usize,
+    opts: &RenderOptions,
+) -> AnyElement {
+    if opts.media.is_none() {
+        return table;
+    }
+    let (columns, rows) = cells();
+    let Some(spec) = crate::charts::for_table(&columns, &rows) else {
+        return table;
+    };
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(table)
+        .child(
+            crate::charts::Chart::new(
+                SharedString::from(format!("{}-table-chart-{ix}", opts.row_key)),
+                spec,
+                None,
+            )
+            .flush(),
+        )
+        .into_any_element()
+}
+
 fn render_data_table(
     table: &StructuredTable,
     top_ix: usize,

@@ -104,6 +104,15 @@ impl RuntimeConfig {
     /// with its configuration adopted in place first
     /// ([`Harness::reconfigures_in_place`]), `None` only by replacing it.
     fn route(&self, harness_id: HarnessId, request: &RunRequest) -> Option<bool> {
+        // Drivers may ignore a permission in their runtime equivalence test.
+        // Never route a restricted prompt into a process with a different
+        // sandbox or approval policy, even if that driver says it can reuse it.
+        if self.request.sandbox != request.sandbox
+            || self.request.auto_approve != request.auto_approve
+            || self.request.execution_ceiling != request.execution_ceiling
+        {
+            return None;
+        }
         if self.can_route(harness_id, request) {
             Some(false)
         } else if self.harness_id == harness_id
@@ -464,6 +473,13 @@ impl SessionsEngine {
         lock(&self.inner.last_requests).get(chat_id).cloned()
     }
 
+    pub(crate) fn outside_agent_runtime_allowed(&self, chat_id: &str) -> bool {
+        lock(&self.inner.runs).get(chat_id).is_none_or(|run| {
+            run.runtime_config.request.sandbox != zeron_proto::SandboxLevel::DangerFullAccess
+                && !run.runtime_config.request.auto_approve
+        })
+    }
+
     /// Release process-lifetime state for a chat that was deleted.
     ///
     /// The document host has its own purge path, but session metadata lives in
@@ -645,6 +661,17 @@ impl SessionsEngine {
         startup_retry: bool,
         idle: bool,
     ) -> Result<String, EngineError> {
+        if request.execution_ceiling.is_some() {
+            if harness_id != HarnessId::Codex
+                || request.sandbox == zeron_proto::SandboxLevel::DangerFullAccess
+                || request.auto_approve
+            {
+                return Err(EngineError::Other(
+                    "outside agent execution ceiling was exceeded".into(),
+                ));
+            }
+            request.mcp = None;
+        }
         // Project-less chats store a home-relative cwd (the creating device
         // can't know the host's home); expand it here, on the host, where the
         // run spawns, creating a new chat's scratch folder.
@@ -1300,6 +1327,7 @@ impl SessionsEngine {
                     .or_else(|| {
                         let (_, cwd) = sessions.inner.journal_harness_session(&chat_id)?;
                         Some(RunRequest {
+                            execution_ceiling: None,
                             mcp: None,
                             prompt: String::new(),
                             harness: None,
@@ -2318,7 +2346,12 @@ fn cursor_unstarted_history(
 }
 
 const VISUALIZATION_PROMPT: &str = "\
-This message may ask for a visualization. If it does, render it inline in your reply; do not merely describe it or save it as a separate file. Use a `chart` fenced block containing one valid JSON object for focused data charts (`area`, `line`, `bar`, `heatmap`, `treemap`, or `codebase`), and a `mermaid` fenced block for flow or architecture diagrams. For a custom static vector figure, use an `svg` fenced block with a self-contained `<svg>` root, explicit `viewBox`, and no scripts, external resources, or remote fonts; the desktop previews complete elements while the block streams. For interactive mockups, custom visual layouts, or visualizations that need behavior beyond those native chart types, use a `t3-html` fenced block with a complete self-contained HTML document. Keep its CSS and JavaScript inline and do not depend on network resources, external libraries, storage, or access to the host app; the preview runs in an opaque-origin sandbox with no network. Images may be data URLs or `src` paths relative to the chat's working directory, which are embedded when small. Match the app theme with the CSS variables `--zeron-bg`, `--zeron-surface`, `--zeron-text`, `--zeron-muted`, `--zeron-border`, and `--zeron-accent`. The preview sizes itself to the content height. Use an ordinary Markdown table for tabular comparisons. Keep explanatory prose outside the visual fence. Use only supplied or measured data, and label illustrative data clearly. Keep the visualization focused and within the format limits.\
+This message may ask for a visualization. If it does, render it inline in your reply; do not merely describe it or save it as a separate file. \
+Draw only data you measured or were given in this conversation: run the command, read the file, or count first, then chart the result. Never chart sample, placeholder, example, or illustrative values, and never answer with a catalog or demo of what the renderer can draw; if there is no real data yet, say what you would measure and offer to measure it. \
+Lead with the finding: give each chart a `title` that states what the data shows as a sentence (\"A Codex turn runs about twice as long as a Claude turn\"), put units and scope in `subtitle`, and the data source in `note`. \
+For data, use a `chart` fenced block containing one valid JSON object. Types: `bar` (one measure across categories), `grouped` (two to four same-unit measures side by side; same shape as `bar`), `diverging` (one signed series around zero), `line` or `area` (values over time, runs, versions), `heatmap` (a same-unit matrix), `scatter` (two continuous measures: `points` of `{label,x,y}`), `change` (metrics in different units against a baseline: `baseLabel`, `valueLabel`, `rows` of `{label,base,value,baseText,valueText}`), `progress` (scores: `items` of `{label,value,total}`), `multiples` (one small chart per measure in its own unit: `panels` of `{title,categories,values,labels,valueFormat}`), `treemap`, or `codebase` (this checkout's files sized by lines, colored by churn). Series accept `labels` to show values as written (\"7m 48s\", \"$0.30\"). A Markdown table of measured numbers is charted automatically under the table, so either write the table or a `chart` fence for the same data, not both. \
+Use a `mermaid` fenced block for flow or architecture diagrams. For a custom static vector figure, use an `svg` fenced block with a self-contained `<svg>` root, explicit `viewBox`, and no scripts, external resources, or remote fonts; the desktop previews complete elements while the block streams. For interactive mockups or behavior the native charts cannot express, use a `t3-html` fenced block with a complete self-contained HTML document. Keep its CSS and JavaScript inline and do not depend on network resources, external libraries, storage, or access to the host app; the preview runs in an opaque-origin sandbox with no network. Images may be data URLs or `src` paths relative to the chat's working directory, which are embedded when small. Match the app theme with the CSS variables `--zeron-bg`, `--zeron-surface`, `--zeron-text`, `--zeron-muted`, `--zeron-border`, and `--zeron-accent`. The preview sizes itself to the content height. \
+Keep explanatory prose outside the visual fence and keep each visualization focused and within the format limits.\
 ";
 
 fn asks_for_visualization(prompt: &str) -> bool {
@@ -2406,7 +2439,7 @@ async fn drive_run(
     }
     // The host stamps its own MCP server onto every run it drives, so the
     // agent can spawn and talk to side chats through the engine it runs in.
-    if request.mcp.is_none() {
+    if request.mcp.is_none() && request.execution_ceiling.is_none() {
         request.mcp = inner.zeron_mcp(&chat_id);
     }
     // Kept whole for the startup-crash retry (same user entry; dispatch
@@ -2637,6 +2670,7 @@ async fn drive_run(
     // completion wakes, and reaping in that gap lost the wake (issue #831).
     let mut held_for_background = false;
     let steerable = harness.supports_steering();
+    let stops_turn_in_place = steerable && harness.stops_turn_in_place();
     let authoritative_prompt_end = harness.authoritative_prompt_end();
     // TURN-QUIESCE WATCHDOG (2026-08-12 stuck-Working incident): a harness
     // that loses a turn's Done — the adapter never settles `session/prompt`
@@ -3737,11 +3771,13 @@ mod tests {
                 last_completed_turn: None,
                 context_used_tokens: None,
                 context_window_tokens: None,
+                running_subagents: 0,
             },
         );
         lock(&sessions.inner.last_requests).insert(
             chat_id.into(),
             RunRequest {
+                execution_ceiling: None,
                 mcp: None,
                 prompt: "retained request".into(),
                 harness: Some(HarnessId::Mock),
@@ -3795,6 +3831,7 @@ mod tests {
         lock(&sessions.inner.last_requests).insert(
             chat_id.into(),
             RunRequest {
+                execution_ceiling: None,
                 mcp: None,
                 prompt: "kept request".into(),
                 harness: Some(HarnessId::OpenRouter),
@@ -3999,6 +4036,7 @@ mod tests {
                 result: None,
                 error: None,
                 session_id: id.map(Into::into),
+                error_class: None,
             }
         }
         fn text() -> AgentEvent {
@@ -4123,6 +4161,7 @@ mod tests {
 
     fn request() -> RunRequest {
         RunRequest {
+            execution_ceiling: None,
             mcp: None,
             prompt: "first".into(),
             harness: None,
@@ -4182,6 +4221,7 @@ mod tests {
                     result: None,
                     error: Some("offline startup failed".into()),
                     session_id: None,
+                    error_class: None,
                 }
             } else {
                 AgentEvent::SessionStarted {

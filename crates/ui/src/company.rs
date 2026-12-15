@@ -37,6 +37,8 @@ use crate::workflow_story::readable_label;
 /// evidence tabs. Business records remain owned by Company OS.
 #[derive(Debug, Clone)]
 pub enum CompanyHomeEvent {
+    WorkspaceUpdated,
+    ReturnToChat,
     OpenEvidence(ActivityProjection),
     OpenAgents,
     OpenSkills,
@@ -83,7 +85,20 @@ pub(crate) fn workspace_file_activity(path: &str) -> ActivityProjection {
 /// the Company OS file broker. base_dir is the current workspace root for a
 /// transcript, or the parent directory of the open evidence document.
 pub(crate) fn resolve_workspace_link(raw: &str, base_dir: Option<&Path>) -> Option<String> {
-    let target = link_path(raw)?;
+    let mut target = link_path(raw)?;
+    if let Some((_, anchor)) = raw.split_once('#') {
+        if target.to_ascii_lowercase().ends_with(".pdf") {
+            let mut parts = anchor.split('&');
+            if let Some(page) = parts.next()?.strip_prefix("page=").and_then(|s| s.parse::<usize>().ok()).filter(|n| *n>0) {
+                target.push_str(&format!(":{page}"));
+                if let Some(line) = parts.next().and_then(|s|s.strip_prefix("line=")).and_then(|s|s.parse::<usize>().ok()).filter(|n| *n>0) {
+                    target.push_str(&format!(":{line}"));
+                }
+            }
+        } else if let Some(line) = anchor.strip_prefix('L').and_then(|s|s.parse::<usize>().ok()).filter(|n| *n>0) {
+            target.push_str(&format!(":{line}"));
+        }
+    }
     let path = Path::new(&target);
     if path.is_absolute() {
         let base = base_dir?.canonicalize().ok().or_else(|| {
@@ -354,9 +369,11 @@ fn workspace_image(file: &WorkspaceFileProjection) -> Option<Arc<Image>> {
 }
 
 pub struct CompanyHomePage {
+    desk: desk::Desk,
     state: Entity<AppState>,
     composer: Entity<Composer>,
     home: Option<CompanyHomeProjection>,
+    attached: bool,
     control: control::ControlState,
     latest_run_by_task: std::collections::HashMap<String, String>,
     roster: Option<CompanyAgentsProjection>,
@@ -381,6 +398,7 @@ pub struct CompanyHomePage {
     workspace_loading: bool,
     receipt: Option<WorkspaceEditReceiptProjection>,
     load_task: Option<Task<()>>,
+    model_check_task: Option<Task<()>>,
     file_task: Option<Task<()>>,
     write_task: Option<Task<()>>,
     refresh_task: Option<Task<()>>,
@@ -394,11 +412,11 @@ pub struct CompanyHomePage {
     bots_section: Option<agent_groups::BotsSection>,
     beads_panel: Option<Entity<beads::BeadsPanel>>,
     traces_panel: Option<Entity<traces::TraceExplorerPage>>,
-    agent_chat_panel: Option<Entity<agent_chat::CompanyAgentChatPage>>,
+    workspace_visible: bool,
+    agent_chat_panel: Entity<agent_chat::CompanyAgentChatPage>,
     bots_panel: Option<Entity<agent_groups::CompanyAgentGroupsPage>>,
     bots_events: Option<Subscription>,
     trace_events: Option<Subscription>,
-    agent_chat_events: Option<Subscription>,
     _input_events: Vec<Subscription>,
 }
 
@@ -459,7 +477,95 @@ impl CompanyHomePage {
         self.company_name.clone()
     }
 
+    pub(crate) fn authorized_id(&self) -> Option<&str> {
+        self.first_run
+            .as_ref()
+            .filter(|f| f.has_authorized_company())?
+            .company_id
+            .as_deref()
+    }
+
+    pub(crate) fn workspace_focus(&self) -> Option<SharedString> {
+        let id = self.authorized_id()?;
+        let home = self.home.as_ref().filter(|home| home.company_id == id)?;
+        home.goals
+            .iter()
+            .filter(|g| {
+                g.company_id == id
+                    && starters::business_title(&g.title)
+                    && matches!(
+                        g.status.as_str(),
+                        "active" | "open" | "planned" | "in_progress"
+                    )
+            })
+            .min_by_key(|g| self.work_goal.as_deref() != Some(&g.goal_id))
+            .map(|g| g.title.clone().into())
+    }
+
+    pub(crate) fn awaiting_review(&self) -> usize {
+        let Some(id) = self.authorized_id() else {
+            return 0;
+        };
+        self.home
+            .iter()
+            .filter(|home| home.company_id == id)
+            .flat_map(|home| &home.tasks)
+            .filter(|t| {
+                t.company_id == id
+                    && queue::unfinished(t)
+                    && starters::business_title(&t.title)
+                    && (matches!(
+                        t.state.as_str(),
+                        "waiting_admin" | "requires_human" | "awaiting_approval" | "close_pending"
+                    ) || t.attention == company_os_viewport::AttentionKind::ApprovalRequired)
+            })
+            .count()
+    }
+
+    pub(crate) fn workflow_tasks(&self) -> Vec<(String, String)> {
+        let Some(id) = self.authorized_id() else {
+            return Vec::new();
+        };
+        let Some(home) = self.home.as_ref().filter(|h| h.company_id == id) else {
+            return Vec::new();
+        };
+        self.desk
+            .saved
+            .ordered(home)
+            .into_iter()
+            .map(|t| (t.task_id, t.title))
+            .collect()
+    }
+
+    fn refresh_starters(&self, cx: &mut Context<Self>) {
+        let mut next = starters::Starters::for_workspace(
+            self.first_run.as_ref(),
+            self.home.as_ref(),
+            self.pulse.as_ref(),
+            self.work_goal.as_deref(),
+        );
+        self.personalize(&mut next);
+        let home = cx.weak_entity();
+        self.agent_chat_panel.update(cx, |chat, cx| {
+            chat.set_workspace(home, self.authorized_id(), self.roster.as_ref(), next, cx);
+        });
+    }
+
+    pub(crate) fn show_chat_home(&mut self, cx: &mut Context<Self>) {
+        self.desk.inbox = false;
+        self.desk.draft = None;
+        self.refresh_starters(cx);
+        self.leave_bots(cx);
+        self.workspace_visible = false;
+        self.task_detail = None;
+        self.work_details_open = false;
+        cx.notify();
+    }
+
     fn select_home_tab(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.desk.inbox = false;
+        self.desk.draft = None;
+        self.workspace_visible = true;
         self.overview_open = id == "home-overview-tab";
         self.beads_open = id == "home-beads-tab";
         self.traces_open = id == "home-traces-tab";
@@ -500,7 +606,11 @@ impl CompanyHomePage {
 
     /// Switch the page behind the Bots bottom bar without leaving Bots.
     fn select_bots_section(&mut self, section: agent_groups::BotsSection, cx: &mut Context<Self>) {
+        self.desk.inbox = false;
+        self.desk.draft = None;
         use agent_groups::BotsSection;
+        self.refresh_starters(cx);
+        self.workspace_visible = true;
         let previous = self.bots_section.replace(section);
         self.overview_open = false;
         self.beads_open = false;
@@ -550,19 +660,6 @@ impl CompanyHomePage {
             // An open room polls every few seconds; stop while it is hidden.
             panel.update(cx, |panel, _| panel.pause());
         }
-        if section == BotsSection::AgentChat && self.agent_chat_panel.is_none() {
-            let composer = self.composer.clone();
-            let panel = cx.new(|cx| agent_chat::CompanyAgentChatPage::new(composer, cx));
-            self.agent_chat_events = Some(cx.subscribe(
-                &panel,
-                |this, _, event: &agent_chat::CompanyAgentChatEvent, cx| match event {
-                    agent_chat::CompanyAgentChatEvent::OpenBots => {
-                        this.select_bots_section(agent_groups::BotsSection::Bots, cx);
-                    }
-                },
-            ));
-            self.agent_chat_panel = Some(panel);
-        }
         cx.notify();
     }
 
@@ -580,7 +677,9 @@ impl CompanyHomePage {
         let in_bots = self.bots_section.is_some();
         let from_list = self.work_details_open || in_bots;
         let detail = cx.new(|cx| {
-            tasks::TaskDetailPage::new(state, task_id, cx).with_back_label(if from_list {
+            tasks::TaskDetailPage::new(state, task_id, cx).with_back_label(if self.desk.inbox {
+                "Back to Inbox"
+            } else if from_list {
                 "Back to tasks"
             } else {
                 "Back to Home"
@@ -611,7 +710,14 @@ impl CompanyHomePage {
         cx: &mut Context<Self>,
     ) -> Self {
         let input_events = vec![
-            cx.observe(&state, |_, _, cx| cx.notify()),
+            cx.observe(&state, |page: &mut Self, state, cx| {
+                let attached = state.read(cx).engine().is_some();
+                if attached != page.attached {
+                    page.attached = attached;
+                    page.load(cx);
+                }
+                cx.notify();
+            }),
             cx.observe(&composer, |_, _, cx| cx.notify()),
         ];
         let path_input = cx.new(|cx| ComposerInput::new("File path inside your workspace", cx));
@@ -619,7 +725,11 @@ impl CompanyHomePage {
         let mut input_events = input_events;
         input_events.push(cx.observe(&path_input, |_, _, cx| cx.notify()));
         input_events.push(cx.observe(&content_input, |_, _, cx| cx.notify()));
+        let agent_chat_panel =
+            cx.new(|cx| agent_chat::CompanyAgentChatPage::new(composer.clone(), cx));
         let mut page = Self {
+            desk: desk::Desk::default(),
+            attached: state.read(cx).engine().is_some(),
             state,
             composer,
             home: None,
@@ -647,6 +757,7 @@ impl CompanyHomePage {
             workspace_loading: false,
             receipt: None,
             load_task: None,
+            model_check_task: None,
             file_task: None,
             write_task: None,
             refresh_task: None,
@@ -659,11 +770,11 @@ impl CompanyHomePage {
             bots_section: None,
             beads_panel: None,
             traces_panel: None,
-            agent_chat_panel: None,
+            workspace_visible: false,
+            agent_chat_panel,
             bots_panel: None,
             bots_events: None,
             trace_events: None,
-            agent_chat_events: None,
             _input_events: input_events,
         };
         page.load(cx);
@@ -690,7 +801,13 @@ impl CompanyHomePage {
             }));
         }
         let Some(engine) = self.state.read(cx).engine().cloned() else {
-            self.error = Some("Connecting to Company OS… retrying automatically".into());
+            self.load_task = None;
+            self.loading = false;
+            self.clear_company();
+            self.first_run = None;
+            self.error = None;
+            self.refresh_starters(cx);
+            cx.emit(CompanyHomeEvent::WorkspaceUpdated);
             cx.notify();
             return;
         };
@@ -700,76 +817,194 @@ impl CompanyHomePage {
         self.loading = true;
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let client = engine.client();
-            let (first_run, home, memory, pulse, roster, identity, workflows, operational_health) = futures::join!(
-                client.call(methods::READ_COMPANY_FIRST_RUN, serde_json::json!({})),
-                client.call(methods::READ_COMPANY_HOME, serde_json::json!({})),
+            // The verified company and its work are sufficient for chat. Don't
+            // hold the first frame behind memory, health or roster diagnostics.
+            let mut delays = [250, 500, 1000, 2000, 4000, 8000].into_iter();
+            let first = loop {
+                let result = client
+                    .call(
+                        methods::READ_COMPANY_FIRST_RUN,
+                        serde_json::json!({"deferModelCheck":true}),
+                    )
+                    .await;
+                let first = result
+                    .ok()
+                    .and_then(|v| serde_json::from_value::<first_run::FirstRunEvidence>(v).ok())
+                    .unwrap_or_else(|| first_run::FirstRunEvidence {
+                        issue_code: Some("api_unavailable".into()),
+                        ..Default::default()
+                    });
+                if first.has_authorized_company()
+                    || !matches!(
+                        first.issue_code.as_deref(),
+                        Some("api_unavailable" | "database_unavailable")
+                    )
+                {
+                    break first;
+                }
+                let Some(delay) = delays.next() else {
+                    break first;
+                };
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay))
+                    .await;
+            };
+            let check_models = first.issue_code.as_deref() == Some("model_checking");
+            let authorized = first.has_authorized_company();
+            let id = first.company_id.clone();
+            let Ok(()) = this.update(cx, |page, cx| {
+                if !authorized || page.authorized_id() != id.as_deref() {
+                    page.clear_company();
+                    if authorized && let Some(id) = &id {
+                        page.desk.saved = crate::settings::current(cx)
+                            .company_desks
+                            .remove(id)
+                            .unwrap_or_default();
+                        page.work_goal = page.desk.saved.goal.clone();
+                    }
+                }
+                page.company_name = first
+                    .company_name
+                    .clone()
+                    .filter(|_| authorized)
+                    .map(Into::into);
+                // Keep the company visible while the broker checks quota. A slow
+                // probe must survive the next ten-second records refresh.
+                if check_models && page.model_check_task.is_none() {
+                    let engine = engine.clone();
+                    let expected = first.company_id.clone();
+                    page.model_check_task = Some(cx.spawn(async move |this, cx| {
+                        let verified = engine
+                            .client()
+                            .call(methods::READ_COMPANY_FIRST_RUN, serde_json::json!({}))
+                            .await
+                            .ok()
+                            .and_then(|v| {
+                                serde_json::from_value::<first_run::FirstRunEvidence>(v).ok()
+                            });
+                        this.update(cx, |page, cx| {
+                            page.model_check_task = None;
+                            if let Some(verified) = verified
+                                && verified.company_id == expected
+                                && verified.has_authorized_company()
+                                && page.authorized_id() == expected.as_deref()
+                            {
+                                page.first_run = Some(verified);
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    }));
+                }
+                page.first_run = Some(first);
+                page.loading = authorized;
+                page.refresh_starters(cx);
+                cx.emit(CompanyHomeEvent::WorkspaceUpdated);
+                cx.notify();
+            }) else {
+                return;
+            };
+            if !authorized {
+                return;
+            }
+            let Some(id) = id else { return };
+            let records = client
+                .call(methods::READ_COMPANY_HOME, serde_json::json!({}))
+                .await;
+            let records = records
+                .ok()
+                .and_then(|v| serde_json::from_value::<CompanyHomeProjection>(v).ok());
+            if this
+                .update(cx, |page, cx| {
+                    if let Some(records) = records.filter(|h| h.company_id == id) {
+                        page.desk.saved.refresh(&records);
+                        page.home = Some(records);
+                        if page.desk.inbox {
+                            page.read_decisions(cx);
+                        }
+                        page.error = None;
+                    } else {
+                        page.error = Some(
+                            if page.home.is_some() {
+                                "Showing the last task list. Retrying automatically."
+                            } else {
+                                "Tasks are taking longer to load. Retrying automatically."
+                            }
+                            .into(),
+                        );
+                    }
+                    page.refresh_starters(cx);
+                    cx.emit(CompanyHomeEvent::WorkspaceUpdated);
+                    cx.notify();
+                })
+                .is_err()
+            {
+                return;
+            }
+            let (memory, pulse, roster, workflows, health) = futures::join!(
                 client.call(methods::READ_MEMORY_HEALTH, serde_json::json!({})),
                 client.call(methods::READ_COMPANY_PULSE, serde_json::json!({})),
                 client.call(methods::READ_COMPANY_AGENTS, serde_json::json!({})),
-                client.call(methods::READ_COMPANY_IDENTITY, serde_json::json!({})),
                 client.call(methods::READ_COMPANY_WORKFLOWS, serde_json::json!({})),
                 client.call(methods::READ_OPERATIONAL_HEALTH, serde_json::json!({})),
             );
             this.update(cx, |page, cx| {
                 page.loading = false;
-                let mut unavailable = Vec::new();
-                match first_run.and_then(|value| serde_json::from_value::<first_run::FirstRunEvidence>(value)
-                    .map_err(|error| zeron_rpc::RpcError::Failed(error.to_string()))) {
-                    Ok(first_run) => page.first_run = Some(first_run),
-                    Err(_) => unavailable.push("guided setup"),
+                if page.authorized_id() != Some(id.as_str()) {
+                    return;
                 }
-                match home.and_then(|v| serde_json::from_value::<CompanyHomeProjection>(v)
-                    .map_err(|e| zeron_rpc::RpcError::Failed(e.to_string()))) {
-                    Ok(home) => page.home = Some(home),
-                    Err(_) => unavailable.push("tasks and goals"),
-                }
-                if let Ok(workflows) = workflows.and_then(|value| {
-                    serde_json::from_value::<CompanyWorkflowDashboardProjection>(value)
-                        .map_err(|error| zeron_rpc::RpcError::Failed(error.to_string()))
-                }) {
-                    page.latest_run_by_task = workflows
-                        .runs
-                        .into_iter()
-                        .filter_map(|run| {
-                            run.task_id
-                                .filter(|task_id| !task_id.trim().is_empty())
-                                .map(|task_id| (task_id, run.run_id))
-                        })
-                        .fold(
-                            std::collections::HashMap::new(),
-                            |mut latest, (task_id, run_id)| {
-                                latest.entry(task_id).or_insert(run_id);
-                                latest
-                            },
-                        );
-                }
-                match roster.and_then(|v| serde_json::from_value::<CompanyAgentsProjection>(v)
-                    .map_err(|e| zeron_rpc::RpcError::Failed(e.to_string()))) {
-                    Ok(roster) => page.roster = Some(roster),
-                    Err(_) => unavailable.push("team"),
-                }
-                match identity.ok().and_then(|v| v.get("displayName").and_then(serde_json::Value::as_str).map(str::to_owned)) {
-                    Some(name) => page.company_name = Some(name.into()),
-                    None => unavailable.push("company name"),
-                }
-                page.memory = memory.ok().and_then(|v| serde_json::from_value(v).ok());
-                page.pulse = pulse.ok().and_then(|v| serde_json::from_value(v).ok());
-                match operational_health {
-                    Ok(value) if value.get("schema").and_then(serde_json::Value::as_str)
-                        == Some("hsm.company_os.operational_health.v1") => page.operational_health = Some(value),
-                    _ => {
-                        page.operational_health = None;
-                        unavailable.push("operational health");
+                if let Some(dashboard) = workflows
+                    .ok()
+                    .and_then(|v| {
+                        serde_json::from_value::<CompanyWorkflowDashboardProjection>(v).ok()
+                    })
+                    .filter(|d| d.company_id == id && !d.stale)
+                {
+                    page.latest_run_by_task.clear();
+                    for run in dashboard.runs {
+                        if let Some(task) = run.task_id.filter(|s| !s.trim().is_empty()) {
+                            page.latest_run_by_task.entry(task).or_insert(run.run_id);
+                        }
                     }
                 }
-                page.error = (!unavailable.is_empty()).then(|| format!(
-                    "Could not refresh {}. Previously loaded records may be out of date. Refresh to retry.",
-                    unavailable.join(", ")
-                ).into());
+                page.roster = roster
+                    .ok()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .filter(|r: &CompanyAgentsProjection| r.company_id == id);
+                page.memory = memory.ok().and_then(|v| serde_json::from_value(v).ok());
+                page.pulse = pulse
+                    .ok()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .filter(|p: &CompanyPulseProjection| p.company_id == id);
+                page.operational_health = health.ok().filter(|v| {
+                    v["schema"] == "hsm.company_os.operational_health.v1" && v["company_id"] == id
+                });
+                page.refresh_starters(cx);
                 cx.notify();
-            }).ok();
+            })
+            .ok();
         }));
         cx.notify();
+    }
+
+    fn clear_company(&mut self) {
+        self.model_check_task = None;
+        self.desk = desk::Desk::default();
+        self.company_name = None;
+        self.home = None;
+        self.pulse = None;
+        self.roster = None;
+        self.memory = None;
+        self.operational_health = None;
+        self.work_goal = None;
+        self.task_detail = None;
+        self.task_detail_event = None;
+        self.latest_run_by_task.clear();
+        self.bots_panel = None;
+        self.bots_section = None;
+        self.beads_panel = None;
+        self.traces_panel = None;
+        self.error = None;
     }
 
     fn read_file(&mut self, cx: &mut Context<Self>) {
@@ -1585,11 +1820,20 @@ impl CompanyHomePage {
 
 #[allow(dead_code)]
 mod agent_adapt;
-mod control;
-pub(crate) mod task_workspace;
 mod agent_builder;
 mod agent_capabilities;
 mod agent_chat;
+mod checkins;
+pub(crate) use checkins::CheckIn;
+mod desk;
+#[cfg(target_os = "macos")]
+mod pdf_text;
+pub(crate) use desk::DeskPreferences;
+mod control;
+mod starters;
+pub(crate) mod task_workspace;
+#[cfg(test)]
+pub(crate) use agent_chat::example_home;
 mod agent_groups;
 mod world;
 pub(crate) use agent_groups::BotChatSeed;
@@ -1670,6 +1914,10 @@ impl SkillsPage {
         page
     }
 
+    pub(crate) fn revisit(&mut self, cx: &mut Context<Self>) {
+        self.load(cx);
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             self.error = Some("Company OS engine is not connected".into());
@@ -1679,14 +1927,11 @@ impl SkillsPage {
         self.loading = true;
         self.error = None;
         let task = cx.spawn(async move |this, cx| {
-            let skills = engine
-                .client()
-                .call(methods::READ_COMPANY_SKILLS, serde_json::json!({}))
-                .await;
-            let agents = engine
-                .client()
-                .call(methods::READ_COMPANY_AGENTS, serde_json::json!({}))
-                .await;
+            let client = engine.client();
+            let (skills, agents) = futures::join!(
+                client.call(methods::READ_COMPANY_SKILLS, serde_json::json!({})),
+                client.call(methods::READ_COMPANY_AGENTS, serde_json::json!({})),
+            );
             let _ = this.update(cx, |page, cx| {
                 page.loading = false;
                 match (skills, agents) {
@@ -1704,8 +1949,10 @@ impl SkillsPage {
                                 .map(|agent| agent.agent_id.clone());
                         }
                     }
-                    (Err(error), _) | (_, Err(error)) => {
-                        page.error = Some(SharedString::from(error.to_string()));
+                    (Err(_), _) | (_, Err(_)) => {
+                        page.skills = None;
+                        page.agents = None;
+                        page.error = Some("Couldn’t load skills. Refresh to try again.".into());
                     }
                 }
                 cx.notify();
@@ -3022,6 +3269,10 @@ impl AgentsPage {
         }));
     }
 
+    pub(crate) fn revisit(&mut self, cx: &mut Context<Self>) {
+        self.load(cx);
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             self.error = Some("Company OS engine is not connected".into());
@@ -3043,10 +3294,9 @@ impl AgentsPage {
                                 Some("Company OS returned an unreadable roster projection".into());
                         }
                     }
-                    Err(error) => {
-                        page.error = Some(
-                            format!("Company OS workforce roster is unavailable: {error}").into(),
-                        );
+                    Err(_) => {
+                        page.agents = None;
+                        page.error = Some("Couldn’t load your team. Refresh to try again.".into());
                     }
                 }
                 cx.notify();
@@ -3412,6 +3662,24 @@ impl CompanyEvidencePage {
         self.error = None;
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let result = load_evidence_document(&engine, &activity, local_root.as_deref()).await;
+            #[cfg(target_os = "macos")]
+            let result = if let Ok(mut doc) = result {
+                let path = activity.source_path.as_deref().or(doc.path.as_deref()).unwrap_or_default();
+                let location = source_location(path);
+                if location.path.to_ascii_lowercase().ends_with(".pdf") || doc.mime_type.as_deref()==Some("application/pdf") {
+                    let page = location.line.unwrap_or(1);
+                    let bytes = doc.content_base64.as_ref().and_then(|s| BASE64.decode(s).ok())
+                        .or_else(||doc.content.take().map(String::into_bytes));
+                    let text = cx.background_executor().spawn(async move {
+                        pdf_text::page_text(bytes?,page)
+                    }).await;
+                    doc.content = text;
+                    doc.mime_type = Some("application/pdf".into());
+                    if doc.content.is_none() {
+                        Err(format!("Page {page} has no readable text or is unavailable."))
+                    } else { Ok(doc) }
+                } else { Ok(doc) }
+            } else { result };
             this.update(cx, |page, cx| {
                 page.loading = false;
                 match result {
@@ -3509,6 +3777,20 @@ impl Render for CompanyEvidencePage {
                             ))),
                     )
                     .child(self.render_context_chips(document.as_ref(), &theme, cx))
+                    .when_some(document.as_ref(), |mut el,doc| {
+                        let Some(text)=doc.content.as_deref() else {return el};
+                        let location=source_location(activity.source_path.as_deref().or(doc.path.as_deref()).unwrap_or_default());
+                        let line=if doc.mime_type.as_deref()==Some("application/pdf") {
+                            el=el.child(div().text_size(px(13.)).child(format!("PDF · Page {}",location.line.unwrap_or(1))));
+                            location.column
+                        } else { location.line };
+                        let Some(line)=line else {return el};
+                        let excerpt=desk::passage(text,line);
+                        el.child(div().rounded(px(8.)).bg(theme.accent.opacity(0.08)).p(px(12.))
+                            .text_size(px(13.)).child(if let Some(excerpt)=excerpt {
+                                format!("Cited line {line}  ·  {excerpt}")
+                            } else { "This line is outside the available source.".to_owned() }))
+                    })
                     .when_some(error, |el, error| {
                         el.child(
                             div()
@@ -4080,6 +4362,14 @@ mod tests {
 
     #[test]
     fn file_links_resolve_to_workspace_paths_without_launch_services() {
+        assert_eq!(
+            resolve_workspace_link("contract.pdf#page=3&line=8", Some(Path::new("leases"))),
+            Some("leases/contract.pdf:3:8".into())
+        );
+        assert_eq!(
+            resolve_workspace_link("brief.md#L5", Some(Path::new("work"))),
+            Some("work/brief.md:5".into())
+        );
         assert_eq!(
             resolve_workspace_link("notes/result.md", Some(Path::new("docs"))),
             Some("docs/notes/result.md".into())

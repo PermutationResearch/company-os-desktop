@@ -138,6 +138,9 @@ fn route(tools: &Arc<Tools>, message: Value, out: &mpsc::Sender<String>) -> Opti
 pub async fn handle_request(tools: &Tools, id: Value, method: &str, params: Value) -> Value {
     match method {
         "initialize" => {
+            if let Err(error) = tools.outside_agent_ready().await {
+                return error_response(id, INVALID_REQUEST, &error);
+            }
             let requested = params
                 .get("protocolVersion")
                 .and_then(Value::as_str)
@@ -151,7 +154,8 @@ pub async fn handle_request(tools: &Tools, id: Value, method: &str, params: Valu
                 id,
                 json!({
                     "protocolVersion": version,
-                    "capabilities": { "tools": { "listChanged": false } },
+                    "capabilities": { "tools": { "listChanged": false },
+                        "experimental": { "companyOsOutsideAgentGrants": { "version": 1 } } },
                     "serverInfo": {
                         "name": "zeron",
                         "version": env!("CARGO_PKG_VERSION"),

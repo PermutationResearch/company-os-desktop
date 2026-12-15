@@ -6,6 +6,10 @@
 //! may cache this projection, but it cannot promote cached state into business
 //! truth or manufacture authority.
 
+mod business_cards;
+pub use business_cards::{BusinessCard, BusinessCards, CARD_KINDS, project_business_cards};
+mod source_sync;
+pub use source_sync::{CompanySourceSync, SourceSync, project_source_sync};
 pub mod workflow_story;
 pub use workflow_story::*;
 

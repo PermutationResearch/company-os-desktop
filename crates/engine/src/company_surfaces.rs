@@ -35,9 +35,12 @@ mod agent_builder;
 mod beads;
 mod connector_sign_in;
 mod desktop_control;
+pub(crate) mod live_models;
 mod openui;
+mod outside_agents;
 mod records;
 mod recurring_overrides;
+mod shared_memory;
 mod world;
 
 #[cfg(test)]
@@ -229,6 +232,41 @@ async fn active_startup_issue(issue_code: Option<String>, api_base: &str) -> Opt
         Err(_) => false,
     };
     (!healthy).then_some(issue_code)
+}
+
+// Some releases report only the most recent provider in setup-readiness.
+// An unknown quota on that account need not hide another verified route.
+// This only informs the setup indicator. Each run still checks its exact route.
+fn other_provider_ready(company: &str, unknown: &str, report: &Value, now: DateTime<Utc>) -> bool {
+    let snapshot = &report["providerObservationSnapshot"];
+    if report["companyId"] != company
+        || report["schema"] != "company_resilience_intelligence.v1"
+        || snapshot["schema"] != "company_provider_observation_snapshot.v1"
+        || snapshot["source"] != "latest_observation_per_provider"
+    {
+        return false;
+    }
+    // The API supplies the oldest observation in the snapshot.
+    let Some(at) = snapshot["evidenceAsOf"]
+        .as_str()
+        .and_then(|s| s.parse::<DateTime<Utc>>().ok())
+    else {
+        return false;
+    };
+    if at > now || now - at > chrono::Duration::minutes(15) {
+        return false;
+    }
+    snapshot["observations"].as_array().is_some_and(|rows| {
+        rows.iter()
+            .any(|r| r["providerKey"] == unknown && r["health"] == "unknown")
+            && rows.iter().any(|r| {
+                r["providerKey"]
+                    .as_str()
+                    .is_some_and(|key| !key.is_empty() && key != unknown)
+                    && r["health"] == "healthy"
+                    && r["quota"]["status"] == "ready"
+            })
+    })
 }
 
 fn apply_setup_readiness(projection: &mut CompanyFirstRunProjection, readiness: &Value) {
@@ -776,7 +814,7 @@ impl CompanySurfacesClient {
         }
     }
 
-    async fn first_run_projection(&self) -> CompanyFirstRunProjection {
+    async fn first_run_projection(&self, live: bool) -> CompanyFirstRunProjection {
         let mut projection = CompanyFirstRunProjection {
             schema: COMPANY_FIRST_RUN_SCHEMA.to_owned(),
             company_id: Some(self.config.company_id.clone()),
@@ -806,13 +844,44 @@ impl CompanySurfacesClient {
             }
         }
         match self.get("setup-readiness").await {
-            Ok(readiness) => apply_setup_readiness(&mut projection, &readiness),
+            Ok(readiness) => {
+                apply_setup_readiness(&mut projection, &readiness);
+                if !live
+                    && let Some(provider) = readiness["checks"].as_array().and_then(|checks| {
+                        checks
+                            .iter()
+                            .find(|check| {
+                                check["id"] == "model"
+                                    && check["status"] == "not_observed"
+                                    && check["evidence"]["source"]
+                                        == "company_provider_observations"
+                            })
+                            .and_then(|check| check["evidence"]["provider"].as_str())
+                    })
+                    && let Ok(Ok(report)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        self.get("intelligence/resilience"),
+                    )
+                    .await
+                    && other_provider_ready(&self.config.company_id, provider, &report, Utc::now())
+                {
+                    projection.model_ready = true;
+                    projection.issue_code = projection
+                        .proof_run_id
+                        .is_none()
+                        .then(|| "proof_not_ready".into());
+                }
+            }
             Err(error) => projection.issue_code = Some(first_run_issue_code(&error).into()),
         }
         projection
     }
 
     async fn get(&self, suffix: &str) -> Result<Value, String> {
+        Self::read_json_response(self.get_response(suffix).await?).await
+    }
+
+    async fn get_response(&self, suffix: &str) -> Result<reqwest::Response, String> {
         let mut response = self
             .auth(self.http.get(self.url(suffix)))
             .send()
@@ -837,6 +906,10 @@ impl CompanySurfacesClient {
                 .await
                 .map_err(|error| error.to_string())?;
         }
+        Ok(response)
+    }
+
+    async fn read_json_response(response: reqwest::Response) -> Result<Value, String> {
         let status = response.status();
         let body = response.text().await.map_err(|error| error.to_string())?;
         if !status.is_success() {
@@ -2052,14 +2125,22 @@ impl CompanySurfacesClient {
         }))
     }
 
+    async fn inbox(&self) -> Result<Value, String> {
+        let response = self
+            .get("workflow-approvals?status=pending&limit=200")
+            .await?;
+        inbox_projection(&self.config.company_id, &response)
+    }
+
     async fn home(&self, params: &HomeParams) -> Result<CompanyHomeProjection, String> {
-        let goals = self.get("goals").await?;
-        let tasks = self.get("tasks?limit=100").await?;
-        let activity = self.activity_value(params.chat_id.as_deref(), 50).await?;
-        let recommendations = self
-            .get("flywheel/recommendations?limit=8")
-            .await
-            .unwrap_or_else(|_| serde_json::json!({"recommendations": []}));
+        let (goals, tasks, activity, recommendations) = tokio::join!(
+            self.get("goals"),
+            self.get("tasks?limit=100"),
+            self.activity_value(params.chat_id.as_deref(), 50),
+            self.get("flywheel/recommendations?limit=8"),
+        );
+        let (goals, tasks, activity) = (goals?, tasks?, activity?);
+        let recommendations = recommendations.unwrap_or(Value::Null);
         let goals = parse_goals(&goals, &self.config.company_id);
         let tasks = parse_tasks(&tasks, &self.config.company_id);
         let activity_rows = parse_activity(&activity);
@@ -2162,8 +2243,10 @@ impl CompanySurfacesClient {
     }
 
     async fn connectors(&self) -> Result<CompanyConnectorsProjection, String> {
-        let catalog = self.get("connectors/catalog").await?;
-        let accounts = self.get("connector-accounts").await?;
+        let (catalog, accounts) = tokio::try_join!(
+            self.get("connectors/catalog"),
+            self.get("connector-accounts"),
+        )?;
         let summary = catalog.get("summary").unwrap_or(&Value::Null);
         Ok(CompanyConnectorsProjection {
             schema: COMPANY_CONNECTORS_SCHEMA.into(),
@@ -2385,7 +2468,18 @@ impl CompanySurfacesClient {
                 .and_then(|run| string_field(run, "id"))
         });
         let story = match selected_run_id.as_deref() {
-            Some(run_id) => Some(self.get(&format!("agent-runs/{run_id}/story")).await?),
+            Some(run_id) => {
+                let response = self
+                    .get_response(&format!("agent-runs/{run_id}/story"))
+                    .await?;
+                // The catalog is separately authorized. A failed story query
+                // must not erase it or leave old approval actions in the UI.
+                if response.status().is_server_error() {
+                    None
+                } else {
+                    Some(Self::read_json_response(response).await?)
+                }
+            }
             None => None,
         };
         crate::company_workflow_story::project_dashboard(
@@ -3262,6 +3356,49 @@ fn public_trace_stream_projection(
         "durationInNanos": duration,
         "toolName": optional_string("tool_name", 120)?,
         "errorCode": optional_string("error_code", 120)?,
+    }))
+}
+
+// The desktop gets the decision index only. The authoritative run view
+// supplies the exact action and controls after a separate authenticated read.
+fn inbox_projection(company: &str, response: &Value) -> Result<Value, String> {
+    if response["schema"] != "hsm.company_os.workflow_approvals.v1"
+        || response["company_id"] != company
+    {
+        return Err("Approval list does not match this workspace".into());
+    }
+    let now = Utc::now();
+    let mut approvals = Vec::new();
+    for row in response["approvals"]
+        .as_array()
+        .ok_or("Missing approval list")?
+    {
+        if row["company_id"] != company || row["status"] != "pending" {
+            continue;
+        }
+        // The ledger can retain pending status past the deadline. A closed
+        // decision window is history and cannot be acted on from this Inbox.
+        if let Some(deadline) = row["expires_at"].as_str()
+            && deadline.parse::<DateTime<Utc>>().is_ok_and(|at| at <= now)
+        {
+            continue;
+        }
+        let uuid = |v: &Value| {
+            uuid::Uuid::parse_str(v.as_str()?)
+                .ok()
+                .map(|id| id.to_string())
+        };
+        let Some(id) = uuid(&row["id"]) else { continue };
+        let label = |key: &str| row[key].as_str().map(sanitize_public_text);
+        approvals.push(serde_json::json!({
+            "id": id, "action": label("action_type"), "reason": label("policy_reason"),
+            "risk": label("risk_level"), "runId": uuid(&row["workflow"]["run_id"]),
+            "taskId": uuid(&row["workflow"]["task_id"]), "expiresAt": label("expires_at"),
+        }));
+    }
+    Ok(serde_json::json!({
+        "companyId": company, "approvals": approvals,
+        "more": response["page"]["next_offset"].is_number(),
     }))
 }
 
@@ -4156,7 +4293,17 @@ fn workflow_watch_stream(
             let mut first_attempt = first;
             loop {
                 if !first_attempt {
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    let summary_only =
+                        last.as_ref()
+                            .is_some_and(|d: &CompanyWorkflowDashboardProjection| {
+                                !d.runs.is_empty() && d.selected_story.is_none()
+                            });
+                    tokio::time::sleep(std::time::Duration::from_secs(if summary_only {
+                        10
+                    } else {
+                        1
+                    }))
+                    .await;
                 }
                 first_attempt = false;
                 match client.workflows(&params).await {
@@ -4164,6 +4311,8 @@ fn workflow_watch_stream(
                         let changed = last.as_ref().is_none_or(
                             |previous: &CompanyWorkflowDashboardProjection| {
                                 previous.revision != dashboard.revision
+                                    || previous.selected_story.is_some()
+                                        != dashboard.selected_story.is_some()
                                     || previous.runs != dashboard.runs
                             },
                         );
@@ -4204,6 +4353,7 @@ fn workflow_watch_stream(
 }
 
 pub struct CompanySurfacesRpc {
+    live_models: live_models::LiveModels,
     client: Result<CompanySurfacesClient, String>,
     reload_binding: bool,
     connector_sign_in: connector_sign_in::ConnectorSignIn,
@@ -4211,10 +4361,28 @@ pub struct CompanySurfacesRpc {
 }
 
 impl CompanySurfacesRpc {
+    pub(crate) fn observe_picker(
+        &self,
+        company: &str,
+        id: zeron_proto::HarnessId,
+        rows: &[zeron_proto::Model],
+    ) {
+        self.live_models.observe(company, id, rows);
+    }
+
+    pub(crate) fn with_registry(
+        mut self,
+        registry: std::sync::Arc<crate::registry::HarnessRegistry>,
+    ) -> Self {
+        self.live_models.registry = Some(registry);
+        self
+    }
+
     pub fn from_env() -> Self {
         Self {
             client: CompanySurfacesConfig::from_env().map(CompanySurfacesClient::new),
             reload_binding: true,
+            live_models: Default::default(),
             connector_sign_in: Default::default(),
             agent_builder: Default::default(),
         }
@@ -4224,6 +4392,7 @@ impl CompanySurfacesRpc {
         Self {
             client: Ok(CompanySurfacesClient::new(config)),
             reload_binding: false,
+            live_models: Default::default(),
             connector_sign_in: Default::default(),
             agent_builder: Default::default(),
         }
@@ -4241,6 +4410,7 @@ impl CompanySurfacesRpc {
         matches!(
             method,
             methods::READ_COMPANY_HOME
+                | methods::READ_COMPANY_INBOX
                 | methods::READ_OPERATIONAL_HEALTH
                 | methods::READ_COMPANY_WORLD
                 | methods::MUTATE_COMPANY_WORLD
@@ -4249,6 +4419,8 @@ impl CompanySurfacesRpc {
                 | methods::READ_COMPANY_IDENTITY
                 | methods::READ_HUMAN_WORKING_PREFERENCES
                 | methods::APPEND_HUMAN_WORKING_PREFERENCE
+                | methods::READ_OUTSIDE_AGENTS
+                | methods::REVOKE_OUTSIDE_AGENT
                 | methods::READ_COMPANY_TASK_DETAIL
                 | methods::READ_COMPANY_PULSE
                 | methods::QUERY_COMPANY_TRACES
@@ -4260,6 +4432,8 @@ impl CompanySurfacesRpc {
                 | methods::READ_COMPANY_RUN_TIMELINE
                 | methods::READ_COMPANY_RUN_DIFF
                 | methods::PREVIEW_COMPANY_RUN_OPERATION
+                | methods::READ_COMPANY_SHARED_MEMORY
+                | methods::CORRECT_COMPANY_SHARED_MEMORY
                 | methods::READ_COMPANY_RECURRING_OVERRIDES
                 | methods::READ_COMPANY_ACTIVITY
                 | methods::ENQUEUE_COMPANY_CHAT
@@ -4279,6 +4453,8 @@ impl CompanySurfacesRpc {
                 | methods::READ_COMPANY_SKILLS
                 | methods::GET_COMPANY_DESKTOP_CONTROL_STATUS
                 | methods::READ_COMPANY_CONNECTORS
+                | methods::READ_COMPANY_BUSINESS_CARDS
+                | methods::READ_COMPANY_SOURCE_SYNC
                 | methods::START_COMPANY_CONNECTOR_SIGN_IN
                 | methods::READ_COMPANY_CONNECTOR_SIGN_IN_SETUP
                 | methods::READ_COMPANY_CONNECTOR_SIGN_IN
@@ -4329,7 +4505,8 @@ impl RpcService for CompanySurfacesRpc {
             );
         }
         if method == methods::READ_COMPANY_FIRST_RUN {
-            if !params.as_object().is_some_and(|object| object.is_empty()) {
+            let defer = params == serde_json::json!({"deferModelCheck": true});
+            if !defer && !params.as_object().is_some_and(|object| object.is_empty()) {
                 return Err(RpcError::BadParams(
                     "Guided first run does not accept a company override".into(),
                 ));
@@ -4351,8 +4528,12 @@ impl RpcService for CompanySurfacesRpc {
                     });
                 }
             }
-            let projection = match self.resolved_client() {
-                Ok(client) => client.first_run_projection().await,
+            let mut projection = match self.resolved_client() {
+                Ok(client) => {
+                    client
+                        .first_run_projection(self.live_models.registry.is_some())
+                        .await
+                }
                 Err(_) => CompanyFirstRunProjection {
                     schema: COMPANY_FIRST_RUN_SCHEMA.to_owned(),
                     company_id: None,
@@ -4366,6 +4547,7 @@ impl RpcService for CompanySurfacesRpc {
                         .or_else(|| Some("company_required".into())),
                 },
             };
+            self.live_models.refresh(&mut projection, defer).await;
             return RpcReply::value(&projection);
         }
         let client = self.resolved_client().map_err(RpcError::Failed)?;
@@ -4422,6 +4604,29 @@ impl RpcService for CompanySurfacesRpc {
                         .map_err(RpcError::Failed)?,
                 )
             }
+            methods::READ_OUTSIDE_AGENTS => {
+                if !params.as_object().is_some_and(|object| object.is_empty()) {
+                    return Err(RpcError::BadParams(
+                        "Outside agents accept no company or membership override".into(),
+                    ));
+                }
+                RpcReply::value(&client.outside_agents().await.map_err(RpcError::Failed)?)
+            }
+            methods::REVOKE_OUTSIDE_AGENT => {
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                struct Params {
+                    grant_id: uuid::Uuid,
+                }
+                let params: Params = serde_json::from_value(params)
+                    .map_err(|error| RpcError::BadParams(error.to_string()))?;
+                RpcReply::value(
+                    &client
+                        .revoke_outside_agent(params.grant_id)
+                        .await
+                        .map_err(RpcError::Failed)?,
+                )
+            }
             methods::APPEND_HUMAN_WORKING_PREFERENCE => {
                 let params: AppendHumanPreferenceParams = serde_json::from_value(params)
                     .map_err(|error| RpcError::BadParams(error.to_string()))?;
@@ -4446,6 +4651,14 @@ impl RpcService for CompanySurfacesRpc {
                         .await
                         .map_err(RpcError::Failed)?,
                 )
+            }
+            methods::READ_COMPANY_INBOX => {
+                if params != serde_json::json!({}) {
+                    return Err(RpcError::BadParams(
+                        "Inbox uses the current workspace".into(),
+                    ));
+                }
+                RpcReply::value(&client.inbox().await.map_err(RpcError::Failed)?)
             }
             methods::READ_COMPANY_HOME => {
                 let params: HomeParams = serde_json::from_value(params)
@@ -4549,6 +4762,9 @@ impl RpcService for CompanySurfacesRpc {
                         .await
                         .map_err(RpcError::Failed)?,
                 )
+            }
+            methods::READ_COMPANY_SHARED_MEMORY | methods::CORRECT_COMPANY_SHARED_MEMORY => {
+                client.shared_memory(method, params).await
             }
             methods::READ_COMPANY_RECURRING_OVERRIDES => {
                 if !params.as_object().is_some_and(|object| object.is_empty()) {
@@ -4712,6 +4928,49 @@ impl RpcService for CompanySurfacesRpc {
                         .await
                         .map_err(RpcError::Failed)?,
                 )
+            }
+            methods::READ_COMPANY_BUSINESS_CARDS => {
+                let mut result = company_os_viewport::BusinessCards {
+                    company_id: client.config.company_id.clone(),
+                    ..Default::default()
+                };
+                // Each list is independently permissioned. Never fill a denied
+                // category from a less restricted summary or another workspace.
+                let client = &client;
+                let reads = company_os_viewport::CARD_KINDS.map(|kind| async move {
+                    let response = client
+                        .get(&format!("intelligence/business-data/entities/{kind}"))
+                        .await
+                        .ok()?;
+                    company_os_viewport::project_business_cards(kind, &response)
+                });
+                for cards in futures::future::join_all(reads).await {
+                    if let Some(cards) = cards {
+                        result.cards.extend(cards);
+                    } else {
+                        result.partial = true;
+                    }
+                }
+                RpcReply::value(&result)
+            }
+            methods::READ_COMPANY_SOURCE_SYNC => {
+                let response = client
+                    .get_response("intelligence/business-data")
+                    .await
+                    .map_err(RpcError::Failed)?;
+                if response.status() == reqwest::StatusCode::FORBIDDEN {
+                    return RpcReply::value(&company_os_viewport::CompanySourceSync {
+                        company_id: client.config.company_id.clone(),
+                        restricted: true,
+                        sources: Vec::new(),
+                    });
+                }
+                let summary = CompanySurfacesClient::read_json_response(response)
+                    .await
+                    .map_err(RpcError::Failed)?;
+                let sync = company_os_viewport::project_source_sync(&client.config.company_id, &summary)
+                    .ok_or_else(|| RpcError::Failed("Invalid source status response".into()))?;
+                RpcReply::value(&sync)
             }
             methods::READ_COMPANY_CONNECTORS => {
                 RpcReply::value(&client.connectors().await.map_err(RpcError::Failed)?)
@@ -5035,6 +5294,67 @@ mod tests {
         assert_eq!(silent, Value::Null, "a silent room has no activity time");
     }
 
+    #[test]
+    fn inbox_retains_only_pending_current_company_decisions() {
+        let id = "00000000-0000-0000-0000-000000000001";
+        let response = serde_json::json!({
+            "schema":"hsm.company_os.workflow_approvals.v1", "company_id":"studio",
+            "approvals":[
+                {"company_id":"studio","status":"pending","action_type":"dispatch","id":id,"request_payload":"private"},
+                {"company_id":"studio","status":"pending","id":id,"expires_at":"2001-01-01T00:00:00Z"},
+                {"company_id":"other","status":"pending","id":id},
+                {"company_id":"studio","status":"approved","id":id}
+            ]
+        });
+        let page = inbox_projection("studio", &response).unwrap();
+        assert_eq!(page["approvals"].as_array().unwrap().len(), 1);
+        assert_eq!(page["approvals"][0]["action"], "dispatch");
+        assert!(!page.to_string().contains("private"));
+        assert!(inbox_projection("other", &response).is_err());
+    }
+
+    #[tokio::test]
+    async fn workflow_catalog_survives_a_story_outage() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rpc = CompanySurfacesRpc::new(CompanySurfacesConfig {
+            api_base: format!("http://{}", listener.local_addr().unwrap()),
+            ..client().config
+        });
+        let server = async {
+            for (status, body) in [
+                (
+                    "200 OK",
+                    r#"{"runs":[{"id":"00000000-0000-0000-0000-000000000002","status":"completed"}]}"#,
+                ),
+                ("500 Server Error", "{}"),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0_u8; 512];
+                stream.read(&mut request).await.unwrap();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        };
+        let read = rpc.handle(methods::READ_COMPANY_WORKFLOWS, serde_json::json!({}));
+        let (_, reply) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(server, read)
+        })
+        .await
+        .unwrap();
+        let RpcReply::Value(view) = reply.unwrap() else {
+            panic!("expected a workflow snapshot")
+        };
+        assert_eq!(view["runs"][0]["status"], "completed");
+        assert!(
+            view["selectedStory"].is_null(),
+            "no decision authority without a story"
+        );
+    }
+
     #[tokio::test]
     async fn startup_issue_clears_when_the_api_recovers() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -5115,6 +5435,31 @@ mod tests {
             })));
 
         assert!(projected.is_null());
+    }
+
+    #[test]
+    fn first_run_projection_requires_fresh_scoped_alternative_route() {
+        let now = Utc::now();
+        let report = serde_json::json!({
+            "schema":"company_resilience_intelligence.v1",
+            "companyId":"a",
+            "providerObservationSnapshot":{
+                "schema":"company_provider_observation_snapshot.v1",
+                "source":"latest_observation_per_provider",
+                "evidenceAsOf":now,
+                "observations":[{"providerKey":"claude-code","health":"unknown"},
+                    {"providerKey":"codex","health":"healthy","quota":{"status":"ready"}}]
+            }
+        });
+        assert!(other_provider_ready("a", "claude-code", &report, now));
+        assert!(!other_provider_ready("b", "claude-code", &report, now));
+        assert!(!other_provider_ready("a", "codex", &report, now));
+        assert!(!other_provider_ready(
+            "a",
+            "claude-code",
+            &report,
+            now + chrono::Duration::minutes(16)
+        ));
     }
 
     #[test]
