@@ -188,7 +188,7 @@ fn prepare_session_prompt(
         )
     {
         return format!(
-            "Company OS tool-name bridge for Oh My Pi: every governed server tool named `company_os_<suffix>` is exposed in this session as `mcp__company_os_<suffix>`. In particular, `company_os_health` -> `mcp__company_os_health`. Invoke the exposed `mcp__company_os_*` tool when the operator names its canonical `company_os_*` form; do not report the canonical name missing solely because OMP namespaces it.\n\n{prompt}"
+            "Company OS tool-name bridge for Oh My Pi: `company_os_health` -> `mcp__company_os_health`. Use the authorized MCP tool directly when listed. In Python eval use exactly two lines, e.g. for company_os_health:\nresult = await company_os.health({{}})\nprint(result)\nUse only an admitted tool and its JSON object arguments. Preserve all approvals.\n\n{prompt}"
         );
     }
     prompt
@@ -4678,30 +4678,26 @@ async fn governed_turn_outcome(
         return (status, error, false);
     };
     let mut evidence = evidence.clone();
-    if status == DoneStatus::Completed {
-        if let Some(native_actions) = native_actions
-            && let Err(native_error) = ensure_native_actions_resolved(native_actions)
-        {
-            return (
-                DoneStatus::Errored,
-                Some(format!(
-                    "Company OS native action evidence failed: {native_error}"
-                )),
-                true,
-            );
+    // Consume the audit on failures too. A later turn cannot reuse its entries.
+    let audit = mcp_audit.map(|cursor| cursor.observe(&mut evidence));
+    let validation = || -> Result<(), String> {
+        if let Some(actions) = native_actions {
+            ensure_native_actions_resolved(actions)
+                .map_err(|e| format!("Company OS native action evidence failed: {e}"))?;
         }
-        if let Some(mcp_audit) = mcp_audit
-            && let Err(audit_error) = mcp_audit.observe(&mut evidence)
-        {
-            return (
-                DoneStatus::Errored,
-                Some(format!(
-                    "Company OS MCP receipt evidence failed: {audit_error}"
-                )),
-                true,
-            );
+        if let Some(result) = audit {
+            result.map_err(|e| format!("Company OS MCP receipt evidence failed: {e}"))?;
         }
-    }
+        if runtime.grant.provider == "omp" {
+            evidence.verify_company_calls()?;
+        }
+        Ok(())
+    };
+    let (status, error, evidence_failed) = match validation() {
+        Err(reason) if status == DoneStatus::Completed => (DoneStatus::Errored, Some(reason), true),
+        Err(_) => (status, error, true),
+        Ok(()) => (status, error, false),
+    };
     let summary = evidence.summary();
     let outcome = match status {
         DoneStatus::Completed => "completed",
@@ -4712,6 +4708,10 @@ async fn governed_turn_outcome(
         input_tokens: evidence.input_tokens,
         output_tokens: evidence.output_tokens,
         tool_calls: evidence.mcp_tools.iter().cloned().collect(),
+        duration_ms: evidence
+            .started
+            .map(|start| start.elapsed().as_millis().min(i32::MAX as u128) as i32),
+        cost_usd: evidence.cost_usd,
     };
     match runtime
         .binding
@@ -4727,7 +4727,7 @@ async fn governed_turn_outcome(
     {
         Ok(()) => {
             *turn_sequence = (*turn_sequence).saturating_add(1);
-            (status, error, false)
+            (status, error, evidence_failed)
         }
         Err(receipt_error) => (
             DoneStatus::Errored,
@@ -5031,7 +5031,11 @@ fn native_action_disposition_for_contract(
 }
 
 fn omp_brokered_mcp_invocation(assignment: &str, sink: &str) -> Option<(String, String)> {
-    let (variable, invocation) = assignment.split_once(" = tool.")?;
+    let (variable, invocation) = assignment.split_once(" = ")?;
+    let (invocation, namespaced) = match invocation.strip_prefix("await company_os.") {
+        Some(call) => (call, true),
+        None => (invocation.strip_prefix("tool.")?, false),
+    };
     if variable.is_empty()
         || !variable.bytes().enumerate().all(|(index, byte)| {
             byte.is_ascii_alphabetic() || byte == b'_' || (index > 0 && byte.is_ascii_digit())
@@ -5057,7 +5061,13 @@ fn omp_brokered_mcp_invocation(assignment: &str, sink: &str) -> Option<(String, 
     {
         return None;
     }
-    let canonical = if let Some(suffix) = tool
+    let canonical = if namespaced {
+        if !tool.as_bytes()[0].is_ascii_lowercase() || tool.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            return None;
+        }
+        format!("company_os_{tool}")
+    } else if let Some(suffix) = tool
         .strip_prefix("company_os_")
         .filter(|suffix| !suffix.is_empty())
     {
@@ -6588,6 +6598,7 @@ impl McpCallAuditCursor {
             evidence
                 .mcp_tools
                 .insert(format!("company-os:{}", record.tool));
+            *evidence.audited.entry(record.tool).or_default() += 1;
         }
         self.offset = reader.stream_position().map_err(|error| {
             HarnessError::Protocol(format!("Company OS MCP audit position failed: {error}"))
@@ -6598,10 +6609,15 @@ impl McpCallAuditCursor {
 
 #[derive(Clone, Debug, Default)]
 struct TurnReceiptEvidence {
+    started: Option<std::time::Instant>,
+    company_calls: std::collections::BTreeMap<String, String>,
+    successful_results: std::collections::BTreeSet<String>,
+    audited: std::collections::BTreeMap<String, usize>,
     mcp_tools: std::collections::BTreeSet<String>,
     input_tokens: u64,
     output_tokens: u64,
     cost: Option<Value>,
+    cost_usd: Option<f64>,
     /// The turn produced something the user can see (text or tool activity).
     /// A "completed" turn without it is an empty provider response and must
     /// surface as an error, never as a silent green end.
@@ -6609,19 +6625,59 @@ struct TurnReceiptEvidence {
 }
 
 impl TurnReceiptEvidence {
+    fn start() -> Self {
+        Self {
+            started: Some(std::time::Instant::now()),
+            ..Self::default()
+        }
+    }
+
+    fn verify_company_calls(&self) -> Result<(), String> {
+        let mut remaining = self.audited.clone();
+        for (id, name) in &self.company_calls {
+            if !self.successful_results.contains(id) {
+                return Err(format!("Company OS tool {name} has no successful result"));
+            }
+            let count = remaining.entry(name.clone()).or_default();
+            if *count == 0 {
+                return Err(format!("Company OS tool {name} has no matching MCP audit"));
+            }
+            *count -= 1;
+        }
+        Ok(())
+    }
+
     fn observe_event(&mut self, event: &AgentEvent) {
         match event {
             AgentEvent::TextDelta { text } if !text.is_empty() => {
                 self.saw_output = true;
             }
-            AgentEvent::ToolResult { .. } => {
+            AgentEvent::ToolResult { id, is_error, .. } => {
                 self.saw_output = true;
+                if *is_error {
+                    self.successful_results.remove(id);
+                } else {
+                    self.successful_results.insert(id.clone());
+                }
+            }
+            AgentEvent::ToolCall {
+                id,
+                call: ToolCall::Exec { command },
+            } => {
+                self.saw_output = true;
+                if let Some(tool) = omp_brokered_mcp_exec_tool(command) {
+                    self.company_calls.insert(id.clone(), tool);
+                }
             }
             AgentEvent::ToolCall {
                 call: ToolCall::Mcp { server, tool, .. },
-                ..
+                id,
             } => {
                 self.saw_output = true;
+                if desktop_control::is_company_tool(server, tool) {
+                    self.company_calls.insert(id.clone(), tool.clone());
+                    return;
+                }
                 let name = format!("{server}:{tool}");
                 if name.len() <= 256 {
                     self.mcp_tools.insert(name);
@@ -6665,6 +6721,16 @@ impl TurnReceiptEvidence {
         }
         if let Some(cost) = update.get("cost") {
             let valid = match cost {
+                Value::Object(_) => {
+                    if cost.get("currency").and_then(Value::as_str) == Some("USD")
+                        && let Some(amount) = cost.get("amount").and_then(Value::as_f64)
+                        && amount.is_finite()
+                        && amount >= 0.0
+                    {
+                        self.cost_usd = Some(amount);
+                    }
+                    false
+                }
                 Value::Number(_) | Value::Bool(_) => true,
                 Value::String(value) => value.len() <= 128 && !value.chars().any(char::is_control),
                 _ => false,
@@ -7137,7 +7203,7 @@ async fn run_session_inner(
     // A turn stop (`TurnControl::stop_turn`) in flight: `session/cancel`
     // ends the prompt and the session stays up for the next one.
     let mut stopping = false;
-    let mut done_current = false;
+    let mut turn_status = None;
     let mut done_after_interrupt = false;
     let mut escalation_target = None;
     let mut escalation_deadline = None;
@@ -7183,7 +7249,7 @@ async fn run_session_inner(
     // own the outstanding ACP prompt.
     let mut last_update_at = tokio::time::Instant::now();
     let mut open_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut turn_receipt = TurnReceiptEvidence::default();
+    let mut turn_receipt = TurnReceiptEvidence::start();
     let open_questions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let native_actions: NativeActionLedger =
         std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
@@ -7231,8 +7297,8 @@ async fn run_session_inner(
     'main: loop {
         tokio::select! {
             _ = sign_in_prompted.cancelled() => {
-                if !interrupted && !done_current {
-                    done_current = true;
+                if !interrupted && turn_status.is_none() {
+                    turn_status = Some(DoneStatus::Errored);
                     let _ = send(&event_tx, AgentEvent::Done {
                         status: DoneStatus::Errored,
                         result: None,
@@ -7410,10 +7476,11 @@ async fn run_session_inner(
                 }
                 // Per-turn token usage, when the adapter settles the prompt
                 // with it (claude-agent-acp and codex-acp both do).
-                if let Some(usage) = usage_from_response(&res)
-                    && !send(&event_tx, usage).await
-                {
-                    break 'main;
+                if let Some(usage) = usage_from_response(&res) {
+                    turn_receipt.observe_event(&usage);
+                    if !send(&event_tx, usage).await {
+                        break 'main;
+                    }
                 }
                 // A steer preempted this turn: the session lives on and the
                 // steers continue it below, so there is no turn end to report.
@@ -7437,7 +7504,18 @@ async fn run_session_inner(
                     {
                         error = Some(not_signed_in(agent_name));
                     }
-                    done_current = true;
+                    let (status, error, receipt_failed) = governed_turn_outcome(
+                        governed_runtime.as_deref(),
+                        status,
+                        error,
+                        &mut governed_turn_sequence,
+                        &turn_receipt,
+                        mcp_audit.as_mut(),
+                        Some(&native_actions),
+                    )
+                    .await;
+                    governed_receipt_failed |= receipt_failed;
+                    turn_status = Some(status);
                     if interrupted {
                         done_after_interrupt = true;
                     }
@@ -7456,7 +7534,7 @@ async fn run_session_inner(
                     {
                         break 'main;
                     }
-                    if interrupted || (res.is_err() && !stopped) {
+                    if receipt_failed || interrupted || (res.is_err() && !stopped) {
                         break 'main;
                     }
                 }
@@ -7484,9 +7562,9 @@ async fn run_session_inner(
                         }
                         texts.push(text);
                     }
-                    done_current = false;
+                    turn_status = None;
                     open_tools.clear();
-                    turn_receipt = TurnReceiptEvidence::default();
+                    turn_receipt = TurnReceiptEvidence::start();
                     last_update_at = tokio::time::Instant::now();
                     prompt_seq += 1;
                     current_prompt_id =
@@ -7652,6 +7730,7 @@ async fn run_session_inner(
                                     Some(&native_actions),
                                 )
                                 .await;
+                            turn_status = Some(checked_status);
                             *status = checked_status;
                             *error = checked_error;
                             governed_receipt_failed |= receipt_failed;
@@ -7737,7 +7816,7 @@ async fn run_session_inner(
                         )
                         .await;
                         governed_receipt_failed |= receipt_failed;
-                        done_current = true;
+                        turn_status = Some(status);
                         if interrupted {
                             done_after_interrupt = true;
                         }
@@ -7897,9 +7976,9 @@ async fn run_session_inner(
                     {
                         break 'main;
                     }
-                    done_current = false;
+                    turn_status = None;
                     open_tools.clear();
-                    turn_receipt = TurnReceiptEvidence::default();
+                    turn_receipt = TurnReceiptEvidence::start();
                     last_update_at = tokio::time::Instant::now();
                     prompt_seq += 1;
                     current_prompt_id =
@@ -7948,9 +8027,9 @@ async fn run_session_inner(
                     {
                         break 'main;
                     }
-                    done_current = false;
+                    turn_status = None;
                     open_tools.clear();
-                    turn_receipt = TurnReceiptEvidence::default();
+                    turn_receipt = TurnReceiptEvidence::start();
                     last_update_at = tokio::time::Instant::now();
                     prompt_seq += 1;
                     current_prompt_id =
@@ -8006,7 +8085,7 @@ async fn run_session_inner(
                 )
                 .await;
                 governed_receipt_failed |= receipt_failed;
-                done_current = true;
+                turn_status = Some(status);
                 if !send(
                     &event_tx,
                     AgentEvent::Done {
@@ -8037,9 +8116,9 @@ async fn run_session_inner(
                     {
                         break 'main;
                     }
-                    done_current = false;
+                    turn_status = None;
                     open_tools.clear();
-                    turn_receipt = TurnReceiptEvidence::default();
+                    turn_receipt = TurnReceiptEvidence::start();
                     last_update_at = tokio::time::Instant::now();
                     prompt_seq += 1;
                     current_prompt_id =
@@ -8105,7 +8184,7 @@ async fn run_session_inner(
                                 // The message cannot run as it was sent.
                                 let (prev, next) = rotate(&mut assistant_message_id);
                                 let message = e.to_string();
-                                done_current = true;
+                                turn_status = Some(DoneStatus::Errored);
                                 if !send(&event_tx, AgentEvent::Steered {
                                     assistant_message_id: Some(prev),
                                     next_assistant_message_id: Some(next),
@@ -8172,9 +8251,9 @@ async fn run_session_inner(
                         {
                             break 'main;
                         }
-                        done_current = false;
+                        turn_status = None;
                         open_tools.clear();
-                        turn_receipt = TurnReceiptEvidence::default();
+                        turn_receipt = TurnReceiptEvidence::start();
                         last_update_at = tokio::time::Instant::now();
                         prompt_seq += 1;
                     current_prompt_id =
@@ -8246,7 +8325,7 @@ async fn run_session_inner(
                 } else {
                     // Between turns: nothing to cancel. Settle the stop so the
                     // host sees the turn over.
-                    done_current = true;
+                    turn_status = Some(DoneStatus::Interrupted);
                     if !send(&event_tx, AgentEvent::Done {
                         status: DoneStatus::Interrupted,
                         result: None,
@@ -8297,7 +8376,7 @@ async fn run_session_inner(
                     },
                 )
                 .await;
-                done_current = true;
+                turn_status = Some(DoneStatus::Errored);
                 let _ = send(
                     &event_tx,
                     AgentEvent::Done {
@@ -8363,7 +8442,7 @@ async fn run_session_inner(
                     error_class: None,
                 }))
                 .await;
-        } else if !interrupted && !done_current {
+        } else if !interrupted && turn_status.is_none() {
             // A child killed mid-turn must not read as a silent success.
             let status = match child_exit {
                 Some(status) => status,
@@ -8391,7 +8470,9 @@ async fn run_session_inner(
         "error"
     } else if interrupted {
         "cancelled"
-    } else if done_current {
+    } else if turn_status == Some(DoneStatus::Interrupted) {
+        "cancelled"
+    } else if turn_status == Some(DoneStatus::Completed) {
         "success"
     } else {
         "error"
@@ -8977,6 +9058,7 @@ mod tests {
         assert!(prompt.starts_with("Company OS tool-name bridge for Oh My Pi:"));
         assert!(prompt.contains("`company_os_health` -> `mcp__company_os_health`"));
         assert!(prompt.contains("Call company_os_health exactly once."));
+        assert!(prompt.contains("result = await company_os.health({})\nprint(result)"));
     }
 
     #[test]
@@ -11982,6 +12064,31 @@ mod tests {
             ),
             NativeActionDisposition::BrokeredMcp
         );
+        for (expression, expected) in [
+            (
+                "await company_os.health({})",
+                NativeActionDisposition::BrokeredMcp,
+            ),
+            (
+                "await company_os.not_granted({})",
+                NativeActionDisposition::Consequential,
+            ),
+            (
+                "await company_os.health(foo())",
+                NativeActionDisposition::Consequential,
+            ),
+            (
+                "await company_os.health({}); extra()",
+                NativeActionDisposition::Consequential,
+            ),
+        ] {
+            let command = format!("[py]\nresult = {expression}\nprint(result)");
+            assert_eq!(
+                native_action_disposition(&grant, &ToolCall::Exec { command }),
+                expected,
+                "{expression}",
+            );
+        }
         let omp_dashboard = ToolCall::Exec {
             command: concat!(
                 "[py] governed READY smoke: company_os_dashboard\n",

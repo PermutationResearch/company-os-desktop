@@ -466,8 +466,10 @@ fn run_admission_error_detail(body: &str) -> Option<String> {
 /// Typed per-turn evidence attached to a Company OS turn receipt. Zero token
 /// counts mean "the adapter reported nothing" and are sent as null, so the
 /// server never mistakes an unreported turn for a free one.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TurnReceiptUsage {
+    pub duration_ms: Option<i32>,
+    pub cost_usd: Option<f64>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     /// `server:tool` names observed during the turn, in first-seen order.
@@ -1278,6 +1280,7 @@ impl CompanyOsBinding {
                 "event_type": event_type,
                 "phase": outcome,
                 "lane": "zeron_desktop",
+                "duration_ms": usage.duration_ms,
                 "backend": "company_os_provider_broker",
                 "model": grant.host_model_binding.effective_model,
                 "error_code": error_code,
@@ -1300,6 +1303,7 @@ impl CompanyOsBinding {
                         "prompt_tokens": usage.prompt_tokens(),
                         "completion_tokens": usage.completion_tokens(),
                         "total_tokens": usage.total_tokens(),
+                        "cost_usd": usage.cost_usd,
                         "tool_calls": usage.tool_calls,
                     }
                 }
