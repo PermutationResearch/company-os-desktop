@@ -221,11 +221,15 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(unix)]
     fn fixture_script(root: &std::path::Path, source: &str) {
         std::fs::create_dir(root.join("scripts")).unwrap();
         std::fs::write(root.join("scripts/company-os"), source).unwrap();
     }
 
+    // run_action starts the bash launcher at /bin/bash, which Windows does not
+    // have, so the process-lifecycle fixtures below only exist on Unix.
+    #[cfg(unix)]
     #[tokio::test]
     async fn awaits_process_completion_even_after_a_success_receipt_is_printed() {
         let root = tempfile::tempdir().unwrap();
@@ -256,6 +260,9 @@ while [ ! -f released ]; do sleep 0.01; done
         assert_eq!(completion["evidence"], "runtime_ready");
     }
 
+    // run_action starts the bash launcher at /bin/bash, which Windows does not
+    // have, so the process-lifecycle fixtures below only exist on Unix.
+    #[cfg(unix)]
     #[tokio::test]
     async fn preserves_shared_failure_receipt_from_nonzero_cli_exit() {
         let root = tempfile::tempdir().unwrap();
