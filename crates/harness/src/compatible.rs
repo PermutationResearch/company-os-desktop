@@ -773,6 +773,8 @@ mod tests {
         assert_eq!(models[0].id, "local-model");
 
         let controls = RunControls {
+            realtime: None,
+            turn: Default::default(),
             execution_lease: None,
             request_input: Box::new(|_| {
                 let (_answer_tx, answer_rx) = tokio::sync::oneshot::channel();
