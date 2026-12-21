@@ -230,6 +230,18 @@ fn task_call(update: &Value) -> Option<ToolCall> {
             "task" | "agent" | "subagent" | "dispatch_agent"
         )
     });
+    // opencode's `task` tool carries the same description/prompt/subagent_type
+    // input as Claude's Task, but titles the call with the bare description.
+    // Leave it to the opencode arm in `typed_call`, which names it
+    // "Agent: {description}" so `ToolCall::is_subagent_spawn` binds it and
+    // its completion frame keeps the same chip.
+    if !named_task
+        && titled.is_none()
+        && field("subagent_type").is_some()
+        && field("prompt").is_some()
+    {
+        return None;
+    }
     let untyped = !matches!(
         update
             .get("kind")
