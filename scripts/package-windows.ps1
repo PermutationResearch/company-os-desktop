@@ -42,8 +42,10 @@ function Get-WindowsPackageArch([string]$Path) {
 
 Push-Location $root
 try {
-    cargo build --release --locked -p zeron
+    cargo build --release --locked -p company-os-desktop
     if ($LASTEXITCODE -ne 0) { throw 'Windows build failed' }
+    # The installer and updater still use the legacy on-disk name.
+    Copy-Item -LiteralPath './target/release/company-os-desktop.exe' -Destination './target/release/zeron.exe' -Force
     # Explicit pipes also work for the GUI-subsystem executable in CI. A
     # PowerShell collection match does not populate the scalar $Matches map.
     $probe = [Diagnostics.ProcessStartInfo]::new()
@@ -61,7 +63,7 @@ try {
             $process.Kill()
             throw 'Executable version probe timed out'
         }
-        $versionMatch = [regex]::Match($stdout.Result.Trim(), '\Azeron (\d+\.\d+\.\d+)\z')
+        $versionMatch = [regex]::Match($stdout.Result.Trim(), '\Acompany-os-desktop (\d+\.\d+\.\d+)\z')
         if ($process.ExitCode -ne 0 -or -not $versionMatch.Success) {
             throw "Cannot read executable version: $($stderr.Result)"
         }

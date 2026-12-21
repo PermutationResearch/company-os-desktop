@@ -3915,6 +3915,7 @@ mod tests {
                 last_completed_turn: None,
                 context_used_tokens: None,
                 context_window_tokens: None,
+                running_subagents: 0,
             },
         );
         lock(&sessions.inner.last_requests).insert(

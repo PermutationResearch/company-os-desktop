@@ -16,6 +16,8 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(
     name = "company-os-desktop",
+    bin_name = "company-os-desktop",
+    version,
     about = "Governed native viewport for Company OS"
 )]
 struct Cli {

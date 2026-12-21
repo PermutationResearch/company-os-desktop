@@ -3766,6 +3766,7 @@ mod tests {
             updated_at: now - TimeDelta::seconds(updated_secs_ago),
             context_used_tokens: None,
             context_window_tokens: None,
+            running_subagents: 0,
         }
     }
 
@@ -4012,6 +4013,7 @@ mod tests {
             updated_at: now,
             context_used_tokens: None,
             context_window_tokens: None,
+            running_subagents: 0,
         };
         assert!(state.apply_sessions_at(vec![row.clone()], now));
         row.updated_at = now + TimeDelta::seconds(30);
@@ -4045,6 +4047,7 @@ mod tests {
             updated_at: now,
             context_used_tokens: None,
             context_window_tokens: None,
+            running_subagents: 0,
         }];
         let mut row = device("host", "Host");
         row.last_seen_at = Some(now);

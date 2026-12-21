@@ -14312,6 +14312,9 @@ mod tests {
                             status: zeron_proto::SessionStatus::Working,
                             started_at: Some(chrono::Utc::now()),
                             updated_at: chrono::Utc::now(),
+                            context_used_tokens: None,
+                            context_window_tokens: None,
+                            running_subagents: 0,
                         })
                     });
                     this.on_own_send("chat".into(), "prompt".into(), cx);
