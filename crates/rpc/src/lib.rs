@@ -624,6 +624,8 @@ pub struct CompanyRecurringOverrideOccurrence {
     pub opened_at: String,
     pub reason: String,
     pub has_mature_outcome_evidence: bool,
+}
+
 /// Stable capability error codes transported without provider stderr.
 pub mod capability_errors {
     pub const PULL_REQUESTS_CLI_UNAVAILABLE: &str = "pull_requests.cli_unavailable";

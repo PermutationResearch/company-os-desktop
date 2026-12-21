@@ -623,10 +623,9 @@ impl CompanyOsStack {
         }
 
         #[cfg(unix)]
-        let pid = child.id();
-        // SAFETY: the pid came from the launcher child created above.
-        unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        {
+            // SAFETY: the pid came from the launcher child created above.
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
         }
         #[cfg(not(unix))]
         {
@@ -784,8 +783,11 @@ fn company_os_install_dir() -> std::path::PathBuf {
     std::env::var_os(COMPANY_OS_INSTALL_DIR_ENV)
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME not set"))
-                .join(".hsm-ii")
+            #[cfg(windows)]
+            let home = std::env::var_os("USERPROFILE").expect("USERPROFILE not set");
+            #[cfg(not(windows))]
+            let home = std::env::var_os("HOME").expect("HOME not set");
+            std::path::PathBuf::from(home).join(".hsm-ii")
         })
 }
 
@@ -1179,7 +1181,11 @@ fn root_has_launcher(root: &std::path::Path) -> bool {
 }
 
 fn compiled_company_os_root() -> Option<std::path::PathBuf> {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    source_root_for_manifest(std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+}
+
+fn source_root_for_manifest(manifest: &std::path::Path) -> Option<std::path::PathBuf> {
+    manifest
         .ancestors()
         .nth(4)
         .map(std::path::Path::to_path_buf)
@@ -1255,6 +1261,12 @@ fn launcher_stdio(log_path: &std::path::Path) -> (std::process::Stdio, std::proc
     }
 }
 
+#[cfg(windows)]
+fn dirs_data_dir() -> std::path::PathBuf {
+    paths::data_dir()
+}
+
+#[cfg(not(windows))]
 fn dirs_data_dir() -> std::path::PathBuf {
     let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME not set"));
     let dir = home.join(".company-os-desktop");
@@ -1497,8 +1509,8 @@ mod company_os_launcher_tests {
         company_os_allow_degraded_value, company_os_auto_migrate_value, company_os_install_dir,
         company_os_rtk_binary_value, company_os_rtk_mode_value, company_os_rtk_recall_db_value,
         company_os_runtime_target_value, company_os_skip_build_value, company_os_wait_secs_value,
-        compiled_company_os_root, docker_search_path, harness_from_selection, installer_command,
-        probe_company_os_health, root_has_launcher, telemetry_choice,
+        docker_search_path, harness_from_selection, installer_command, probe_company_os_health,
+        root_has_launcher, source_root_for_manifest, telemetry_choice,
     };
     use clap::Parser as _;
 
@@ -1638,8 +1650,8 @@ mod company_os_launcher_tests {
         std::fs::write(&rtk, b"rtk fixture").expect("rtk fixture");
 
         assert_eq!(
-            company_os_rtk_binary_value(None, Some(&executable)),
-            Some(rtk.into_os_string())
+            company_os_rtk_binary_value(None, Some(&executable)).map(std::path::PathBuf::from),
+            Some(rtk)
         );
         assert_eq!(
             company_os_rtk_binary_value(
@@ -1657,8 +1669,11 @@ mod company_os_launcher_tests {
             std::ffi::OsString::from("disabled")
         );
         assert_eq!(
-            company_os_rtk_recall_db_value(None, std::path::Path::new("/private/data")),
-            std::ffi::OsString::from("/private/data/rtk/recall.db")
+            std::path::PathBuf::from(company_os_rtk_recall_db_value(
+                None,
+                std::path::Path::new("/private/data"),
+            )),
+            std::path::Path::new("/private/data/rtk/recall.db")
         );
     }
 
@@ -1672,14 +1687,22 @@ mod company_os_launcher_tests {
         std::fs::write(&rtk, b"rtk fixture").expect("rtk fixture");
 
         assert_eq!(
-            company_os_rtk_binary_value(None, Some(&executable)),
-            Some(rtk.into_os_string())
+            company_os_rtk_binary_value(None, Some(&executable)).map(std::path::PathBuf::from),
+            Some(rtk)
         );
     }
 
     #[test]
     fn source_build_resolves_the_company_os_launcher() {
-        let root = compiled_company_os_root().expect("desktop source root");
+        // The standalone desktop checkout has no surrounding HSM-II tree.
+        let checkout = tempfile::tempdir().expect("source checkout");
+        let manifest = checkout.path().join("native/company-os-desktop/apps/zeron");
+        std::fs::create_dir_all(&manifest).unwrap();
+        std::fs::create_dir(checkout.path().join("scripts")).unwrap();
+        std::fs::write(checkout.path().join("scripts/company-os"), b"#!/bin/sh\n").unwrap();
+
+        let root = source_root_for_manifest(&manifest).expect("desktop source root");
+        assert_eq!(root, checkout.path());
         assert!(root_has_launcher(&root), "missing scripts/company-os");
     }
 
@@ -1821,7 +1844,7 @@ mod company_os_launcher_tests {
 
     #[test]
     fn docker_search_path_prepends_known_locations_once() {
-        let inherited = std::ffi::OsString::from("/usr/bin:/custom/bin");
+        let inherited = std::env::join_paths(["/usr/bin", "/custom/bin"]).unwrap();
         let joined = docker_search_path(Some(&inherited));
         let entries: Vec<std::path::PathBuf> = std::env::split_paths(&joined).collect();
         assert_eq!(entries[0], std::path::Path::new("/usr/local/bin"));
@@ -1857,11 +1880,13 @@ mod company_os_launcher_tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
                 .expect("health response");
         });
-        let child = std::process::Command::new("/bin/bash")
-            .arg("-c")
-            .arg("sleep 5")
-            .spawn()
-            .expect("readiness launcher fixture");
+        #[cfg(unix)]
+        let child = std::process::Command::new("/bin/sleep").arg("5").spawn();
+        #[cfg(windows)]
+        let child = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 5"])
+            .spawn();
+        let child = child.expect("readiness launcher fixture");
         let stack = CompanyOsStack::from_child_for_test(child);
         let started = std::time::Instant::now();
 
