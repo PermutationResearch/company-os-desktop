@@ -23,6 +23,7 @@ jobs:
         run: python3 scripts/update-cursor-sdk.py
       - name: Open or refresh the dependency PR and run compatibility checks
         env:
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
@@ -37,13 +38,25 @@ jobs:
           git add crates/harness/src/cursor/mod.rs
           git commit -m 'chore(cursor): update pinned SDK'
           git push --force-with-lease -u origin "$branch"
-          if [ -z "$(gh pr list --head "$branch" --state open --json number --jq '.[].number')" ]; then
+          existing=$(gh pr list --base "$BASE_BRANCH" --head "$branch" --state open --json number --jq '.[].number')
+          if [ -z "$existing" ]; then
             cat > "$RUNNER_TEMP/cursor-sdk-pr.md" <<'BODY'
           Update the pinned Cursor SDK to the latest stable npm release.
 
           The Cursor compatibility workflow checks the actual SDK's token refresh, stream authentication invalidation, and transient exchange recovery, plus harness steering and session recovery regressions. Review SDK API changes and the dispatched workflow result before merging. This PR is never automatically merged.
           BODY
-            gh pr create --base main --head "$branch" --title 'chore(cursor): update pinned SDK' --body-file "$RUNNER_TEMP/cursor-sdk-pr.md"
+            if ! result=$(gh pr create --base "$BASE_BRANCH" --head "$branch" --title 'chore(cursor): update pinned SDK' --body-file "$RUNNER_TEMP/cursor-sdk-pr.md" 2>&1); then
+              # Some repositories allow branch updates but reserve PR creation for people.
+              if [[ "$result" != *'GitHub Actions is not permitted to create or approve pull requests (createPullRequest)'* ]]; then
+                echo "$result" >&2
+                exit 1
+              fi
+              url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$BASE_BRANCH...$branch?expand=1"
+              echo "::warning::GitHub Actions cannot open this PR. Review the compatibility run and open it manually at $url"
+              echo "[Open the Cursor SDK update pull request]($url)" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "$result"
+            fi
           fi
           # GITHUB_TOKEN-created pushes/PRs do not trigger normal PR workflows.
           # workflow_dispatch is explicitly allowed and validates this branch.

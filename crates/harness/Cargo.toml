@@ -25,7 +25,7 @@ required-features = ["native-fixture"]
 zeron-voice-media.workspace = true
 zeron-proto.workspace = true
 company-os-viewport.workspace = true
-company-os-run-capability = { path = "../../../../crates/company-os-run-capability" }
+company-os-run-capability = { git = "https://github.com/PermutationResearch/HSM-II", rev = "87fe357078e4dde637c627cb5c3c8f1c936a1227" }
 base64 = "0.22"
 reqwest.workspace = true
 tokio.workspace = true
