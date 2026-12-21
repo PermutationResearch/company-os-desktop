@@ -4178,6 +4178,7 @@ mod tests {
                 result: None,
                 error: None,
                 session_id: id.map(Into::into),
+                error_class: None,
             }
         }
         fn text() -> AgentEvent {
@@ -4361,6 +4362,7 @@ mod tests {
                     result: None,
                     error: Some("offline startup failed".into()),
                     session_id: None,
+                    error_class: None,
                 }
             } else {
                 AgentEvent::SessionStarted {

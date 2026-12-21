@@ -755,9 +755,11 @@ pub(crate) fn cursor_todo_events(params: &Value, chip_id: &str) -> Vec<AgentEven
     };
     let items = todos
         .iter()
-        .map(|t| TodoItem {
-            text: str_field(t, "content"),
-            done: t.get("status").and_then(Value::as_str) == Some("completed"),
+        .map(|t| {
+            TodoItem::new(
+                str_field(t, "content"),
+                TodoStatus::parse(t.get("status").and_then(Value::as_str).unwrap_or("")),
+            )
         })
         .collect();
     vec![

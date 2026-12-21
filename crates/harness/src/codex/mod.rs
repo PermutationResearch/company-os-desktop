@@ -1286,7 +1286,7 @@ async fn run_session(session: Session) {
     }
 
     let mut router = TurnRouter::default();
-    match start_turn(&client, turn_params(&request.prompt)).await {
+    match start_turn(&client, turn_params(&live, &request.prompt)).await {
         Ok(id) => router.adopt_started(id),
         Err(e) => {
             let _ = event_tx
@@ -1657,6 +1657,7 @@ async fn run_session(session: Session) {
                                 result: None,
                                 error: None,
                                 session_id: Some(thread_id.clone()),
+                                error_class: None,
                             }).await {
                                 break 'main;
                             }
@@ -1703,6 +1704,7 @@ async fn run_session(session: Session) {
                                 result: None,
                                 error: None,
                                 session_id: Some(thread_id.clone()),
+                                error_class: None,
                             }).await {
                                 break 'main;
                             }
@@ -1858,6 +1860,7 @@ async fn run_session(session: Session) {
                             result: None,
                             error: None,
                             session_id: Some(thread_id.clone()),
+                            error_class: None,
                         }).await {
                             break 'main;
                         }
