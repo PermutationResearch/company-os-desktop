@@ -150,6 +150,8 @@ fn main() -> anyhow::Result<()> {
                             .any(|entry| entry.status == Some(zeron_doc::MessageStatus::Streaming));
                         state.apply_sessions(vec![zeron_proto::Session {
                             last_completed_turn: None,
+                            context_used_tokens: None,
+                            context_window_tokens: None,
                             running_subagents: 0,
                             chat_id: "profile".into(),
                             device_id: "local".into(),

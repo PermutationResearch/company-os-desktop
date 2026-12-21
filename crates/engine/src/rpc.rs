@@ -619,10 +619,11 @@ enum MutateParams {
 
 #[derive(Clone)]
 pub struct EngineRpc {
-    company_control: CompanyControlRpc,
-    company_extensions: CompanyExtensionsRpc,
-    company_surfaces: CompanySurfacesRpc,
+    company_control: std::sync::Arc<CompanyControlRpc>,
+    company_extensions: std::sync::Arc<CompanyExtensionsRpc>,
+    company_surfaces: std::sync::Arc<CompanySurfacesRpc>,
     sessions: SessionsEngine,
+    voice: crate::voice::VoiceManager,
     doc_host: DocHost,
     workspace: WorkspaceHost,
     registry: std::sync::Arc<HarnessRegistry>,
@@ -669,9 +670,10 @@ impl EngineRpc {
         };
         let github = GitHubCli::new().with_store(repos.data_dir());
         Self {
-            company_control: CompanyControlRpc::from_env(workspace_scope),
-            company_extensions: CompanyExtensionsRpc::from_env(),
-            company_surfaces: CompanySurfacesRpc::from_env(),
+            company_control: std::sync::Arc::new(CompanyControlRpc::from_env(workspace_scope)),
+            company_extensions: std::sync::Arc::new(CompanyExtensionsRpc::from_env()),
+            company_surfaces: std::sync::Arc::new(CompanySurfacesRpc::from_env()),
+            voice: sessions.voice_manager(),
             sessions,
             doc_host,
             workspace,

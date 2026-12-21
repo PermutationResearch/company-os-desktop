@@ -627,7 +627,6 @@ impl Harness for MockHarness {
         let events: Vec<Result<AgentEvent, HarnessError>> = context_event
             .into_iter()
             .chain(dispatched_subagents)
-            .chain(todo_events)
             .chain(body.iter().cycle().take(body.len() * repeat).cloned())
             .chain(thinking_events)
             .chain(code_tool_events)

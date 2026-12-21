@@ -64,7 +64,7 @@ check() {
   # `$(...)` strips nothing needed here: paths in these tests have no newlines.
   grep -qxF "TryExec=$home/.zeron/app/current/zeron" "$entry" || fail "TryExec: $(grep '^TryExec' "$entry")"
   grep -qxF "Icon=$home/.zeron/app/current/zeron.png" "$entry" || fail "Icon: $(grep '^Icon' "$entry")"
-  grep -qxF "StartupWMClass=zeron" "$entry" || fail "StartupWMClass changed"
+  grep -qxF "StartupWMClass=company-os-desktop" "$entry" || fail "StartupWMClass changed"
   [ "$(grep -c '^\[Desktop Entry\]' "$entry")" = 1 ] || fail "duplicated entry"
   [ "$(grep -c '^Exec=' "$entry")" = 1 ] || fail "Exec lines"
   [ -z "$(find "$data" -name '.zeron*')" ] || fail "temp files left behind"

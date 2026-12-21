@@ -263,10 +263,15 @@ mod tests {
             message.starts_with("Company OS did not become ready"),
             "{message}"
         );
-        assert!(
-            message.contains("Connection refused"),
-            "cause must be named: {message}"
-        );
+        // The OS words the refused connect differently: "Connection refused"
+        // on Unix, WSAECONNREFUSED ("actively refused", os error 10061) on
+        // Windows. Either way the cause must reach the message.
+        let refused = if cfg!(windows) {
+            "(os error 10061)"
+        } else {
+            "Connection refused"
+        };
+        assert!(message.contains(refused), "cause must be named: {message}");
     }
 
     #[tokio::test]

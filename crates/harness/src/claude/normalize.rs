@@ -1221,6 +1221,7 @@ mod tests {
                         result: None,
                         error: None,
                         session_id: None,
+                        error_class: None,
                     }
                 )]
             );
@@ -1301,6 +1302,7 @@ mod tests {
                     result: None,
                     error: None,
                     session_id: None,
+                    error_class: None,
                 }
             )]
         );

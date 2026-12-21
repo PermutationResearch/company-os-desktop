@@ -21,16 +21,19 @@ TARBALL="$STAGE.tar.gz"
 
 cd "$ROOT"
 if [[ "$PROFILE" == "release" ]]; then
-  cargo build --release -p zeron
-  BIN="$ROOT/target/release/zeron"
+  cargo build --locked --release -p company-os-desktop
+  BIN="$ROOT/target/release/company-os-desktop"
 else
-  cargo build -p zeron
-  BIN="$ROOT/target/debug/zeron"
+  cargo build --locked -p company-os-desktop
+  BIN="$ROOT/target/debug/company-os-desktop"
 fi
 
 rm -rf "$STAGE" "$TARBALL"
 mkdir -p "$STAGE"
-install -m 755 "$BIN" "$STAGE/zeron"
+install -m 755 "$BIN" "$STAGE/company-os-desktop"
+# The curl and tarball installers both launch the historical zeron entry.
+ln -s company-os-desktop "$STAGE/zeron"
+"$ROOT/scripts/fetch-rtk.sh" "$STAGE/rtk" "$STAGE/RTK-LICENSE"
 install -m 644 "$ROOT/dist/zeron.desktop" "$STAGE/zeron.desktop"
 install -m 644 "$ROOT/dist/zeron.png" "$STAGE/zeron.png"
 install -m 644 "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$STAGE/"

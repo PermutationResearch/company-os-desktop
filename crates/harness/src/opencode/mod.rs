@@ -1983,6 +1983,7 @@ async fn run_session(session: Session) {
                         result: None,
                         error: None,
                         session_id: Some(session_id.clone()),
+                        error_class: None,
                     }).await;
                     done_sent = true;
                 }
@@ -2323,6 +2324,7 @@ async fn run_session(session: Session) {
                 result: None,
                 error: None,
                 session_id: Some(session_id.clone()),
+                error_class: None,
             },
         )
         .await;

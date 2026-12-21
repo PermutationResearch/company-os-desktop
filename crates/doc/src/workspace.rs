@@ -794,6 +794,8 @@ impl From<RawSession> for Session {
             started_at: raw.started_at.map(dt),
             updated_at: dt(raw.updated_at),
             running_subagents: raw.running_subagents,
+            context_used_tokens: None,
+            context_window_tokens: None,
         }
     }
 }
@@ -902,6 +904,8 @@ mod tests {
             started_at: Some(ts(3_000)),
             updated_at: ts(3_500),
             running_subagents: 0,
+            context_used_tokens: None,
+            context_window_tokens: None,
         }
     }
 

@@ -148,7 +148,7 @@ fn parse_provider_readiness(
 /// Probe one exact governed model+harness composition without admitting a
 /// Company OS run. The broker emits only typed redacted readiness metadata.
 pub async fn probe_model_readiness(broker: &Path, harness: &str, model: &str) -> ModelReadiness {
-    let mut command = tokio::process::Command::new(broker);
+    let mut command = crate::process::Command::new(broker);
     command.args(["--readiness", harness, "--model", model]);
     crate::compose_child_path(&mut command, broker);
     let output = match tokio::time::timeout(PROVIDER_READINESS_TIMEOUT, command.output()).await {
@@ -183,7 +183,7 @@ async fn probe_model_readiness_batch(
     models: &[String],
 ) -> Result<BTreeMap<String, ModelReadiness>, String> {
     let model_csv = models.join(",");
-    let mut command = tokio::process::Command::new(broker);
+    let mut command = crate::process::Command::new(broker);
     command.args(["--readiness-batch", harness, "--models", &model_csv]);
     crate::compose_child_path(&mut command, broker);
     let output = tokio::time::timeout(PROVIDER_READINESS_TIMEOUT, command.output())

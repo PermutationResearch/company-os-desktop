@@ -6771,6 +6771,174 @@ fn steering_call_future(
     prompt_like_request(client.clone(), "_session/steering", params)
 }
 
+/// Select `request`'s model, effort and model options on the session —
+/// at its start, and again when a later message changes them. Returns the
+/// session's options as they stand afterwards, which the next switch
+/// compares against.
+async fn select_session_config(
+    client: &RpcClient,
+    incoming: &mut mpsc::Receiver<Incoming>,
+    rules: ConfigRules,
+    session_id: &str,
+    mut session_response: Value,
+    request: &RunRequest,
+    devin_selection: Option<devin_models::Selection>,
+) -> Result<Value, HarnessError> {
+    // Devin selects one advertised member of the requested model's group;
+    // effort and speed baked into a saved id apply unless the run chose
+    // its own.
+    let mut request = request.clone();
+    if rules.harness == HarnessId::Devin
+        && let Some(model) = request.model.clone()
+    {
+        let selection = devin_selection.unwrap_or_default();
+        let advertised = devin_models::wait_for_model(
+            client,
+            incoming,
+            session_id,
+            &mut session_response,
+            &model,
+            &selection.members,
+        )
+        .await?;
+        request.model = Some(advertised);
+        if request.reasoning.is_none() {
+            request.reasoning = selection.effort;
+        }
+        if selection.fast && !request.model_options.contains_key("speed") {
+            request
+                .model_options
+                .insert("speed".into(), Value::String("fast".into()));
+        }
+    }
+    // ACP has had two model-selection surfaces. Newer config-option agents
+    // use category=model below; Grok Build currently advertises only the
+    // first-class `models` state and requires `session/set_model`. Other
+    // ACP clients follow the same split. Unlike the best-effort auxiliary options,
+    // an explicit model switch is strict: prompting with a different
+    // model than the picker shows is worse than surfacing the RPC error.
+    let requested_model: Option<String> = match request.model.as_deref() {
+        Some(model) if rules.effort_in_model_id => Some(effort_variant_id(
+            &session_response,
+            model,
+            request.reasoning,
+        )),
+        model => model.map(str::to_owned),
+    };
+    if rules.harness == HarnessId::Antigravity {
+        validate_config_model_selection(
+            &session_response,
+            requested_model.as_deref(),
+            &request.model_options,
+        )?;
+    }
+    if let Some(model) = first_class_model_change(&session_response, requested_model.as_deref())? {
+        request_draining(
+            client,
+            incoming,
+            "session/set_model",
+            json!({
+                "sessionId": session_id,
+                "modelId": model,
+            }),
+        )
+        .await
+        .map_err(|error| {
+            HarnessError::Protocol(format!("agent rejected model switch to {model}: {error}"))
+        })?;
+        // The next switch compares against the model now current.
+        if let Some(models) = session_response.get_mut("models") {
+            models["currentModelId"] = Value::String(model);
+        }
+    }
+    // Apply the run's model + effort + model options through the
+    // session's advertised config options. Best-effort for effort and
+    // traits: a rejected auxiliary set is logged and the agent default
+    // runs.
+    let efforts = (rules.effort_values)(request.reasoning, request.model.as_deref());
+    let mut options_snapshot = session_response;
+    let mut sets = config_option_sets_for(
+        &options_snapshot,
+        requested_model.as_deref(),
+        &efforts,
+        &request.model_options,
+        rules.harness == HarnessId::Cursor,
+    );
+    // Devin and Cursor offer options specific to the selected model:
+    // switch the model first, then choose them from what it offers.
+    let deferred = matches!(rules.harness, HarnessId::Devin | HarnessId::Cursor)
+        && sets
+            .iter()
+            .any(|(id, _)| is_model_config_option(&options_snapshot, id));
+    if deferred {
+        sets.retain(|(id, _)| is_model_config_option(&options_snapshot, id));
+    }
+    let mut pass = 0;
+    loop {
+        for (config_id, payload) in std::mem::take(&mut sets) {
+            let mut params = serde_json::Map::new();
+            params.insert("sessionId".into(), session_id.into());
+            params.insert("configId".into(), config_id.clone().into());
+            if let Some(payload) = payload.as_object() {
+                for (k, v) in payload {
+                    params.insert(k.clone(), v.clone());
+                }
+            }
+            match request_draining(
+                client,
+                incoming,
+                "session/set_config_option",
+                Value::Object(params),
+            )
+            .await
+            {
+                Ok(response) => {
+                    if let Some(options) = response.get("configOptions") {
+                        options_snapshot["configOptions"] = options.clone();
+                    } else if let Some(value) = payload.get("value")
+                        && let Some(option) = options_snapshot["configOptions"]
+                            .as_array_mut()
+                            .and_then(|options| {
+                                options.iter_mut().find(|o| o["id"] == config_id.as_str())
+                            })
+                    {
+                        // The next switch compares against the value now set.
+                        option["currentValue"] = value.clone();
+                    }
+                }
+                Err(e) => {
+                    if matches!(rules.harness, HarnessId::Antigravity | HarnessId::Devin)
+                        && requested_model.is_some()
+                        && is_model_config_option(&options_snapshot, &config_id)
+                    {
+                        return Err(HarnessError::Protocol(format!(
+                            "agent rejected requested model {}: {e}",
+                            requested_model.as_deref().unwrap_or_default()
+                        )));
+                    }
+                    tracing::debug!(
+                        target: "zeron_harness::acp",
+                        "session/set_config_option {config_id}={payload} rejected (agent default runs): {e}"
+                    );
+                }
+            }
+        }
+        pass += 1;
+        if !deferred || pass > 1 {
+            break;
+        }
+        sets = config_option_sets_for(
+            &options_snapshot,
+            requested_model.as_deref(),
+            &efforts,
+            &request.model_options,
+            rules.harness == HarnessId::Cursor,
+        );
+        sets.retain(|(id, _)| !is_model_config_option(&options_snapshot, id));
+    }
+    Ok(options_snapshot)
+}
+
 /// The per-run event loop: one task multiplexing agent messages, the pending
 /// turn, the steering mailbox, the interrupt token, and consumer liveness.
 async fn run_session(mut session: Session) {
@@ -6875,6 +7043,12 @@ async fn run_session_inner(
         }
     };
 
+    let rules = ConfigRules {
+        harness,
+        effort_in_model_id,
+        effort_values,
+    };
+    let native_action_contract = NativeActionContract::PermissionMediated;
     // ---- handshake + session (interruptible) ------------------------------
     let setup = async {
         let init = client
@@ -6889,7 +7063,7 @@ async fn run_session_inner(
             acp_mcp_servers(request.mcp.as_ref())
         };
         let session_params = json!({ "cwd": request.cwd, "mcpServers": mcp_servers });
-        let (session_id, mut session_response) = if let Some(resume) = &request.resume {
+        let (session_id, session_response) = if let Some(resume) = &request.resume {
             let mut load = session_params.clone();
             load["sessionId"] = Value::String(resume.clone());
             match request_draining(&client, &mut incoming, "session/load", load).await {
@@ -6951,89 +7125,25 @@ async fn run_session_inner(
         } else {
             session_commands
         };
-        let mut options_snapshot = session_response;
-        let native_action_contract = NativeActionContract::PermissionMediated;
-        let mut sets = config_option_sets_for(
-            &options_snapshot,
-            requested_model.as_deref(),
-            &efforts,
-            &request.model_options,
-            harness == HarnessId::Cursor,
-        );
-        // Devin's effort and speed choices depend on the selected model, and
-        // Cursor's parameterized mode lists optimize_for / effort / fast only
-        // for the current model: switch the model first, then choose them
-        // from what it offers.
-        let deferred = matches!(harness, HarnessId::Devin | HarnessId::Cursor)
-            && sets
-                .iter()
-                .any(|(id, _)| is_model_config_option(&options_snapshot, id));
-        if deferred {
-            sets.retain(|(id, _)| is_model_config_option(&options_snapshot, id));
-        }
-        let mut pass = 0;
-        loop {
-            for (config_id, payload) in std::mem::take(&mut sets) {
-                let mut params = serde_json::Map::new();
-                params.insert("sessionId".into(), session_id.clone().into());
-                params.insert("configId".into(), config_id.clone().into());
-                if let Some(payload) = payload.as_object() {
-                    for (k, v) in payload {
-                        params.insert(k.clone(), v.clone());
-                    }
-                }
-                match request_draining(
-                    &client,
-                    &mut incoming,
-                    "session/set_config_option",
-                    Value::Object(params),
-                )
-                .await
-                {
-                    Ok(response) => {
-                        if let Some(options) = response.get("configOptions") {
-                            options_snapshot["configOptions"] = options.clone();
-                        }
-                    }
-                    Err(e) => {
-                        if matches!(harness, HarnessId::Antigravity | HarnessId::Devin)
-                            && requested_model.is_some()
-                            && is_model_config_option(&options_snapshot, &config_id)
-                        {
-                            return Err(HarnessError::Protocol(format!(
-                                "agent rejected requested model {}: {e}",
-                                requested_model.as_deref().unwrap_or_default()
-                            )));
-                        }
-                        tracing::debug!(
-                            target: "zeron_harness::acp",
-                            "session/set_config_option {config_id}={payload} rejected (agent default runs): {e}"
-                        );
-                    }
-                }
-            }
-            pass += 1;
-            if !deferred || pass > 1 {
-                break;
-            }
-            sets = config_option_sets_for(
-                &options_snapshot,
-                requested_model.as_deref(),
-                &efforts,
-                &request.model_options,
-                harness == HarnessId::Cursor,
-            );
-            sets.retain(|(id, _)| !is_model_config_option(&options_snapshot, id));
-        }
-        Ok::<(String, bool, Vec<SlashCommand>, NativeActionContract), HarnessError>((
+        let session_options = select_session_config(
+            &client,
+            &mut incoming,
+            rules,
+            &session_id,
+            session_response,
+            &request,
+            devin_selection.clone(),
+        )
+        .await?;
+        Ok::<(String, bool, Vec<SlashCommand>, Value), HarnessError>((
             session_id,
             steer_ext,
             init_commands,
-            native_action_contract,
+            session_options,
         ))
     };
     let setup = unless_sign_in_prompted(setup, &sign_in_prompted, agent_name);
-    let (session_id, steer_ext, init_commands, native_action_contract) = tokio::select! {
+    let (session_id, steer_ext, init_commands, mut session_options) = tokio::select! {
         res = tokio::time::timeout(handshake_timeout, setup) => {
             let res = res.unwrap_or_else(|_| {
                 // A hung handshake (agent waiting on a login it can never
@@ -8195,6 +8305,7 @@ async fn run_session_inner(
                                         result: None,
                                         error: Some(message),
                                         session_id: Some(session_id.clone()),
+                                        error_class: None,
                                     }).await
                                 {
                                     break 'main;
@@ -8331,6 +8442,7 @@ async fn run_session_inner(
                         result: None,
                         error: None,
                         session_id: Some(session_id.clone()),
+                        error_class: None,
                     }).await {
                         break 'main;
                     }
@@ -9679,6 +9791,7 @@ mod tests {
     #[test]
     fn mcp_audit_cursor_receipts_only_new_exact_tool_names() {
         use std::io::Write as _;
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt as _;
 
         let root = tempfile::tempdir().expect("tempdir");
@@ -9689,6 +9802,7 @@ mod tests {
             .append(true)
             .open(&path)
             .expect("audit file");
+        #[cfg(unix)]
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
             .expect("secure audit mode");
         writeln!(
@@ -10401,14 +10515,8 @@ mod tests {
                 id: CURSOR_TODOS_CHIP.into(),
                 call: ToolCall::Todo {
                     items: vec![
-                        TodoItem {
-                            text: "Set up project".into(),
-                            done: true
-                        },
-                        TodoItem {
-                            text: "Add auth".into(),
-                            done: false
-                        },
+                        TodoItem::new("Set up project", zeron_proto::TodoStatus::Completed),
+                        TodoItem::new("Add auth", zeron_proto::TodoStatus::InProgress),
                     ]
                 },
             }
@@ -11229,7 +11337,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read.kind, "file_read");
-        assert_eq!(read.targets, vec!["/workspace/project/src/lib.rs"]);
+        let expected = std::path::Path::new("/workspace/project").join("src/lib.rs");
+        assert_eq!(read.targets, [expected.to_str().unwrap()]);
 
         let (_, _, shell) = native_action_intent(
             &grant,

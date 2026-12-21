@@ -1953,6 +1953,8 @@ mod tests {
             started_at: None,
             updated_at: at,
             running_subagents: 0,
+            context_used_tokens: None,
+            context_window_tokens: None,
         }
     }
 

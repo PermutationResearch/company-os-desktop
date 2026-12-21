@@ -2694,6 +2694,7 @@ async fn drive_run(
     // completion wakes, and reaping in that gap lost the wake (issue #831).
     let mut held_for_background = false;
     let steerable = harness.supports_steering();
+    let stops_turn_in_place = steerable && harness.stops_turn_in_place();
     let authoritative_prompt_end = harness.authoritative_prompt_end();
     // TURN-QUIESCE WATCHDOG (2026-08-12 stuck-Working incident): a harness
     // that loses a turn's Done — the adapter never settles `session/prompt`
@@ -3915,6 +3916,7 @@ mod tests {
                 last_completed_turn: None,
                 context_used_tokens: None,
                 context_window_tokens: None,
+                running_subagents: 0,
             },
         );
         lock(&sessions.inner.last_requests).insert(
@@ -4177,6 +4179,7 @@ mod tests {
                 result: None,
                 error: None,
                 session_id: id.map(Into::into),
+                error_class: None,
             }
         }
         fn text() -> AgentEvent {
@@ -4360,6 +4363,7 @@ mod tests {
                     result: None,
                     error: Some("offline startup failed".into()),
                     session_id: None,
+                    error_class: None,
                 }
             } else {
                 AgentEvent::SessionStarted {

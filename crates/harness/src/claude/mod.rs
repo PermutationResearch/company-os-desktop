@@ -1135,6 +1135,7 @@ async fn run_session(session: Session) {
                         result: None,
                         error: None,
                         session_id: norm.session_id.clone(),
+                        error_class: None,
                     });
                     if event_tx.send(Ok(done)).await.is_err() {
                         break 'main;

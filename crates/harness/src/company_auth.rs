@@ -1647,6 +1647,12 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
 
+    // These signed fixtures use a lexical root only. A slash-prefixed UNC
+    // path is absolute on Windows and accepted by the shared grant issuer.
+    #[cfg(windows)]
+    const TEST_WORKSPACE: &str = "//fixture/share/workspace";
+    #[cfg(not(windows))]
+    const TEST_WORKSPACE: &str = "/private/tmp";
     const TEST_API_BEARER: &str = "api-secret-long-enough";
     const TEST_SIGNING_KEY: [u8; 32] = *b"0123456789abcdef0123456789abcdef";
     /// `mock_company_os` status that reads the request and closes the
@@ -1958,7 +1964,7 @@ mod tests {
                 .unwrap(),
             &authorization,
             Some("policy-v1"),
-            "/private/tmp",
+            TEST_WORKSPACE,
             Some("00000000-0000-4000-8000-000000000009"),
             true,
             Some("1"),
@@ -2004,7 +2010,7 @@ mod tests {
                 &binding,
                 &authorization,
                 Some("policy-v1"),
-                "/private/tmp",
+                TEST_WORKSPACE,
                 None,
                 false,
                 setting,
@@ -2035,7 +2041,7 @@ mod tests {
     async fn malformed_host_model_refuses_before_authorization_or_admission() {
         let company_os = binding("http://127.0.0.1:1".to_owned());
         let error = company_os
-            .admit_provider_runtime_with_model("omp", Some("openai/gpt-5 secret"), "/private/tmp")
+            .admit_provider_runtime_with_model("omp", Some("openai/gpt-5 secret"), TEST_WORKSPACE)
             .await
             .expect_err("whitespace-bearing model must fail locally");
         assert!(error.contains("model selection is invalid"));
@@ -2210,7 +2216,7 @@ mod tests {
             mock_company_os(vec![(403, serde_json::json!({ "error": "denied" }))]).await;
 
         let error = binding(api_base)
-            .admit_provider_runtime_with_model("omp", Some("openai-codex/gpt-5.5"), "/private/tmp")
+            .admit_provider_runtime_with_model("omp", Some("openai-codex/gpt-5.5"), TEST_WORKSPACE)
             .await
             .expect_err("authorization denial must fail closed");
 
@@ -2249,7 +2255,7 @@ mod tests {
         .await;
 
         let error = binding(api_base)
-            .admit_provider_runtime_with_model("omp", Some("openai-codex/gpt-5.5"), "/private/tmp")
+            .admit_provider_runtime_with_model("omp", Some("openai-codex/gpt-5.5"), TEST_WORKSPACE)
             .await
             .expect_err("policy denial must fail before admission");
 
@@ -2296,7 +2302,7 @@ mod tests {
         .await;
 
         let error = binding(api_base)
-            .admit_provider_runtime_with_model("omp", Some("openai-codex/gpt-5.5"), "/private/tmp")
+            .admit_provider_runtime_with_model("omp", Some("openai-codex/gpt-5.5"), TEST_WORKSPACE)
             .await
             .expect_err("failed admission must retain the server-owned reason");
 
@@ -2323,7 +2329,7 @@ mod tests {
             run_id,
             "omp",
             "openai-codex/gpt-5.5",
-            "/private/tmp",
+            TEST_WORKSPACE,
             Some("allow-v1"),
         );
         let (api_base, mut requests, server) = mock_company_os(vec![
@@ -2357,7 +2363,7 @@ mod tests {
         .await;
 
         let grant = binding(api_base)
-            .admit_provider_runtime_with_model("omp", Some("openai-codex/gpt-5.5"), "/private/tmp")
+            .admit_provider_runtime_with_model("omp", Some("openai-codex/gpt-5.5"), TEST_WORKSPACE)
             .await
             .expect("a dropped admission must be retried, not surfaced");
         server.await.unwrap();
@@ -2382,7 +2388,7 @@ mod tests {
     async fn admitted_model_without_the_requested_task_is_refused() {
         let run = "00000000-0000-4000-8000-000000000002";
         let model = "openai-codex/gpt-5.5";
-        let signed = signed_run_grant(run, "omp", model, "/private/tmp", None);
+        let signed = signed_run_grant(run, "omp", model, TEST_WORKSPACE, None);
         let (api, _requests, server) = mock_company_os(vec![
             (200, serde_json::json!({"company_id":"00000000-0000-4000-8000-000000000001","principal":"owner","role":"owner"})),
             (200, serde_json::json!({})),
@@ -2392,7 +2398,7 @@ mod tests {
             .admit_provider_runtime_with_options(
                 "omp",
                 Some(model),
-                "/private/tmp",
+                TEST_WORKSPACE,
                 Some("00000000-0000-4000-8000-000000000009"),
                 false,
             )
@@ -2408,7 +2414,7 @@ mod tests {
             run_id,
             "omp",
             "openai-codex/gpt-5.5",
-            "/private/tmp",
+            TEST_WORKSPACE,
             Some("allow-v1"),
             Some(Uuid::from_u128(9)),
         );
@@ -2449,7 +2455,7 @@ mod tests {
             .admit_provider_runtime_with_options(
                 "omp",
                 Some("openai-codex/gpt-5.5"),
-                "/private/tmp",
+                TEST_WORKSPACE,
                 Some(task_id),
                 false,
             )
