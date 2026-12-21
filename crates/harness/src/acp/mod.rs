@@ -9679,6 +9679,7 @@ mod tests {
     #[test]
     fn mcp_audit_cursor_receipts_only_new_exact_tool_names() {
         use std::io::Write as _;
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt as _;
 
         let root = tempfile::tempdir().expect("tempdir");
@@ -9689,6 +9690,7 @@ mod tests {
             .append(true)
             .open(&path)
             .expect("audit file");
+        #[cfg(unix)]
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
             .expect("secure audit mode");
         writeln!(
