@@ -13,19 +13,17 @@ scripts/package-linux.sh            # release build (thin LTO, stripped)
 PROFILE=debug scripts/package-linux.sh   # fast smoke package
 ```
 
-Produces `target/package/zeron-<version>-linux-<arch>.tar.gz` containing:
+Produces `target/package/company-os-desktop-<version>-linux-<arch>.tar.gz` containing:
 
-- `zeron` — the binary (headed by default; `zeron headless` runs the engine alone)
-- `zeron.desktop` — XDG desktop entry template (`Exec=zeron` for packagers;
-  the installers rewrite `Exec`, `TryExec`, and `Icon` to absolute paths under
-  `~/.zeron/app/current`, since `~/.local/bin` is often not on a desktop
-  session's `PATH`)
-- `zeron.png` — 1024×1024 Zeron app icon
-- `install.sh` — installs into `~/.zeron/app/<version>` behind a `current`
-  symlink (the curl installer's layout, which the in-app updater manages),
-  links `~/.local/bin/zeron` to it, and writes the desktop entry and icon under
-  `$XDG_DATA_HOME` (default `~/.local/share`). The curl installer does the same
-  from the extracted tarball; `scripts/test-linux-desktop-entry.sh` checks both
+- `company-os-desktop` — the binary
+- `rtk` and `RTK-LICENSE` — the pinned RTK release from `scripts/fetch-rtk.sh`
+- `company-os-desktop.desktop` and `company-os-desktop.png` — launcher entry and icon
+- `LICENSE`, `THIRD_PARTY_NOTICES.md` and `licenses/`
+
+The archive has no installer of its own. `install/install.sh`, which the edge
+serves at `/install.sh`, verifies the signed manifest, lays the files out under
+`~/.company-os-desktop/app/<version>` and writes the launcher entry.
+`scripts/install-contract.test.sh` and `install/tests/` check it.
 
 The release profile in the root `Cargo.toml` sets `lto = "thin"` and
 `strip = "symbols"` for distribution builds.

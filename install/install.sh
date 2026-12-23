@@ -161,6 +161,7 @@ die() {
   exit "$die_code"
 }
 
+# shellcheck disable=SC2329  # run by the EXIT trap
 cleanup() {
   [ -n "$PARTIAL" ] && rm -f "$PARTIAL"
   [ -n "$STAGE" ] && rm -rf "$STAGE"
@@ -629,6 +630,7 @@ else
   step 6 "platform gate"
   if [ "$PLAT_OS" = "macos" ]; then
     mac_repair="download the notarized dmg from the release page"
+    # shellcheck disable=SC2015  # die runs when either tool is missing, as intended
     have codesign && have spctl || die 13 "codesign/spctl not found" "$mac_repair"
     codesign --verify --deep --strict "$STAGED_APP" >/dev/null 2>&1 \
       || die 13 "codesign verification failed for $BUNDLE_NAME" "$mac_repair"
@@ -788,9 +790,11 @@ done
 
 elapsed=$(( $(date +%s) - START_EPOCH ))
 if [ "$PLAT_OS" = "macos" ]; then
+  # shellcheck disable=SC2088  # printed, never opened
   app_col="~/Applications/$BUNDLE_NAME"
   next_line="open -a \"Company OS\"    ·    $ALIAS_NAME doctor"
 else
+  # shellcheck disable=SC2088  # printed, never opened
   app_col="~/.company-os-desktop/app/current"
   next_line="$ALIAS_NAME    ·    $ALIAS_NAME doctor"
 fi
