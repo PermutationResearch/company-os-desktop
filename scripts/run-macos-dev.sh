@@ -22,11 +22,11 @@ if pgrep -f -x "$CONTENTS/MacOS/zeron" >/dev/null 2>&1; then
 fi
 
 cd "$ROOT"
-cargo build -p zeron
+cargo build -p company-os-desktop
 
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources" "$DATA_DIR"
 TARGET_DIR="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-install -m 755 "$TARGET_DIR/debug/zeron" "$CONTENTS/MacOS/zeron"
+install -m 755 "$TARGET_DIR/debug/company-os-desktop" "$CONTENTS/MacOS/zeron"
 sed "s/__VERSION__/$VERSION/g" "$ROOT/dist/macos/Info-dev.plist" >"$CONTENTS/Info.plist"
 plutil -replace CFBundleIdentifier -string "$BUNDLE_ID" "$CONTENTS/Info.plist"
 plutil -replace LSEnvironment.ZERON_DATA_DIR -string "$DATA_DIR" "$CONTENTS/Info.plist"

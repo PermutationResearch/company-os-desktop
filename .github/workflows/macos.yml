@@ -113,7 +113,7 @@ jobs:
         env:
           # Match the old `cargo check --release`: no debug assertions.
           CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: false
-        run: cargo check --locked -p zeron
+        run: cargo check --locked -p company-os-desktop
       - name: Updater, preview, CoreText and native UI regressions
         run: |
           # zeron-text's coretext tests are macOS-only (#![cfg(target_os = "macos")]); its other

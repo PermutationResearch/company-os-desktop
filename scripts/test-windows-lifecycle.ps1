@@ -1,7 +1,7 @@
 # Native GUI regression: close the real window, require a clean process exit,
 # then reopen the same isolated profile. No real account/provider data is used.
 param(
-    [string]$Exe = (Join-Path $PSScriptRoot '../target/release/zeron.exe'),
+    [string]$Exe = (Join-Path $PSScriptRoot '../target/release/company-os-desktop.exe'),
     [int]$Runs = 2
 )
 $ErrorActionPreference = 'Stop'
