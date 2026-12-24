@@ -86,7 +86,9 @@ else
         systemctl --user disable --now "$SYSTEMD_UNIT" >/dev/null 2>&1 || true
       fi
       rm -f "$unit"
-      have systemctl && systemctl --user daemon-reload >/dev/null 2>&1 || true ;;
+      if have systemctl; then
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
+      fi ;;
   esac
 fi
 
