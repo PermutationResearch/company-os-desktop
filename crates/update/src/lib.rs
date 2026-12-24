@@ -57,6 +57,18 @@ pub use signing::{
 #[cfg(windows)]
 pub mod windows;
 
+/// File name of the shipped program on Linux and inside the macOS bundle, and
+/// the name it prints for `--version` everywhere (its clap name). Windows keeps
+/// the installed file name `zeron.exe` (see `windows.rs`).
+const PROGRAM: &str = "company-os-desktop";
+/// The app bundle at the root of the macOS update tarball.
+const MAC_BUNDLE: &str = "Company OS.app";
+/// The program inside [`MAC_BUNDLE`].
+const MAC_PROGRAM: &str = "Contents/MacOS/company-os-desktop";
+/// The engine service `company-os-desktop daemon` installs (launchd, systemd).
+const LAUNCHD_LABEL: &str = "com.hsmii.companyos.desktop";
+const SYSTEMD_UNIT: &str = "company-os-desktop.service";
+
 /// The version compiled into this binary (the workspace version).
 pub const fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -491,12 +503,12 @@ impl std::fmt::Display for UpdateBlocker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Translocated | Self::DiskImage => f.write_str(
-                "Zeron is running from a temporary, read-only location. Move Zeron to your \
+                "Company OS is running from a temporary, read-only location. Move Company OS to your \
                  Applications folder and reopen it to turn on updates.",
             ),
             Self::NotWritable(dir) => write!(
                 f,
-                "Zeron doesn't have permission to replace itself in {}.",
+                "Company OS doesn't have permission to replace itself in {}.",
                 dir.display()
             ),
         }
@@ -577,8 +589,7 @@ impl InstallKind {
                     .context("staged install has no version directory")?;
                 apply_headless(app_root, version)?;
                 if relaunch {
-                    let binary = app_root.join("current").join("zeron");
-                    relaunch_after_exit(&binary, Path::new(""));
+                    relaunch_after_exit(&managed_program(app_root), Path::new(""));
                 }
                 Ok(())
             }
@@ -684,7 +695,7 @@ pub fn default_data_dir() -> Option<PathBuf> {
 
 /// The version currently installed on disk for `kind`, read without executing
 /// anything. A long-running process compares it with its own version to notice
-/// that something else (the desktop app, `zeron update`, a re-run installer)
+/// that something else (the desktop app, `company-os-desktop update`, a re-run installer)
 /// has already replaced its binary.
 pub fn installed_version(kind: &InstallKind) -> Option<String> {
     let version = match kind {
@@ -807,6 +818,11 @@ fn run(program: &str, args: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What the shipped program prints for `--version`.
+fn version_report(version: &str) -> String {
+    format!("{PROGRAM} {version}")
+}
+
 /// Run a freshly unpacked binary's `--version` before it can replace anything:
 /// proves the payload is complete, executable on this machine, and the release
 /// the manifest promised.
@@ -823,9 +839,10 @@ async fn verify_staged_binary(binary: &Path, version: &str) -> anyhow::Result<()
     .context("staged binary version check timed out")?
     .with_context(|| format!("running {} --version", binary.display()))?;
     let reported = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let expected = version_report(version);
     anyhow::ensure!(
-        output.status.success() && reported == format!("zeron {version}"),
-        "staged binary reported {reported:?} (exit {}), expected \"zeron {version}\"",
+        output.status.success() && reported == expected,
+        "staged binary reported {reported:?} (exit {}), expected {expected:?}",
         output.status
     );
     Ok(())
@@ -834,6 +851,11 @@ async fn verify_staged_binary(binary: &Path, version: &str) -> anyhow::Result<()
 // ---------------------------------------------------------------------------
 // Managed (symlink) installs — the daemon/VPS path and Linux desktop
 // ---------------------------------------------------------------------------
+
+/// The program an applied managed install runs.
+fn managed_program(app_root: &Path) -> PathBuf {
+    app_root.join("current").join(PROGRAM)
+}
 
 /// Download + unpack the headless tarball into `app_root/<ver>` (idempotent —
 /// an already-staged version is reused). Returns the versioned dir.
@@ -850,7 +872,7 @@ pub async fn stage_headless(
         "invalid release version {version:?}"
     );
     let dest = app_root.join(version);
-    if dest.join("company-os-desktop").exists() {
+    if dest.join(PROGRAM).exists() {
         return Ok(dest);
     }
     let file = headless_artifact(version);
@@ -874,14 +896,14 @@ pub async fn stage_headless(
                 "--strip-components=1",
             ],
         )?;
-        if !unpacked.join("company-os-desktop").is_file() {
-            bail!("tarball {file} did not contain a company-os-desktop binary");
+        if !unpacked.join(PROGRAM).is_file() {
+            bail!("tarball {file} did not contain a {PROGRAM} binary");
         }
-        verify_staged_binary(&unpacked.join("zeron"), version).await?;
+        verify_staged_binary(&unpacked.join(PROGRAM), version).await?;
         match std::fs::rename(&unpacked, &dest) {
             Ok(()) => {}
             // Lost a race with another stager — the staged copy is equivalent.
-            Err(_) if dest.join("company-os-desktop").exists() => {}
+            Err(_) if dest.join(PROGRAM).exists() => {}
             Err(err) => {
                 return Err(err).with_context(|| format!("moving {} into place", dest.display()));
             }
@@ -899,7 +921,7 @@ pub fn apply_headless(app_root: &Path, version: &str) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         let target = app_root.join(version);
-        if !target.join("company-os-desktop").exists() {
+        if !target.join(PROGRAM).exists() {
             bail!("{} is not a staged install", target.display());
         }
         let tmp = app_root.join(format!(".current-{}", std::process::id()));
@@ -917,27 +939,27 @@ pub fn apply_headless(app_root: &Path, version: &str) -> anyhow::Result<()> {
 }
 
 /// Whether this process is the engine service [`restart_service`] manages:
-/// systemd places it in the `zeron.service` cgroup; launchd names the job in
+/// systemd places it in the [`SYSTEMD_UNIT`] cgroup; launchd names the job in
 /// `XPC_SERVICE_NAME`.
 pub fn running_as_installed_service() -> bool {
     if cfg!(target_os = "macos") {
-        std::env::var("XPC_SERVICE_NAME").is_ok_and(|label| label == "sh.zeron.app")
+        std::env::var("XPC_SERVICE_NAME").is_ok_and(|label| label == LAUNCHD_LABEL)
     } else if cfg!(target_os = "linux") {
         std::fs::read_to_string("/proc/self/cgroup")
-            .is_ok_and(|cgroups| in_zeron_service_cgroup(&cgroups))
+            .is_ok_and(|cgroups| in_service_cgroup(&cgroups))
     } else {
         false
     }
 }
 
-fn in_zeron_service_cgroup(cgroups: &str) -> bool {
+fn in_service_cgroup(cgroups: &str) -> bool {
     cgroups
         .lines()
         .filter_map(|line| line.rsplit(':').next())
-        .any(|path| path.split('/').any(|part| part == "zeron.service"))
+        .any(|path| path.split('/').any(|part| part == SYSTEMD_UNIT))
 }
 
-/// Restart the installed engine service (the same units `zeron daemon` and the
+/// Restart the installed engine service (the same units `company-os-desktop daemon` and the
 /// curl|sh installer manage). Called after a symlink swap so the running daemon
 /// picks up the new binary. Only queues the restart: the caller may be the
 /// service itself, which must stay responsive to the stop signal that follows.
@@ -948,21 +970,12 @@ pub fn restart_service() -> anyhow::Result<()> {
         let uid = String::from_utf8_lossy(&output.stdout).trim().to_string();
         run(
             "launchctl",
-            &[
-                "kickstart",
-                "-k",
-                &format!("gui/{uid}/com.hsmii.companyos.desktop"),
-            ],
+            &["kickstart", "-k", &format!("gui/{uid}/{LAUNCHD_LABEL}")],
         )
     } else {
         run(
             "systemctl",
-            &[
-                "--user",
-                "--no-block",
-                "restart",
-                "company-os-desktop.service",
-            ],
+            &["--user", "--no-block", "restart", SYSTEMD_UNIT],
         )
     }
 }
@@ -971,7 +984,7 @@ pub fn restart_service() -> anyhow::Result<()> {
 // macOS app-bundle installs — the desktop path
 // ---------------------------------------------------------------------------
 
-/// Download + unpack the app tarball into `{data_dir}/updates/<ver>/Zeron.app`
+/// Download + unpack the app tarball into `{data_dir}/updates/<ver>/Company OS.app`
 /// (idempotent). The bundle is unpacked beside its final name and renamed in
 /// only after its binary answers with the expected version, so an interrupted
 /// unpack can never be mistaken for a staged update. Returns the staged bundle.
@@ -989,8 +1002,8 @@ pub async fn stage_mac_app(
     );
     let updates = data_dir.join("updates");
     let dir = updates.join(version);
-    let staged = dir.join("Zeron.app");
-    let staged_binary = staged.join("Contents/MacOS/zeron");
+    let staged = dir.join(MAC_BUNDLE);
+    let staged_binary = staged.join(MAC_PROGRAM);
     if staged_binary.exists() && verify_staged_binary(&staged_binary, version).await.is_ok() {
         return Ok(staged);
     }
@@ -1011,13 +1024,13 @@ pub async fn stage_mac_app(
             &unpack.to_string_lossy(),
         ],
     )
-    .map(|()| unpack.join("Zeron.app"));
+    .map(|()| unpack.join(MAC_BUNDLE));
     std::fs::remove_file(&tarball).ok();
     let unpacked = unpacked?;
-    let unpacked_binary = unpacked.join("Contents/MacOS/zeron");
+    let unpacked_binary = unpacked.join(MAC_PROGRAM);
     if !unpacked_binary.exists() {
         let _ = std::fs::remove_dir_all(&dir);
-        bail!("app tarball {file} did not contain Zeron.app");
+        bail!("app tarball {file} did not contain {MAC_BUNDLE}");
     }
     if let Err(err) = verify_staged_binary(&unpacked_binary, version).await {
         let _ = std::fs::remove_dir_all(&dir);

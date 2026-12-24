@@ -711,6 +711,176 @@ async fn download_release_file_enforces_size_and_sha256() {
     assert!(!dest2.exists());
 }
 
+// ---------------------------------------------------------------------------
+// Staging and applying the packages as they ship
+// ---------------------------------------------------------------------------
+
+/// Write a stand-in for the shipped program at `path`: it answers `--version`
+/// with `report`, the way the real one prints its clap name.
+#[cfg(unix)]
+fn write_program(path: &Path, report: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, format!("#!/bin/sh\necho '{report}'\n")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Pack `root` (a directory inside `dir`) and serve it as release `file`.
+#[cfg(unix)]
+async fn serve_package(dir: &Path, root: &str, version: &str, file: &str) -> (TestEdge, Manifest) {
+    let tarball = dir.join(file);
+    run(
+        "tar",
+        &[
+            "-czf",
+            &tarball.to_string_lossy(),
+            "-C",
+            &dir.to_string_lossy(),
+            root,
+        ],
+    )
+    .unwrap();
+    let body = std::fs::read(&tarball).unwrap();
+    let mut manifest = Manifest {
+        version: version.into(),
+        ..Default::default()
+    };
+    manifest.files.insert(
+        file.into(),
+        FileMeta {
+            sha256: Some(hex::encode(Sha256::digest(&body))),
+            size: Some(body.len() as u64),
+        },
+    );
+    let edge = TestEdge::serve(Routes::from([(format!("/releases/{file}"), ok(body))])).await;
+    (edge, manifest)
+}
+
+/// The layout `scripts/package-linux.sh` produces, staged and applied.
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_update_installs_the_packaged_program() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = headless_artifact("0.3.0");
+    let root = file.strip_suffix(".tar.gz").unwrap();
+    write_program(
+        &tmp.path().join(root).join("company-os-desktop"),
+        "company-os-desktop 0.3.0",
+    );
+    let (edge, manifest) = serve_package(tmp.path(), root, "0.3.0", &file).await;
+    let app_root = tmp.path().join("app");
+
+    let staged = stage_headless(&edge.url, &manifest, &app_root)
+        .await
+        .expect("the shipped Linux package stages");
+    assert_eq!(staged, app_root.join("0.3.0"));
+    apply_headless(&app_root, "0.3.0").unwrap();
+    assert!(
+        managed_program(&app_root).is_file(),
+        "\"Restart to update\" must start a file the update installed, not {}",
+        managed_program(&app_root).display()
+    );
+}
+
+/// The program's own name is part of the check: an upstream Zeron build in the
+/// right place, or another version, never replaces an installation.
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_update_refuses_another_program_or_version() {
+    for report in ["zeron 0.3.0", "company-os-desktop 0.2.9"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = headless_artifact("0.3.0");
+        let root = file.strip_suffix(".tar.gz").unwrap();
+        write_program(&tmp.path().join(root).join("company-os-desktop"), report);
+        let (edge, manifest) = serve_package(tmp.path(), root, "0.3.0", &file).await;
+        let app_root = tmp.path().join("app");
+        let err = stage_headless(&edge.url, &manifest, &app_root)
+            .await
+            .expect_err(report);
+        assert!(err.to_string().contains(report), "{report}: {err:#}");
+        assert!(!app_root.join("0.3.0").exists(), "{report}");
+    }
+}
+
+/// The layout `scripts/package-macos.sh` produces, staged and swapped in. A
+/// copy still installed under the old bundle name updates where it is.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn mac_update_installs_the_packaged_bundle() {
+    for installed_name in ["Company OS.app", "Zeron.app"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let program = "Contents/MacOS/company-os-desktop";
+        let file = mac_app_artifact("0.3.0");
+        write_program(
+            &tmp.path().join("Company OS.app").join(program),
+            "company-os-desktop 0.3.0",
+        );
+        let (edge, manifest) = serve_package(tmp.path(), "Company OS.app", "0.3.0", &file).await;
+        let data_dir = tmp.path().join("data");
+
+        let staged = stage_mac_app(&edge.url, &manifest, &data_dir)
+            .await
+            .expect("the shipped macOS package stages");
+        // A second call reuses the verified stage instead of downloading again.
+        assert_eq!(
+            stage_mac_app(&edge.url, &manifest, &data_dir)
+                .await
+                .unwrap(),
+            staged
+        );
+        assert_eq!(edge.paths().len(), 1);
+
+        let bundle = tmp.path().join("Applications").join(installed_name);
+        write_program(&bundle.join(program), "company-os-desktop 0.2.0");
+        InstallKind::MacApp {
+            bundle: bundle.clone(),
+        }
+        .apply_desktop(&staged, false)
+        .unwrap();
+        verify_staged_binary(&bundle.join(program), "0.3.0")
+            .await
+            .expect("the installed bundle now runs the new version");
+    }
+}
+
+/// `--version` is checked on every platform, Windows included, against the
+/// name clap prints.
+#[test]
+fn expected_version_report_uses_the_program_name() {
+    assert_eq!(version_report("0.3.0"), "company-os-desktop 0.3.0");
+}
+
+/// The updater, the program's command line and the packaging scripts are
+/// edited apart; an upstream merge once renamed only some of them back.
+#[test]
+fn shipped_names_match_the_program_and_packages() {
+    let main = include_str!("../../../apps/zeron/src/main.rs");
+    let linux = include_str!("../../../scripts/package-linux.sh");
+    let macos = include_str!("../../../scripts/package-macos.sh");
+    let daemon = include_str!("../../../apps/zeron/src/daemon.rs");
+    for (source, expected) in [
+        (main, format!("name = \"{PROGRAM}\"")),
+        (linux, format!("\"$STAGE/{PROGRAM}\"")),
+        (macos, format!("APP=\"$OUT_DIR/{MAC_BUNDLE}\"")),
+        (macos, format!("\"$APP/{MAC_PROGRAM}\"")),
+        (daemon, format!("LAUNCHD_LABEL: &str = \"{LAUNCHD_LABEL}\"")),
+        (daemon, format!("SYSTEMD_UNIT: &str = \"{SYSTEMD_UNIT}\"")),
+    ] {
+        assert!(source.contains(&expected), "missing {expected}");
+    }
+}
+
+/// The daemon recognizes its own unit, not an upstream Zeron service that may
+/// run on the same machine.
+#[test]
+fn service_cgroup_is_the_company_os_unit() {
+    let cgroup =
+        |unit: &str| format!("0::/user.slice/user-1000.slice/user@1000.service/app.slice/{unit}\n");
+    assert!(in_service_cgroup(&cgroup("company-os-desktop.service")));
+    assert!(!in_service_cgroup(&cgroup("zeron.service")));
+    assert!(!in_service_cgroup(&cgroup("app-company-os-desktop.scope")));
+}
+
 #[tokio::test]
 async fn updater_honours_policy_changes_without_network_on_manual() {
     let edge = TestEdge::serve(Routes::new()).await;
