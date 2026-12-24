@@ -15191,7 +15191,9 @@ mod tests {
             "```mermaid\nflowchart TD\n    A[Request] --> B[Plan]\n    B --> C[Done]\n```\n";
 
         /// Height of the reply's fence row after rendering `text` with
-        /// `status`, read with the viewport anchored on that row.
+        /// `status`, read with the viewport anchored on that row. The fence
+        /// stays its reply's tail; a later entry fills the viewport below it,
+        /// or the list would clamp back to its end, where rows report no bounds.
         fn fence_row_height(
             transcript: &Entity<Transcript>,
             status: MessageStatus,
@@ -15206,6 +15208,11 @@ mod tests {
                     vec![
                         prompt("prompt"),
                         assistant("reply", status, vec![text_part("text", text)]),
+                        assistant(
+                            "after",
+                            MessageStatus::Complete,
+                            vec![text_part("text", &"More detail. ".repeat(600))],
+                        ),
                     ],
                     cx,
                 );
@@ -15237,32 +15244,21 @@ mod tests {
             with_window(|transcript, window, cx| {
                 let body = r#"{"type":"bar","title":"Turns","categories":["Claude Code","Codex"],"series":[{"name":"low","values":[2,11]},{"name":"high","values":[55,39]}]}"#;
                 let fence = |lang: &str| format!("Intro.\n\n```{lang}\n{body}\n```\n");
-                let source = fence_row_height(
-                    &transcript,
-                    MessageStatus::Complete,
-                    &fence("json"),
-                    window,
-                    cx,
-                );
-                let streaming = fence_row_height(
-                    &transcript,
-                    MessageStatus::Streaming,
-                    &fence("chart"),
-                    window,
-                    cx,
-                );
+                let mut height = |status, lang: &str| {
+                    fence_row_height(&transcript, status, &fence(lang), window, cx)
+                };
+                // Compare within one status: a settled reply's last row also
+                // carries its timestamp strip.
                 assert_eq!(
-                    streaming, source,
+                    height(MessageStatus::Streaming, "chart"),
+                    height(MessageStatus::Streaming, "json"),
                     "a streaming tail chart fence must stay source"
                 );
-                let drawn = fence_row_height(
-                    &transcript,
-                    MessageStatus::Complete,
-                    &fence("chart"),
-                    window,
-                    cx,
+                assert_ne!(
+                    height(MessageStatus::Complete, "chart"),
+                    height(MessageStatus::Complete, "json"),
+                    "a completed chart fence draws the chart"
                 );
-                assert_ne!(drawn, source, "a completed chart fence draws the chart");
                 let broken = fence_row_height(
                     &transcript,
                     MessageStatus::Complete,

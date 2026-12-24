@@ -29,7 +29,7 @@ foreach ($argument in @('--help', '--version', '--invalid-startup-test-option'))
             if ($process.ExitCode -eq 0 -or $stderr.Result -notmatch 'unexpected argument') {
                 throw 'Argument error did not reach stderr with a failing exit code'
             }
-        } elseif ($process.ExitCode -ne 0 -or $stdout.Result -notmatch 'zeron') {
+        } elseif ($process.ExitCode -ne 0 -or $stdout.Result -notmatch 'company-os-desktop') {
             throw "CLI output or exit code failed: $argument"
         }
         Write-Output "PASS: $argument output and exit code"

@@ -232,6 +232,8 @@ fn files_panel_workspace_navigation_and_external_updates() {
                 window
                     .update(cx, |shell, window, cx| {
                         shell.splash = SplashPhase::Gone;
+                        // The app opens on Home; the explorer belongs to Chat.
+                        shell.route = Route::Chat;
                         shell.add_files_surface(window, cx);
                     })
                     .unwrap();
