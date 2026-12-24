@@ -3478,8 +3478,13 @@ async fn start_failure_lands_in_the_transcript() {
         },
     );
     wait_for(
-        || core.sessions.session_status(CHAT).map(|s| s.status) == Some(SessionStatus::Errored),
-        "errored",
+        || {
+            entries_now(&core)
+                .iter()
+                .any(|e| e.role == MessageRole::Assistant)
+                && core.sessions.session_status(CHAT).is_none()
+        },
+        "failure recorded and its run retired",
     )
     .await;
     let entries = entries_now(&core);

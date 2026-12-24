@@ -817,6 +817,16 @@ impl SessionsEngine {
             self.terminate(chat_id).await?;
         }
 
+        // A Stop sent after this message cancelled it while it was on its
+        // way: never start the stopped work again in a fresh runtime.
+        if let Some(id) = &message_id
+            && lock(&self.inner.cancelled_sends)
+                .get_mut(chat_id)
+                .is_some_and(|ids| ids.remove(id))
+        {
+            tracing::info!(chat = %chat_id, "message cancelled by a later Stop: not dispatched");
+            return Ok(String::new());
+        }
         let harness = self.inner.registry.resolve_for_run(harness_id)?;
         let handle = self.doc_handle(chat_id)?;
         let user_id = message_id.unwrap_or_else(new_id);
@@ -2519,7 +2529,11 @@ async fn drive_run(
                             .push_str(include_str!("../assets/openui/prompt.txt"));
                     }
                 }
-                harness.run(wire_request, controls).await
+                if resume_state.idle {
+                    harness.start_idle(wire_request, controls).await
+                } else {
+                    harness.run(wire_request, controls).await
+                }
             } else {
                 Ok(futures::stream::once(async {
                     Ok(AgentEvent::Done {
@@ -3664,7 +3678,19 @@ async fn drive_run(
         &run_id,
         Some((final_status, final_completed_turn)),
     );
-    if !interrupted && !orphans.is_empty() {
+    // A Stop cancels the messages it found waiting; one accepted after it
+    // began is still the user's next message and must run.
+    let orphans: Vec<RoutedSteer> = if inner
+        .shutting_down
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        Vec::new()
+    } else if interrupted {
+        orphans.into_iter().filter(|s| s.after_stop).collect()
+    } else {
+        orphans
+    };
+    if !orphans.is_empty() {
         // The dying run accepted these into its mailbox but never confirmed a
         // Steered boundary (idle-reaper race, a mid-turn error discarding
         // queued boundary steers, a parked child death). Their user entries
@@ -4283,9 +4309,26 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 let completed = if fail {
-                    core.sessions
-                        .session_status("idle")
-                        .is_some_and(|s| s.status == SessionStatus::Errored)
+                    // The status row goes with the dead child; the failure
+                    // itself stays in the journal.
+                    core.sessions.session_status("idle").is_none()
+                        && core
+                            .sessions
+                            .inner
+                            .journal
+                            .replay("idle", 0)
+                            .unwrap()
+                            .iter()
+                            .any(|(_, event)| {
+                                matches!(
+                                    event,
+                                    AgentEvent::Done {
+                                        status: DoneStatus::Errored,
+                                        error: Some(error),
+                                        ..
+                                    } if error.contains("offline startup failed")
+                                )
+                            })
                 } else {
                     core.sessions.inner.resume_for("idle", "/tmp").as_deref()
                         == Some("new-native-thread")

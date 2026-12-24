@@ -307,9 +307,11 @@ impl NativePage {
     pub fn command(&self, value: Value) {
         let _ = self.worker.send(self.id, value);
     }
-    #[cfg(feature = "browser-fixture")]
     pub fn evaluate(&self, script: &str) {
-        *self.route.evaluation.lock().unwrap() = None;
+        #[cfg(feature = "browser-fixture")]
+        {
+            *self.route.evaluation.lock().unwrap() = None;
+        }
         self.command(json!({"cmd":"eval","script":script}));
     }
     #[cfg(feature = "browser-fixture")]

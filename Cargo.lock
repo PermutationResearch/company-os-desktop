@@ -1766,6 +1766,7 @@ dependencies = [
 [[package]]
 name = "company-os-run-capability"
 version = "0.1.0"
+source = "git+https://github.com/PermutationResearch/HSM-II?rev=402274ce9834a6c06a10ffee8696d9ccdcc3353a#402274ce9834a6c06a10ffee8696d9ccdcc3353a"
 dependencies = [
  "base64 0.21.7",
  "ed25519-dalek 3.0.0",

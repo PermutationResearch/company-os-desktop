@@ -101,12 +101,14 @@ pub(crate) fn resolve_workspace_link(raw: &str, base_dir: Option<&Path>) -> Opti
     }
     let path = Path::new(&target);
     if path.is_absolute() {
-        let base = base_dir?.canonicalize().ok().or_else(|| {
-            base_dir
-                .filter(|base| base.is_absolute())
-                .map(Path::to_path_buf)
-        })?;
-        let relative = path.strip_prefix(base).ok()?;
+        // Compare against the root as given and as resolved: canonical
+        // Windows paths carry a `\\?\` prefix that links never have.
+        let base = base_dir?;
+        let relative = base
+            .canonicalize()
+            .ok()
+            .and_then(|base| path.strip_prefix(base).ok())
+            .or_else(|| path.strip_prefix(base).ok())?;
         return normalize_relative_path(relative);
     }
 
@@ -132,7 +134,27 @@ pub(crate) fn native_file_url(raw: &str, base_dir: Option<&Path>) -> Option<Stri
         base_dir?.join(path)
     };
     let path = path.canonicalize().ok()?;
-    Some(format!("file://{}", percent_encode_file_path(&path)))
+    Some(file_url(&path))
+}
+
+#[cfg(not(windows))]
+fn file_url(path: &Path) -> String {
+    format!("file://{}", percent_encode_file_path(&path.to_string_lossy()))
+}
+
+/// `\\?\C:\dir` becomes `file:///C:/dir`, and `\\?\UNC\host\share` becomes
+/// `file://host/share`.
+#[cfg(windows)]
+fn file_url(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text).replace('\\', "/");
+    if let Some(share) = text.strip_prefix("UNC/").or_else(|| text.strip_prefix("//")) {
+        return format!("file://{}", percent_encode_file_path(share));
+    }
+    match text.split_once(':') {
+        Some((drive, rest)) => format!("file:///{drive}:{}", percent_encode_file_path(rest)),
+        None => format!("file:///{}", percent_encode_file_path(&text)),
+    }
 }
 
 /// Only pass genuine URI schemes to the platform opener. A missing or
@@ -205,7 +227,14 @@ fn link_path(raw: &str) -> Option<String> {
             // A non-local file host is not a workspace path.
             return None;
         };
-        percent_decode(&path)?
+        let path = percent_decode(&path)?;
+        // `file:///C:/dir` names the drive path `C:/dir`.
+        match path.strip_prefix('/') {
+            Some(drive) if cfg!(windows) && drive.as_bytes().get(1) == Some(&b':') => {
+                drive.to_owned()
+            }
+            _ => path,
+        }
     } else if has_uri_scheme(raw) {
         return None;
     } else {
@@ -260,9 +289,8 @@ fn percent_decode(value: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
-fn percent_encode_file_path(path: &Path) -> String {
-    path.to_string_lossy()
-        .bytes()
+fn percent_encode_file_path(path: &str) -> String {
+    path.bytes()
         .fold(String::new(), |mut out, byte| {
             if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~') {
                 out.push(byte as char);
@@ -4374,11 +4402,13 @@ mod tests {
             resolve_workspace_link("notes/result.md", Some(Path::new("docs"))),
             Some("docs/notes/result.md".into())
         );
+        let (link, root) = if cfg!(windows) {
+            ("file:///C:/workspace/docs/result%20final.md", r"C:\workspace")
+        } else {
+            ("file:///workspace/docs/result%20final.md", "/workspace")
+        };
         assert_eq!(
-            resolve_workspace_link(
-                "file:///workspace/docs/result%20final.md",
-                Some(Path::new("/workspace"))
-            ),
+            resolve_workspace_link(link, Some(Path::new(root))),
             Some("docs/result final.md".into())
         );
         assert_eq!(
@@ -4396,7 +4426,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a file.md"), "# file").unwrap();
         let uri = native_file_url("a file.md", Some(dir.path())).expect("file URI");
-        assert!(uri.starts_with("file://"));
+        assert!(uri.starts_with("file:///"), "{uri}");
+        assert!(!uri.contains("%5C") && !uri.contains("%3A"), "{uri}");
         assert!(uri.ends_with("/a%20file.md"));
     }
 

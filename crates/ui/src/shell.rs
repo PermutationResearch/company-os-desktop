@@ -17260,6 +17260,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (u64, Entity<crate::browser::BrowserSurface>) {
+        // The app starts on Home, which does not draw the right pane.
+        self.route = Route::Chat;
         self.set_surfaces_open(true, cx);
         // Hosted Macs can expose only a 1024px desktop. Use the app's
         // normal collapsed-sidebar layout to keep both conversation and

@@ -70,3 +70,12 @@ pub fn start() -> Result<(Session, mpsc::UnboundedReceiver<Event>), String> {
 
 #[cfg(not(target_os = "macos"))]
 pub struct Session;
+
+/// `start` never returns a session here, but the composer calls these on every
+/// platform.
+#[cfg(not(target_os = "macos"))]
+impl Session {
+    pub fn stop(&self) {}
+
+    pub fn cancel(&self) {}
+}

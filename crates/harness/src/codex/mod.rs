@@ -1322,20 +1322,33 @@ async fn run_session(session: Session) {
     }
 
     let mut router = TurnRouter::default();
-    match start_turn(&client, turn_params(&live, &request.prompt)).await {
-        Ok(id) => router.adopt_started(id),
-        Err(e) => {
-            let _ = event_tx
-                .send(Ok(AgentEvent::Done {
-                    status: DoneStatus::Errored,
-                    result: None,
-                    error: Some(e.to_string()),
-                    session_id: Some(thread_id.clone()),
-                    error_class: None,
-                }))
-                .await;
-            shutdown_child(&mut child, kill_grace).await;
-            return;
+    // A run held to an execution ceiling keeps its apps and tools off; that
+    // includes voice, which would add a second way in.
+    let _voice_bridge = realtime.filter(|_| !restricted).map(|controls| {
+        realtime::attach(
+            client.clone(),
+            thread_id.clone(),
+            executable,
+            voice_context,
+            controls,
+        )
+    });
+    if !idle {
+        match start_turn(&client, turn_params(&live, &request.prompt)).await {
+            Ok(id) => router.adopt_started(id),
+            Err(e) => {
+                let _ = event_tx
+                    .send(Ok(AgentEvent::Done {
+                        status: DoneStatus::Errored,
+                        result: None,
+                        error: Some(e.to_string()),
+                        session_id: Some(thread_id.clone()),
+                        error_class: None,
+                    }))
+                    .await;
+                shutdown_child(&mut child, kill_grace).await;
+                return;
+            }
         }
     }
 

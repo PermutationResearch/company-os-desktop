@@ -143,8 +143,11 @@ fn files_panel_workspace_navigation_and_external_updates() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
+    // The UI reads the engine's rpc token from its own data directory.
+    let data = directory.path().join("ui");
+    std::fs::create_dir(&data).unwrap();
     let _ipc = runtime
-        .block_on(zeron_engine::serve_ipc(port, core.rpc_service()))
+        .block_on(zeron_engine::serve_ipc(port, &data, core.rpc_service()))
         .unwrap();
     let output = std::env::var_os("ZERON_FILES_CAPTURES").map(PathBuf::from);
     let application = if output.is_some() {
@@ -157,7 +160,6 @@ fn files_panel_workspace_navigation_and_external_updates() {
         .run(move |cx| {
             gpui_tokio::init(cx);
             gpui_base::init(cx);
-            let data = directory.path().join("ui");
             let settings = UiSettings::default();
             settings::init(settings.clone(), &data, cx);
             let fonts = crate::typography::register_fonts(cx);
@@ -230,6 +232,8 @@ fn files_panel_workspace_navigation_and_external_updates() {
                 window
                     .update(cx, |shell, window, cx| {
                         shell.splash = SplashPhase::Gone;
+                        // The app opens on Home; the explorer belongs to Chat.
+                        shell.route = Route::Chat;
                         shell.add_files_surface(window, cx);
                     })
                     .unwrap();

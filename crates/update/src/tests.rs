@@ -31,18 +31,20 @@ fn version_compare() {
 #[test]
 fn install_kind_detection() {
     assert_eq!(
-        detect_install_from(
+        detect_install_from_for_os(
             Path::new("/home/u/.company-os-desktop/app/0.1.1/company-os-desktop"),
             Some(Path::new("/home/u")),
+            "linux",
         ),
         InstallKind::Managed {
             app_root: PathBuf::from("/home/u/.company-os-desktop/app")
         }
     );
     assert_eq!(
-        detect_install_from(
+        detect_install_from_for_os(
             Path::new("/Applications/Company OS.app/Contents/MacOS/company-os-desktop"),
             Some(Path::new("/Users/u")),
+            "macos",
         ),
         InstallKind::MacApp {
             bundle: PathBuf::from("/Applications/Company OS.app")
@@ -50,13 +52,23 @@ fn install_kind_detection() {
     );
     // A path merely containing `.app` without the bundle layout is not a bundle.
     assert_eq!(
-        detect_install_from(Path::new("/tmp/foo.app/company-os-desktop"), None),
+        detect_install_from_for_os(Path::new("/tmp/foo.app/company-os-desktop"), None, "macos"),
         InstallKind::Unmanaged
     );
     assert_eq!(
-        detect_install_from(
+        detect_install_from_for_os(
             Path::new("/src/target/release/company-os-desktop"),
-            Some(Path::new("/home/u"))
+            Some(Path::new("/home/u")),
+            "linux"
+        ),
+        InstallKind::Unmanaged
+    );
+    // The same layout on Windows is not the symlink-managed installation.
+    assert_eq!(
+        detect_install_from_for_os(
+            Path::new("/home/u/.company-os-desktop/app/0.1.1/company-os-desktop"),
+            Some(Path::new("/home/u")),
+            "windows"
         ),
         InstallKind::Unmanaged
     );

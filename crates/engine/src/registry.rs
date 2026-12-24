@@ -1066,19 +1066,25 @@ mod tests {
     fn production_registry_offers_installed_harnesses_without_settings_opt_in() {
         let registry = default_registry();
         for descriptor in registry.descriptors() {
-            if descriptor.id == HarnessId::Mock {
-                continue;
-            }
-            if descriptor.installed || descriptor.id == HarnessId::CompanyOs {
-                assert_eq!(
-                    descriptor.enabled,
-                    Some(true),
-                    "installed harness {:?} should be picker-available",
-                    descriptor.id
-                );
-            } else {
-                assert_eq!(descriptor.enabled, Some(false));
-            }
+            assert_eq!(
+                descriptor.enabled,
+                Some(descriptor.installed && descriptor.id != HarnessId::Mock),
+                "picker availability for {:?} must follow installation",
+                descriptor.id
+            );
+        }
+
+        // Standalone builds may have no Company OS broker. Exercise both
+        // outcomes even on hosts where the broker happens to be installed.
+        for installed in [false, true] {
+            test_slot(&registry, HarnessId::CompanyOs, installed);
+            let company = registry
+                .descriptors()
+                .into_iter()
+                .find(|d| d.id == HarnessId::CompanyOs)
+                .expect("Company OS slot");
+            assert_eq!(company.enabled, Some(installed));
+            assert_eq!(descriptor_run_available(&company), installed);
         }
     }
 
