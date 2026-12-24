@@ -161,6 +161,7 @@ die() {
   exit "$die_code"
 }
 
+# shellcheck disable=SC2317,SC2329  # run by the EXIT trap (older ShellCheck reports SC2317)
 cleanup() {
   [ -n "$PARTIAL" ] && rm -f "$PARTIAL"
   [ -n "$STAGE" ] && rm -rf "$STAGE"
@@ -409,7 +410,9 @@ for tool in curl tar; do
   have "$tool" || die 10 "required tool missing: $tool" "install $tool and re-run"
 done
 have sha256sum || have shasum || die 10 "no sha256sum or shasum" "install coreutils (sha256sum) and re-run"
-[ -d "$HOME" ] && [ -w "$HOME" ] || die 15 "\$HOME is not writable" "chmod u+w $HOME"
+if [ ! -d "$HOME" ] || [ ! -w "$HOME" ]; then
+  die 15 "\$HOME is not writable" "chmod u+w $HOME"
+fi
 
 mkdir -p "$DATA_DIR" 2>/dev/null || die 15 "cannot create $DATA_DIR" "chmod 0700 ~/.company-os-desktop"
 chmod 0700 "$DATA_DIR" 2>/dev/null || die 15 "cannot chmod $DATA_DIR" "chmod 0700 ~/.company-os-desktop"
@@ -565,7 +568,9 @@ sed -n 's/.*"'"$ARTIFACT"'"[[:space:]]*:[[:space:]]*{\([^}]*\)}.*/\1/p' "$MANIFE
 [ -s "$WORK/artifact-meta" ] || die 13 "manifest has no entry for $ARTIFACT" "$sig_repair"
 want_sha=$(json_str sha256 "$WORK/artifact-meta")
 want_size=$(json_num size "$WORK/artifact-meta")
-[ -n "$want_sha" ] && [ -n "$want_size" ] || die 13 "manifest entry for $ARTIFACT lacks sha256 or size" "$sig_repair"
+if [ -z "$want_sha" ] || [ -z "$want_size" ]; then
+  die 13 "manifest entry for $ARTIFACT lacks sha256 or size" "$sig_repair"
+fi
 
 if [ "$INSTALLED_VERSION" = "$VERSION" ] && [ "$REINSTALL" -eq 0 ]; then
   ALREADY_INSTALLED=1
@@ -629,12 +634,14 @@ else
   step 6 "platform gate"
   if [ "$PLAT_OS" = "macos" ]; then
     mac_repair="download the notarized dmg from the release page"
+    # shellcheck disable=SC2015  # die runs when either tool is missing, as intended
     have codesign && have spctl || die 13 "codesign/spctl not found" "$mac_repair"
     codesign --verify --deep --strict "$STAGED_APP" >/dev/null 2>&1 \
       || die 13 "codesign verification failed for $BUNDLE_NAME" "$mac_repair"
     team_id=$(codesign -dv --verbose=4 "$STAGED_APP" 2>&1 | sed -n 's/^TeamIdentifier=//p' | head -n 1)
-    [ -n "$team_id" ] && [ "$team_id" = "$PINNED_TEAM_ID" ] \
-      || die 13 "bundle Team ID '${team_id:-none}' is not the pinned Team ID" "$mac_repair"
+    if [ -z "$team_id" ] || [ "$team_id" != "$PINNED_TEAM_ID" ]; then
+      die 13 "bundle Team ID '${team_id:-none}' is not the pinned Team ID" "$mac_repair"
+    fi
     spctl --assess --type execute "$STAGED_APP" >/dev/null 2>&1 \
       || die 13 "Gatekeeper assessment failed (not notarized?)" "$mac_repair"
   fi
@@ -692,7 +699,9 @@ if [ "$PLAT_OS" = "linux" ] && [ -f "$APP_PATH/$BIN_NAME.desktop" ]; then
   sed "s|^Exec=.*|Exec=$HOME/.local/bin/$BIN_NAME %U|" "$APP_PATH/$BIN_NAME.desktop" \
     | write_atomic "$HOME/.local/share/applications/$BIN_NAME.desktop"
   chmod 0644 "$HOME/.local/share/applications/$BIN_NAME.desktop"
-  have update-desktop-database && update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+  if have update-desktop-database; then
+    update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+  fi
 fi
 
 policy_channel=$CHANNEL
@@ -788,9 +797,11 @@ done
 
 elapsed=$(( $(date +%s) - START_EPOCH ))
 if [ "$PLAT_OS" = "macos" ]; then
+  # shellcheck disable=SC2088  # printed, never opened
   app_col="~/Applications/$BUNDLE_NAME"
   next_line="open -a \"Company OS\"    ·    $ALIAS_NAME doctor"
 else
+  # shellcheck disable=SC2088  # printed, never opened
   app_col="~/.company-os-desktop/app/current"
   next_line="$ALIAS_NAME    ·    $ALIAS_NAME doctor"
 fi
