@@ -2055,14 +2055,25 @@ async fn mcp_standalone_session_executes_on_the_selected_device() {
         chat.parent_chat_id.is_none(),
         "eligible for Sessions on every client"
     );
-    assert!(
-        a.sessions.session_status(chat_id).is_none(),
-        "A must not execute the prompt"
-    );
-    assert!(
-        b.sessions.session_status(chat_id).is_some(),
-        "B actually ran the harness"
-    );
+    // A finished run's status row is deleted with its child; the journal is
+    // the lasting record of which device ran it.
+    let completed_runs = |core: &EngineCore| {
+        let (events, _) = core.sessions.subscribe(chat_id, 0).unwrap();
+        events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.event,
+                    AgentEvent::Done {
+                        status: DoneStatus::Completed,
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
+    assert_eq!(completed_runs(&a), 0, "A must not execute the prompt");
+    assert_eq!(completed_runs(&b), 1, "B actually ran the harness");
     let read = tools
         .call("read_chat", json!({"chat":chat_id}))
         .await

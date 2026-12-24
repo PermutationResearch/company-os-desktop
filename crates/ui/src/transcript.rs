@@ -14441,6 +14441,9 @@ mod tests {
                     this.rail_enabled = false;
                     this.state.update(cx, |state, _| {
                         state.sessions.push(zeron_proto::Session {
+                            context_used_tokens: None,
+                            context_window_tokens: None,
+                            running_subagents: 0,
                             last_completed_turn: None,
                             chat_id: "chat".into(),
                             device_id: "test".into(),

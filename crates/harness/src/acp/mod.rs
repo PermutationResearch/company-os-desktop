@@ -11689,7 +11689,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read.kind, "file_read");
-        assert_eq!(read.targets, vec!["/workspace/project/src/lib.rs"]);
+        let expected = Path::new("/workspace/project").join("src/lib.rs");
+        assert_eq!(read.targets, vec![expected.to_str().unwrap()]);
 
         let (_, _, shell) = native_action_intent(
             &grant,
