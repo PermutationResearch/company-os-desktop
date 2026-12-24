@@ -25,7 +25,9 @@ required-features = ["native-fixture"]
 zeron-voice-media.workspace = true
 zeron-proto.workspace = true
 company-os-viewport.workspace = true
-company-os-run-capability = { path = "../../../../crates/company-os-run-capability" }
+# Pinned by commit so this repository builds on its own. Move the pin when the
+# crate changes in HSM-II.
+company-os-run-capability = { git = "https://github.com/PermutationResearch/HSM-II", rev = "402274ce9834a6c06a10ffee8696d9ccdcc3353a" }
 base64 = "0.22"
 reqwest.workspace = true
 tokio.workspace = true
