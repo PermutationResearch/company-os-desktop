@@ -1706,8 +1706,10 @@ mod layout_tests {
                 let bounds = preview.read(cx).test_block_bounds(0);
                 let gutter =
                     ((bounds.size.width - px(MAX_PREVIEW_CONTENT_WIDTH)) / 2.0).max(px(24.0));
+                // The list draws a "To-dos" header (24px, then a 4px gap) and
+                // indents its items by 22px; aim at the first item's marker.
                 let position =
-                    gpui::point(bounds.left() + gutter + px(8.0), bounds.top() + px(11.0));
+                    gpui::point(bounds.left() + gutter + px(27.0), bounds.top() + px(36.0));
                 window.dispatch_event(
                     gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
                         button: gpui::MouseButton::Left,
