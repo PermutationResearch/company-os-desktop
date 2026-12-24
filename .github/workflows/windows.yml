@@ -115,30 +115,39 @@ jobs:
           $env:ZERON_IPC_PORT = '0'
           $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP "zeron smoke O'Brien 日本語"
           $expected = Join-Path $env:LOCALAPPDATA 'Zeron'
-          $probe = [Diagnostics.ProcessStartInfo]::new()
-          $probe.FileName = (Resolve-Path -LiteralPath './target/release/company-os-desktop.exe').Path
-          $probe.Arguments = 'status'
-          $probe.UseShellExecute = $false
-          $probe.CreateNoWindow = $true
-          $probe.RedirectStandardOutput = $true
-          $probe.RedirectStandardError = $true
-          $process = [Diagnostics.Process]::Start($probe)
-          try {
-            $stdout = $process.StandardOutput.ReadToEndAsync()
-            $stderr = $process.StandardError.ReadToEndAsync()
-            if (-not $process.WaitForExit(10000)) {
-              $process.Kill()
-              throw 'Isolated status probe timed out'
+          # Without a configured account service this app runs in development
+          # mode. With one, and no saved session, it must stay local only.
+          $env:COMPANY_OS_DESKTOP_WORKOS_CLIENT_ID = $null
+          foreach ($case in @(
+            @{ ClientId = $null; Mode = 'development' },
+            @{ ClientId = 'client_test'; Mode = 'local only' }
+          )) {
+            $env:ZERON_WORKOS_CLIENT_ID = $case.ClientId
+            $probe = [Diagnostics.ProcessStartInfo]::new()
+            $probe.FileName = (Resolve-Path -LiteralPath './target/release/company-os-desktop.exe').Path
+            $probe.Arguments = 'status'
+            $probe.UseShellExecute = $false
+            $probe.CreateNoWindow = $true
+            $probe.RedirectStandardOutput = $true
+            $probe.RedirectStandardError = $true
+            $process = [Diagnostics.Process]::Start($probe)
+            try {
+              $stdout = $process.StandardOutput.ReadToEndAsync()
+              $stderr = $process.StandardError.ReadToEndAsync()
+              if (-not $process.WaitForExit(10000)) {
+                $process.Kill()
+                throw 'Isolated status probe timed out'
+              }
+              if ($process.ExitCode -ne 0) { throw "Status failed: $($stderr.Result)" }
+              $output = $stdout.Result -split '\r?\n'
+            } finally { $process.Dispose() }
+            $output
+            if (-not ($output -contains "Data dir: $expected")) {
+              throw 'Windows startup did not select LOCALAPPDATA/Zeron'
             }
-            if ($process.ExitCode -ne 0) { throw "Status failed: $($stderr.Result)" }
-            $output = $stdout.Result -split '\r?\n'
-          } finally { $process.Dispose() }
-          $output
-          if (-not ($output -contains "Data dir: $expected")) {
-            throw 'Windows startup did not select LOCALAPPDATA/Zeron'
-          }
-          if (-not ($output -match '^Mode:\s+local only$')) {
-            throw 'An isolated Windows startup must select local-only mode'
+            if (-not ($output -match "^Mode:\s+$($case.Mode)$")) {
+              throw "An isolated Windows startup must select $($case.Mode) mode"
+            }
           }
       - name: Build rendering fixture
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.native_gui }}

@@ -1,0 +1,2 @@
+# The signature covers these exact bytes; Windows checkouts must not add CRLF.
+tests/fixtures/release/* -text
